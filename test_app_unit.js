@@ -7443,6 +7443,50 @@ checkAsync('A5 周期兜底：连续 N 轮条件请求后无条件全量拉一�
   }
 })
 
+checkAsync('S3x 预演 + 周期兜底到期：本轮不带条件头，但不得置「下一轮强制全量」', async () => {
+  const origRounds = process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS
+  process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS = '1'
+  try {
+    // 正常上游：带条件头 ⇒ 304；不带 ⇒ 200 全量
+    const { app, calls } = makeConditionalApp((opts) => (opts && opts.conditional
+      ? { notModified: true }
+      : { notModified: false, data: [{ id: 88 }], etag: '"e8"', lastModified: null }))
+    app._writeRunLog = () => {}
+    await app._runFetch(g1Ctx()) // 真轮：无副本 ⇒ 全量拉，拿回验证码
+    await app._runFetch(g1Ctx()) // 条件轮：304 ⇒ 兜底轮次 +1
+    assert.strictEqual(app._conditionalGuard.rounds, 1, '前置：条件轮必须累计兜底轮次')
+    assert.strictEqual(app._conditionalGuardDue(), true, '前置：轮数阈值 1 已到 ⇒ 兜底到期')
+    const ctx = { ...g1Ctx(), dryRun: true }
+    await app._runFetch(ctx)
+    assert.deepStrictEqual(calls[2], { meta: true }, `兜底到期的预演轮首跳不得带条件头：${JSON.stringify(calls)}`)
+    assert.strictEqual(ctx.reused, false, '兜底轮必须真的全量拉，不许再跳过')
+    assert.deepStrictEqual(ctx.fetched, [{ id: 88 }], '预演轮也要看到本轮全量拉到的数据')
+    assert.strictEqual(app._forceFullFetch, false, '预演轮的兜底到期不得置「下一轮强制全量」（它不推送、不写缓存）')
+    assert.strictEqual(app._conditionalGuard.rounds, 1, '预演轮不得重置兜底窗口（下一真轮仍要真的全量拉一次）')
+  } finally {
+    if (origRounds === undefined) delete process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS
+    else process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS = origRounds
+  }
+})
+
+checkAsync('S3y 预演 + 过滤规则指纹变化：本轮不带条件头，但不得置「下一轮强制全量」/不得更新指纹', async () => {
+  // 正常上游：带条件头 ⇒ 304；不带 ⇒ 200 全量
+  const { app, calls } = makeConditionalApp((opts) => (opts && opts.conditional
+    ? { notModified: true }
+    : { notModified: false, data: [{ id: 89 }], etag: '"e9"', lastModified: null }))
+  app._writeRunLog = () => {}
+  await app._runFetch({ ...g1Ctx(), rules: { hash: 'h1' } })
+  assert.strictEqual(app._conditionalFilterHash, 'h1', '前置：真轮应记下本轮的过滤指纹')
+  assert.deepStrictEqual(app._conditionalValidators(), { etag: '"e9"' }, '前置：下一轮应能带上验证码')
+  const ctx = { ...g1Ctx(), dryRun: true, rules: { hash: 'h2' } }
+  await app._runFetch(ctx)
+  assert.deepStrictEqual(calls[1], { meta: true }, `规则指纹变化的预演轮首跳不得带条件头：${JSON.stringify(calls)}`)
+  assert.strictEqual(ctx.reused, false, '规则指纹变化轮不得走 304 早退')
+  assert.deepStrictEqual(ctx.fetched, [{ id: 89 }], '预演轮必须看到全量拉到的数据')
+  assert.strictEqual(app._forceFullFetch, false, '预演轮的规则指纹变化不得置「下一轮强制全量」（变化要留给下一真轮消费）')
+  assert.strictEqual(app._conditionalFilterHash, 'h1', '预演轮不得把新指纹写进验证码状态（下一真轮仍须因指纹变化全量拉）')
+})
+
 checkAsync('A5 周期兜底的非法配置回落默认并告警（0/负数/小数/文本都不是「立刻全量」）', async () => {
   const name = 'XBK_CONDITIONAL_FULL_FETCH_MS'
   const orig = process.env[name]

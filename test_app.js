@@ -2151,6 +2151,80 @@ console.log('========================================\n');
     }
   })
 
+  await test('S3x 预演 + 周期兜底到期 ⇒ 本轮不带条件头，但不置「下一轮强制全量」', async () => {
+    reset()
+    setPushUrl('t_g1_s3x_guarddry')
+    const origDryRun = process.env.XBK_DRY_RUN
+    gotHeaders = { etag: '"s3x"' }
+    gotConditional304 = true
+    fakeData = [makeItem({ id: 94, title: 'S3x 兜底条目' })]
+    try {
+      const s1 = await xbk.run()
+      ok(s1.pushed === 1, `前置：真轮应推送一条：${JSON.stringify(s1)}`)
+      assertStrictEqual(xbk.App._forceFullFetch, false, '前置：真轮全量拉成功后无强制标记')
+      // 把兜底窗口拨到「已到期」（默认 360 轮 / 30 分钟任一先到）
+      xbk.App._conditionalGuard = { rounds: 100000, lastFullAt: Date.now() }
+      const cachePath = xbk.MessageStore.getFilePath(xbk.MessageStore.getFileName(Config.api.pushUrl))
+      const cacheBefore = fs.readFileSync(cachePath, 'utf8')
+      const pushesBefore = pushCalls.length
+      process.env.XBK_DRY_RUN = '1'
+      gotCalls = []
+      const s2 = await xbk.run()
+      const headers = gotCalls[0].opts.headers || {}
+      ok(!headers['If-None-Match'] && !headers['If-Modified-Since'],
+        `兜底到期的预演轮同样不得带条件头（否则预演看不到本轮内容）：${JSON.stringify(headers)}`)
+      ok(s2.pushed === 0 && pushCalls.length === pushesBefore,
+        `前置：本轮必须是预演轮（零推送）：${JSON.stringify(s2)}`)
+      assertStrictEqual(fs.readFileSync(cachePath, 'utf8'), cacheBefore,
+        '前置：预演轮不得改写判重缓存（一字不变）')
+      assertStrictEqual(xbk.App._forceFullFetch, false,
+        '预演轮的兜底到期不得置「下一轮强制全量」（它不推送、不写缓存，一条待办也没做掉）')
+      assertStrictEqual(xbk.App._conditionalGuard.rounds, 100000,
+        '预演轮也不得重置兜底窗口（该轮不算真的做完投递，下一真轮仍要全量拉一次）')
+    } finally {
+      if (origDryRun === undefined) delete process.env.XBK_DRY_RUN
+      else process.env.XBK_DRY_RUN = origDryRun
+    }
+  })
+
+  await test('S3y 预演 + 过滤规则指纹变化 ⇒ 本轮不带条件头，但不置「下一轮强制全量」', async () => {
+    reset()
+    setPushUrl('t_g1_s3y_filterdry')
+    const origDryRun = process.env.XBK_DRY_RUN
+    const origRule = Config.filter.pingbibiaoti
+    gotHeaders = { etag: '"s3y"' }
+    gotConditional304 = true
+    fakeData = [makeItem({ id: 95, title: 'S3y 甲条' }), makeItem({ id: 96, title: 'S3y 普通条' })]
+    try {
+      Config.filter.pingbibiaoti = '甲'
+      const s1 = await xbk.run()
+      ok(s1.pushed === 1 && s1.filtered === 1,
+        `前置：第 1 轮拦下「甲条」、推送「普通条」：${JSON.stringify(s1)}`)
+      ok(typeof xbk.App._conditionalFilterHash === 'string' && xbk.App._conditionalFilterHash !== '',
+        `前置：真轮必须记住本轮的过滤指纹：${JSON.stringify(xbk.App._conditionalFilterHash)}`)
+      Config.filter.pingbibiaoti = '乙' // 改宽规则（指纹必变）
+      const cachePath = xbk.MessageStore.getFilePath(xbk.MessageStore.getFileName(Config.api.pushUrl))
+      const cacheBefore = fs.readFileSync(cachePath, 'utf8')
+      const pushesBefore = pushCalls.length
+      process.env.XBK_DRY_RUN = '1'
+      gotCalls = []
+      const s2 = await xbk.run()
+      const headers = gotCalls[0].opts.headers || {}
+      ok(!headers['If-None-Match'] && !headers['If-Modified-Since'],
+        `规则指纹变化的预演轮同样不得带条件头（否则预演看不到本轮内容）：${JSON.stringify(headers)}`)
+      ok(s2.pushed === 0 && pushCalls.length === pushesBefore,
+        `前置：本轮必须是预演轮（零推送）：${JSON.stringify(s2)}`)
+      assertStrictEqual(fs.readFileSync(cachePath, 'utf8'), cacheBefore,
+        '前置：预演轮不得改写判重缓存（一字不变）')
+      assertStrictEqual(xbk.App._forceFullFetch, false,
+        '预演轮的规则指纹变化不得置「下一轮强制全量」（这次变化要留给下一真轮去消费）')
+    } finally {
+      Config.filter.pingbibiaoti = origRule
+      if (origDryRun === undefined) delete process.env.XBK_DRY_RUN
+      else process.env.XBK_DRY_RUN = origDryRun
+    }
+  })
+
   await test('S6 304 跳过轮不发起 provider 预热；200 且有推送时预热照常', async () => {
     reset()
     setPushUrl('t_g1_s6_warmup')
