@@ -3029,15 +3029,16 @@ function createApp ({
     // g1/A3：记录本轮的「待办」。只影响下一轮要不要强制全量拉，**不改**摘要/退出码口径。
     // `cacheSaved === false` 也计入：判重缓存没记下这批成功记录 ⇒ 下一轮它们仍是「待重推」的活。
     _recordPendingWork ({ failed = 0, truncated = 0, cacheSaved = true, dryRun = false } = {}) {
+      // dry-run 按设计不推送、不写缓存：它既不产生新待办（否则每次预演都会污染下一轮），
+      // 也**不得清掉既有待办**——待办描述的是「真实轮次没做完的活」，一次预演不该让下一轮
+      // 误以为已经做完（连同 _forceFullFetch 一起原样保留）。
+      if (dryRun) return this._pendingWork.slice()
       const pending = []
-      // dry-run 按设计不推送、不写缓存，它留下的「没推」不是待办（否则每次预演都会污染下一轮）
-      if (!dryRun) {
-        const failedCount = Number(failed) > 0 ? Number(failed) : 0
-        const truncatedCount = Number(truncated) > 0 ? Number(truncated) : 0
-        if (failedCount > 0) pending.push(`failed:${failedCount}`)
-        if (truncatedCount > 0) pending.push(`truncated:${truncatedCount}`)
-        if (cacheSaved === false) pending.push('cache-save-failed')
-      }
+      const failedCount = Number(failed) > 0 ? Number(failed) : 0
+      const truncatedCount = Number(truncated) > 0 ? Number(truncated) : 0
+      if (failedCount > 0) pending.push(`failed:${failedCount}`)
+      if (truncatedCount > 0) pending.push(`truncated:${truncatedCount}`)
+      if (cacheSaved === false) pending.push('cache-save-failed')
       return this._setPendingWork(pending)
     },
 

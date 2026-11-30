@@ -1677,6 +1677,97 @@ console.log('========================================\n');
     }
   })
 
+  await test('A3 判重缓存读失败留下待办 ingest-aborted：下一轮不带条件头全量拉并重推', async () => {
+    reset()
+    setPushUrl('t_g1_a3_ingest')
+    gotHeaders = { etag: '"ia1"' }
+    gotConditional304 = true // 正常上游：带条件头就 304
+    fakeData = [makeItem({ id: 42 })]
+    const cacheFile = xbk.MessageStore.getFilePath(xbk.MessageStore.getFileName(Config.api.pushUrl))
+    const origRead = xbk.MessageStore.readMessages
+    try {
+      // 真实读完之后补「读失败」标记（生产里由 ioError/确定性损坏触发）⇒ ingest 整轮早退
+      xbk.MessageStore.readMessages = function (readPath) {
+        const result = origRead.call(this, readPath)
+        this._readFailed[readPath] = true
+        return result
+      }
+      const s1 = await xbk.run()
+      ok(s1.failed === 1 && pushCalls.length === 0,
+        `缓存读失败轮必须整轮不推送：failed=${s1.failed}、推送 ${pushCalls.length} 条`)
+      ok(xbk.App._pendingWork.includes('ingest-aborted'),
+        `缓存读失败必须记待办 ingest-aborted：${JSON.stringify(xbk.App._pendingWork)}`)
+    } finally {
+      xbk.MessageStore.readMessages = origRead
+      delete xbk.MessageStore._readFailed[cacheFile]
+    }
+    gotCalls = []
+    const s2 = await xbk.run() // 有待办 ⇒ 本轮不许带条件头（否则一跳 304，这轮等于没跑）
+    const h2 = gotCalls[0].opts.headers || {}
+    ok(!h2['If-None-Match'] && !h2['If-Modified-Since'],
+      `ingest-aborted 待办轮不得带条件头：${JSON.stringify(h2)}`)
+    ok(s2.reused !== true && s2.pushed === 1,
+      `第 2 轮必须全量拉并重推：reused=${s2.reused}、pushed=${s2.pushed}`)
+    ok(pushCalls.length === 1, `两轮累计成功推送 1 条（第 1 轮零推送），实际 ${pushCalls.length}`)
+  })
+
+  await test('A3 判重缓存落盘失败留下待办 cache-save-failed：下一轮不带条件头全量拉并重推', async () => {
+    reset()
+    setPushUrl('t_g1_a3_cachesave')
+    gotHeaders = { etag: '"cs1"' }
+    gotConditional304 = true
+    fakeData = [makeItem({ id: 43 })]
+    const origSaveBatch = xbk.MessageStore.saveBatch
+    try {
+      xbk.MessageStore.saveBatch = () => false // 生产实现「拒绝/落盘失败」的返回值
+      const s1 = await xbk.run()
+      ok(s1.cacheSaved === false && s1.pushed === 1,
+        `落盘失败轮必须仍推送成功：cacheSaved=${s1.cacheSaved}、pushed=${s1.pushed}`)
+      ok(xbk.App._pendingWork.includes('cache-save-failed'),
+        `落盘失败必须记待办 cache-save-failed：${JSON.stringify(xbk.App._pendingWork)}`)
+    } finally {
+      xbk.MessageStore.saveBatch = origSaveBatch
+    }
+    gotCalls = []
+    const s2 = await xbk.run() // 成功记录没落盘 ⇒ 同一批仍是「待重推」，本轮必须全量拉后重推
+    const h2 = gotCalls[0].opts.headers || {}
+    ok(!h2['If-None-Match'] && !h2['If-Modified-Since'],
+      `cache-save-failed 待办轮不得带条件头：${JSON.stringify(h2)}`)
+    ok(s2.reused !== true && s2.pushed === 1,
+      `第 2 轮必须把未落盘的那条重推：reused=${s2.reused}、pushed=${s2.pushed}`)
+    ok(pushCalls.length === 2, `两轮累计成功推送 2 条（第 2 轮是重推），实际 ${pushCalls.length}`)
+    ok(xbk.App._pendingWork.length === 0 && xbk.App._forceFullFetch === false,
+      `重推并落盘成功后必须清空待办：${JSON.stringify(xbk.App._pendingWork)}`)
+  })
+
+  await test('A3 本轮抛错留下待办 run-error：下一轮不带条件头全量拉', async () => {
+    reset()
+    setPushUrl('t_g1_a3_runerr')
+    gotHeaders = { etag: '"re1"' }
+    fakeData = [makeItem({ id: 44 })]
+    await xbk.run() // 第 1 轮成功：留下 ETag（下一轮带它就会 304）
+    ok(pushCalls.length === 1, `前置：第 1 轮应推送 1 条，实际 ${pushCalls.length}`)
+    const origFilter = xbk.App._runFilter
+    gotConditional304 = false // 失败轮要真的跑到 filter：带条件头也返回 200
+    try {
+      xbk.App._runFilter = async () => { throw new Error('filter boom') }
+      await expectRunThrows()
+    } finally {
+      xbk.App._runFilter = origFilter
+    }
+    ok(xbk.App._pendingWork.includes('run-error'),
+      `抛错轮必须记待办 run-error：${JSON.stringify(xbk.App._pendingWork)}`)
+    ok(xbk.App._forceFullFetch === true, '抛错轮必须置「下一轮强制全量」')
+    gotCalls = []
+    gotConditional304 = true
+    const s3 = await xbk.run()
+    const h3 = gotCalls[0].opts.headers || {}
+    ok(!h3['If-None-Match'] && !h3['If-Modified-Since'],
+      `run-error 待办轮不得带条件头（否则这次失败会被 304 吞掉）：${JSON.stringify(h3)}`)
+    ok(s3.reused !== true, 'run-error 待办轮不得走 304 早退')
+    ok(xbk.App._pendingWork.length === 0, `正常全量拉成功后必须清空待办：${JSON.stringify(xbk.App._pendingWork)}`)
+  })
+
   await test('B9 空串/非字符串验证码（app 层）：进程内状态是脏值也不得发出任何条件头', async () => {
     for (const dirty of [{ etag: '' }, { etag: 123 }, { lastModified: '' }, { etag: {}, lastModified: [] }]) {
       reset()

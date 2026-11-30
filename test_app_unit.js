@@ -7325,7 +7325,7 @@ checkAsync('A5 首轮没带条件头却收到 304：同样不认（validators===
   assert.strictEqual(app._forceFullFetch, true, '必须置强制全量')
 })
 
-checkAsync('A3 待办清单：failed/truncated/缓存未落盘 都触发下一轮强制全量（dry-run 不算）', async () => {
+checkAsync('A3 待办清单：failed/truncated/缓存未落盘 都触发下一轮强制全量；dry-run 不新增也不清空', async () => {
   const app = makeApp()
   assert.deepStrictEqual(app._recordPendingWork({}), [], '没有待办时清单为空')
   assert.strictEqual(app._forceFullFetch, false, '没有待办时不得强制全量')
@@ -7334,9 +7334,38 @@ checkAsync('A3 待办清单：failed/truncated/缓存未落盘 都触发下一�
   assert.deepStrictEqual(app._recordPendingWork({ truncated: 1 }), ['truncated:1'], '被截断同样记待办')
   assert.deepStrictEqual(app._recordPendingWork({ cacheSaved: false }), ['cache-save-failed'],
     '判重缓存没落盘 ⇒ 这批成功记录下一轮仍待重推')
-  assert.deepStrictEqual(app._recordPendingWork({ failed: 3, dryRun: true }), [],
+  // dry-run：本轮结果为空，但**不得覆盖**既有待办——上一轮真实没做完的活要靠它强制下一轮全量拉
+  assert.deepStrictEqual(app._recordPendingWork({ failed: 3, dryRun: true }), ['cache-save-failed'],
+    `dry-run 不得用本轮（空）结果清掉既有待办：${JSON.stringify(app._pendingWork)}`)
+  assert.strictEqual(app._forceFullFetch, true, 'dry-run 轮不得解除上一轮留下的强制全量')
+  // 没有既有待办时单跑 dry-run：不新增待办、也不置强制全量
+  app._setPendingWork([])
+  assert.deepStrictEqual(app._recordPendingWork({ failed: 3, truncated: 2, cacheSaved: false, dryRun: true }), [],
     'dry-run 按设计不推送、不写缓存，它的「没推」不是待办')
-  assert.strictEqual(app._forceFullFetch, false, 'dry-run 轮不得把强制全量留到下一轮')
+  assert.strictEqual(app._forceFullFetch, false, '没有既有待办时 dry-run 不得置强制全量')
+})
+
+checkAsync('A3 跨轮：真轮待办 → dry-run 轮 → 真轮仍强制全量（dry-run 清空待办会变红）', async () => {
+  // 正常上游：带条件头才回 304
+  const { app, calls } = makeConditionalApp((opts) => (opts && opts.conditional
+    ? { notModified: true }
+    : { notModified: false, data: [{ id: 3 }], etag: '"p3"', lastModified: null }))
+  const ctx1 = g1Ctx()
+  await app._runFetch(ctx1) // 真轮：全量拉，拿回验证码
+  app._recordPendingWork({ failed: 2 }) // 真轮留下的待办
+  assert.deepStrictEqual(app._pendingWork, ['failed:2'], `前置：真轮应留下待办：${JSON.stringify(app._pendingWork)}`)
+  // dry-run 轮：按设计不推送（本轮结果为空），但既有待办必须原样保留
+  app._recordPendingWork({ failed: 0, dryRun: true })
+  assert.deepStrictEqual(app._pendingWork, ['failed:2'],
+    `dry-run 不得清掉上一轮的真实待办：${JSON.stringify(app._pendingWork)}`)
+  assert.strictEqual(app._forceFullFetch, true, 'dry-run 后仍必须是「下一轮强制全量」')
+  // 下一轮（真跑）：仍不得带条件头（否则这一跳就是 304，待办被静默跳过）
+  const ctx2 = g1Ctx()
+  await app._runFetch(ctx2)
+  assert.deepStrictEqual(calls[1], { meta: true },
+    `dry-run 保留了待办 ⇒ 真轮第一跳不得带条件头：${JSON.stringify(calls[1])}`)
+  assert.strictEqual(ctx2.reused, false, '真轮不得走 304 早退')
+  assert.deepStrictEqual(ctx2.fetched, [{ id: 3 }], '真轮必须真的全量拉到数据')
 })
 
 checkAsync('A3 有待办 ⇒ 不带条件头（哪怕验证码与内容副本都还在）', async () => {
