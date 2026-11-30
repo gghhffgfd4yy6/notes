@@ -7345,7 +7345,7 @@ checkAsync('A3 待办清单：failed/truncated/缓存未落盘 都触发下一�
   assert.strictEqual(app._forceFullFetch, false, '没有既有待办时 dry-run 不得置强制全量')
 })
 
-checkAsync('A3 跨轮：真轮待办 → dry-run 轮 → 真轮仍强制全量（dry-run 清空待办会变红）', async () => {
+checkAsync('A3 跨轮：真轮待办 → dry-run 轮 → 真轮仍强制全量（dry-run 清空待办/消耗强制标记都会变红）', async () => {
   // 正常上游：带条件头才回 304
   const { app, calls } = makeConditionalApp((opts) => (opts && opts.conditional
     ? { notModified: true }
@@ -7354,18 +7354,46 @@ checkAsync('A3 跨轮：真轮待办 → dry-run 轮 → 真轮仍强制全量�
   await app._runFetch(ctx1) // 真轮：全量拉，拿回验证码
   app._recordPendingWork({ failed: 2 }) // 真轮留下的待办
   assert.deepStrictEqual(app._pendingWork, ['failed:2'], `前置：真轮应留下待办：${JSON.stringify(app._pendingWork)}`)
-  // dry-run 轮：按设计不推送（本轮结果为空），但既有待办必须原样保留
-  app._recordPendingWork({ failed: 0, dryRun: true })
+  // dry-run 轮：**真的**走一次 _runFetch（dryRun:true）——它照样会全量拉一次，但不推送、不写缓存，
+  // 一条待办也没做掉 ⇒ 不得消耗「下一轮强制全量」（旧实现正是在这里调 _markFullFetchDone 清掉标记）。
+  const lines = []
+  app._writeRunLog = (line) => { lines.push(line) }
+  await app._runFetch({ ...g1Ctx(), dryRun: true })
+  assert.deepStrictEqual(calls[1], { meta: true }, `dry-run 轮有待办 ⇒ 首跳就不得带条件头：${JSON.stringify(calls[1])}`)
   assert.deepStrictEqual(app._pendingWork, ['failed:2'],
     `dry-run 不得清掉上一轮的真实待办：${JSON.stringify(app._pendingWork)}`)
-  assert.strictEqual(app._forceFullFetch, true, 'dry-run 后仍必须是「下一轮强制全量」')
+  assert.strictEqual(app._forceFullFetch, true, 'dry-run 轮不得消耗「下一轮强制全量」')
+  assert.strictEqual(lines.filter(l => /WARN 上一轮留下待办/.test(l)).length, 1,
+    `dry-run 轮同样要写「上一轮留下待办」WARN：${JSON.stringify(lines)}`)
   // 下一轮（真跑）：仍不得带条件头（否则这一跳就是 304，待办被静默跳过）
   const ctx2 = g1Ctx()
   await app._runFetch(ctx2)
-  assert.deepStrictEqual(calls[1], { meta: true },
-    `dry-run 保留了待办 ⇒ 真轮第一跳不得带条件头：${JSON.stringify(calls[1])}`)
+  assert.deepStrictEqual(calls[2], { meta: true },
+    `dry-run 保留了待办 ⇒ 真轮第一跳不得带条件头（不得靠护栏重拉兜底）：${JSON.stringify(calls)}`)
+  assert.strictEqual(calls.length, 3, `下一真轮只许一次请求（护栏重拉会变成 4 次）：${JSON.stringify(calls)}`)
   assert.strictEqual(ctx2.reused, false, '真轮不得走 304 早退')
   assert.deepStrictEqual(ctx2.fetched, [{ id: 3 }], '真轮必须真的全量拉到数据')
+  assert.strictEqual(lines.filter(l => /WARN 上一轮留下待办/.test(l)).length, 2,
+    '真轮同样有待办 ⇒ 两轮各写一行同口径 WARN')
+})
+
+checkAsync('A3 双保险：强制标记被别处清掉但待办仍在 ⇒ 仍然不带条件头（判据不只依赖 _forceFullFetch）', async () => {
+  // 正常上游：带条件头才回 304。若判据只看 _forceFullFetch，这里第一跳就会带 If-None-Match ⇒ 304
+  // ⇒ 护栏重拉（calls 变 2），正是 dry-run 消耗标记后那一真轮的实测症状。
+  const { app, calls } = makeConditionalApp((opts) => (opts && opts.conditional
+    ? { notModified: true }
+    : { notModified: false, data: [{ id: 7 }], etag: '"p7"', lastModified: null }))
+  app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: [{ id: 1 }] }
+  app._setPendingWork(['failed:1']) // 待办在
+  app._forceFullFetch = false // 派生标志被别处清掉（本例只改这个标志，清单本身不动）
+  assert.strictEqual(app._conditionalValidators(), null,
+    '待办非空就必须返回 null，不能只看可能被清掉的 _forceFullFetch')
+  const ctx = g1Ctx()
+  await app._runFetch(ctx)
+  assert.deepStrictEqual(calls, [{ meta: true }],
+    `有待办时第一跳必须无条件、且不得靠护栏重拉兜底：${JSON.stringify(calls)}`)
+  assert.strictEqual(ctx.reused, false, '有待办时不得走 304 早退')
+  assert.deepStrictEqual(ctx.fetched, [{ id: 7 }], '必须真的全量拉到数据')
 })
 
 checkAsync('A3 有待办 ⇒ 不带条件头（哪怕验证码与内容副本都还在）', async () => {

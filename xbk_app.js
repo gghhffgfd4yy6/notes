@@ -3072,7 +3072,9 @@ function createApp ({
     _conditionalValidators () {
       if (!this._conditionalEnabled()) return null
       // A3：上一轮留了待办（或护栏要求下一轮全量）⇒ 不带条件头，强制全量拉——只有全量拉才能把
-      // 「上一轮没推完的消息」重新拿回来重推。
+      // 「上一轮没推完的消息」重新拿回来重推。判据同时看清单本身：`_forceFullFetch` 是派生标志，
+      // 可能被别处清掉（一次预演轮真的全量拉过就会清），而「有清单 ⇒ 不带条件头」必须独立成立。
+      if (this._pendingWork.length > 0) return null
       if (this._forceFullFetch) return null
       const state = this._conditionalFetch
       if (!state || state.url !== this._conditionalPushUrl()) return null
@@ -3113,7 +3115,9 @@ function createApp ({
         this._writeRunLog(`${this._localStamp()} WARN 条件请求周期兜底到期（已连续 ${this._conditionalGuard.rounds} 轮条件请求、距上次全量 ${guardAge}s）：本轮无条件全量拉一次\n`)
       }
       // A3：上一轮留了待办 ⇒ 本轮强制全量拉。run.log 记下原因，事后能回答「这轮为什么没走 304」。
-      if (conditionalEnabled && this._forceFullFetch && this._pendingWork.length > 0) {
+      // 判据只认清单本身、不要求 `_forceFullFetch` 也为真：那是派生标志，可能被别处提前清掉（例如一次
+      // 预演轮真的全量拉过）。预演轮与真轮走同一判据、同一文案——预演也得让人看见「这轮为什么全量拉」。
+      if (conditionalEnabled && this._pendingWork.length > 0) {
         console.warn(`⚠️ 上一轮留下待办（${this._pendingWork.join(',')}）：本轮强制全量拉，先把没做完的活做完`)
         this._writeRunLog(`${this._localStamp()} WARN 上一轮留下待办（${this._pendingWork.join(',')}）：本轮强制全量拉（不带条件头）\n`)
       }
@@ -3159,7 +3163,10 @@ function createApp ({
       state.lastModified = typeof fetched.lastModified === 'string' ? fetched.lastModified : null
       state.body = xbkdata
       // A3/A5：真正全量拉到数据 ⇒ 强制标记清掉、兜底窗口重新计时（下一轮可以继续带条件头）。
-      if (!validators) this._markFullFetchDone()
+      // 预演轮（dry-run）**不算**：它不推送、不写缓存，一条待办也没做掉 ⇒ 不得消耗「下一轮强制全量」
+      // 的语义。旧实现在这里无条件清标记，于是预演之后的第一真轮首跳又带上 If-None-Match，
+      // 只能靠 304 护栏重拉兜底（待办被白吞一跳）。
+      if (!validators && !ctx.dryRun) this._markFullFetchDone()
       ctx.fetched = xbkdata
     },
 

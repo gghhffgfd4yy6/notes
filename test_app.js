@@ -1768,6 +1768,78 @@ console.log('========================================\n');
     ok(xbk.App._pendingWork.length === 0, `正常全量拉成功后必须清空待办：${JSON.stringify(xbk.App._pendingWork)}`)
   })
 
+  // 复核 r2 的 MF2：dry-run 轮走的是同一条 _runFetch，它同样会「真的全量拉一次」——旧实现在那里调
+  // _markFullFetchDone() 把强制全量标记清掉、只留待办清单，于是预演之后的第一真轮首跳又带上
+  // If-None-Match（上游回 304 ⇒ 只能靠护栏重拉兜底，calls=2）。本用例串起三轮真实 run()：
+  // 真轮留待办 → 真 dry-run 轮 → 真轮，断言 dry-run 不消耗强制语义、且下一真轮**第一跳**就无条件。
+  await test('A3 真轮待办 → dry-run 轮 → 下一真轮首跳不带条件头（dry-run 不得消耗强制全量）', async () => {
+    reset()
+    setPushUrl('t_g1_a3_dryrun')
+    const log = captureRunLog()
+    const origDryRun = process.env.XBK_DRY_RUN
+    // 正常上游：带条件头才回 304，不带条件头回 200 全量（与 A3 其它跨轮用例同口径）
+    gotHeaders = { etag: '"pd1"' }
+    gotConditional304 = true
+    fakeData = [makeItem({ id: 45 })]
+    const warnOf = (lines) => lines
+      .map(line => { const i = String(line).indexOf('WARN 上一轮留下待办'); return i === -1 ? null : String(line).slice(i).trimEnd() })
+      .filter(Boolean)
+    notifyFail = true // 第 1 轮（真轮）：推送失败 ⇒ 该条不写缓存、留下待办
+    try {
+      const s1 = await xbk.run()
+      ok(s1.failed === 1, `第 1 轮应失败 1 条，实际 ${s1.failed}`)
+      ok(xbk.App._pendingWork.some(r => r.startsWith('failed:')) && xbk.App._forceFullFetch === true,
+        `前置：失败轮必须留下待办并置「下一轮强制全量」：${JSON.stringify(xbk.App._pendingWork)}`)
+
+      // 第 2 轮：真 dry-run 轮——整条流水线照跑（含真实全量拉），只是不推送、不写缓存
+      notifyFail = false
+      process.env.XBK_DRY_RUN = '1'
+      gotCalls = []
+      log.lines.length = 0
+      const s2 = await xbk.run()
+      const h2 = gotCalls[0].opts.headers || {}
+      ok(gotCalls.length === 1, `dry-run 轮只应发一次请求（有待办 ⇒ 首跳就该无条件），实际 ${gotCalls.length}`)
+      ok(!h2['If-None-Match'] && !h2['If-Modified-Since'],
+        `dry-run 轮同样不得带条件头：${JSON.stringify(h2)}`)
+      ok(s2.pushed === 0 && pushCalls.length === 0,
+        `dry-run 轮不得推送：pushed=${s2.pushed}、累计 ${pushCalls.length}`)
+      ok(xbk.App._pendingWork.includes('failed:1'),
+        `dry-run 轮不得清掉上一轮的真实待办：${JSON.stringify(xbk.App._pendingWork)}`)
+      ok(xbk.App._forceFullFetch === true,
+        'dry-run 轮不得消耗「下一轮强制全量」：它不推送、不写缓存，一条待办也没做掉')
+      const warnDry = warnOf(log.lines)
+      ok(warnDry.length === 1,
+        `dry-run 轮同样要写一行「上一轮留下待办」WARN：${JSON.stringify(log.lines)}`)
+
+      // 第 3 轮（真轮）：首跳必须无条件下。若它带了 If-None-Match，上游会回 304，
+      // 只能靠 304 护栏重拉兜底 —— 那种情况下 gotCalls 会变成 2 次、首跳 headers 也带条件头。
+      if (origDryRun === undefined) delete process.env.XBK_DRY_RUN
+      else process.env.XBK_DRY_RUN = origDryRun
+      gotCalls = []
+      log.lines.length = 0
+      const s3 = await xbk.run()
+      const h3 = gotCalls[0].opts.headers || {}
+      ok(gotCalls.length === 1,
+        `下一真轮的第一跳就该是无条件请求（不得靠护栏重拉兜底），实际请求 ${gotCalls.length} 次`)
+      ok(!h3['If-None-Match'] && !h3['If-Modified-Since'],
+        `dry-run 之后的第一真轮首跳不得带条件头：${JSON.stringify(h3)}`)
+      ok(s3.reused !== true && s3.pushed === 1,
+        `第 3 轮必须重推那条待办：reused=${s3.reused}、pushed=${s3.pushed}`)
+      ok(pushCalls.length === 1, `三轮累计成功推送 1 条（第 1 轮失败、第 2 轮预演），实际 ${pushCalls.length}`)
+      ok(xbk.App._pendingWork.length === 0 && xbk.App._forceFullFetch === false,
+        `待办做完后必须清空清单并解除强制全量：${JSON.stringify(xbk.App._pendingWork)}`)
+      // 第 3 轮（真轮）同样有待办 ⇒ 也写这行 WARN；两轮文案必须逐字一致（同口径）
+      const warnReal = warnOf(log.lines)
+      ok(warnReal.length === 1, `真待办轮也要写这行 WARN：${JSON.stringify(log.lines)}`)
+      ok(warnDry[0] === warnReal[0], `dry-run 轮与真轮的 WARN 文案必须一致：${warnDry[0]} vs ${warnReal[0]}`)
+    } finally {
+      if (origDryRun === undefined) delete process.env.XBK_DRY_RUN
+      else process.env.XBK_DRY_RUN = origDryRun
+      notifyFail = false
+      log.restore()
+    }
+  })
+
   await test('B9 空串/非字符串验证码（app 层）：进程内状态是脏值也不得发出任何条件头', async () => {
     for (const dirty of [{ etag: '' }, { etag: 123 }, { lastModified: '' }, { etag: {}, lastModified: [] }]) {
       reset()
