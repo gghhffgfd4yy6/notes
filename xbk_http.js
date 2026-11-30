@@ -21,6 +21,18 @@ function redactUrlForLog (url) {
   }
 }
 
+// g1（条件请求）：把响应头里的 ETag / Last-Modified 取成可回传的验证码。
+// 只在 withMeta 路径上使用——两种拼写（小写普通对象 / WHATWG Headers）都要认，
+// 取不到就是 null（调用方据此退回无条件请求，绝不把空串当验证码发出去）。
+function readValidators (headers) {
+  const bag = headers && typeof headers === 'object' ? headers : {}
+  const read = (name) => {
+    const raw = typeof bag.get === 'function' ? bag.get(name) : bag[name]
+    return typeof raw === 'string' && raw.length > 0 ? raw : null
+  }
+  return { etag: read('etag'), lastModified: read('last-modified') }
+}
+
 function parseJsonBody (text) {
   // 上游可能返回带 UTF-8 BOM（U+FEFF）的合法 JSON：JSON.parse 对它直接抛错，
   // 旧实现会归成 ERR_BODY_NOT_JSON（xbk_failure_policy 的 PERMANENT 集合）→ 常驻循环永久停推。
@@ -43,8 +55,14 @@ function parseJsonBody (text) {
   }
 }
 
+// g1：`options.withMeta === true` 时返回值从「解析后的 body」变成
+// `{ notModified, statusCode, headers: { etag, lastModified }, body }`，供条件请求调用方取验证码，
+// 并把 304 当「未修改」这个正常结果拿到（而不是抛 HTTP_304）。默认 false ⇒ 返回值与旧实现逐字一致。
 async function fetchJson (url, options = {}, maxBody = DEFAULT_MAX_BODY) {
-  const requestOptions = { ...baseRequestOptions(), ...options }
+  // g1：withMeta 是本函数自己的开关（条件请求调用方要验证码 / 要把 304 当结果），
+  // 必须从 options 里摘掉再交给 got——got 只对自己认识的选项负责，多传未知键没有保证。
+  const { withMeta = false, ...givenOptions } = options && typeof options === 'object' ? options : {}
+  const requestOptions = { ...baseRequestOptions(), ...givenOptions }
   // XHTTP-01：未显式给 timeout 时注入默认值（显式值优先，含 got 接受的对象形态）。
   if (requestOptions.timeout === undefined) requestOptions.timeout = DEFAULT_TIMEOUT_MS
   const detailedProfile = process.env.XBK_PROFILE === '3'
@@ -52,9 +70,19 @@ async function fetchJson (url, options = {}, maxBody = DEFAULT_MAX_BODY) {
   if (detailedProfile) console.log(`[profile api] start url=${redactUrlForLog(url)}`)
   // 集成测试的 got mock 只提供 promise API；生产官方 got 提供 stream API，走可限流的真实路径。
   if (!got.stream) {
-    const body = await got(url, requestOptions).json()
+    const response = await got(url, requestOptions)
+    const statusCode = response && response.statusCode
+    // g1：withMeta 下的 304 是「未修改」这个正常结果——此时没有响应体，不能去 .json()。
+    if (withMeta && statusCode === 304) {
+      if (detailedProfile) console.log(`[profile api] notModified totalMs=${Date.now() - started} transport=mock`)
+      return { notModified: true, statusCode: 304, headers: readValidators(response.headers), body: null }
+    }
+    const body = await response.json()
     if (detailedProfile) console.log(`[profile api] complete totalMs=${Date.now() - started} transport=mock`)
-    return body
+    // 不传 withMeta 时返回值与旧实现逐字一致（解析后的 body 本身）
+    return withMeta
+      ? { notModified: false, statusCode: statusCode || 200, headers: readValidators(response && response.headers), body }
+      : body
   }
 
   const limit = Number.isFinite(maxBody) && maxBody > 0 ? maxBody : DEFAULT_MAX_BODY
@@ -111,6 +139,15 @@ async function fetchJson (url, options = {}, maxBody = DEFAULT_MAX_BODY) {
       // 走非 JSON 码）。3xx 的失败归类已在 xbk_failure_policy.classifyOne 显式归为 permanent（确定性重定向，
       // 重试同一 URL 结果不变），不再借 ERR_BODY_NOT_JSON 的永久语义，也不会落 UNKNOWN=可重试。
       if (response && response.statusCode >= 300) {
+        // g1：withMeta（条件请求调用方）下 304 是「未修改」这个**正常结果**，不是 HTTP 层错误：
+        // 响应体按协议必然为空，走下面的解析分支只会报 ERR_EMPTY_BODY。未声明 withMeta 的调用方
+        // 语义一字不变——304 仍按 XHTTP-06 抛 HTTP_304（不得因为本功能把别人的错误路径改掉）。
+        if (withMeta && response.statusCode === 304) {
+          settled = true
+          if (detailedProfile) console.log(`[profile api] notModified totalMs=${Date.now() - started} bytes=${total}`)
+          resolve({ notModified: true, statusCode: 304, headers: readValidators(response.headers), body: null })
+          return
+        }
         const err = new Error(`HTTP ${response.statusCode}`)
         err.code = `HTTP_${response.statusCode}`
         err.response = { statusCode: response.statusCode, body: text, headers: response.headers }
@@ -124,7 +161,14 @@ async function fetchJson (url, options = {}, maxBody = DEFAULT_MAX_BODY) {
           const timings = stream.timings && stream.timings.phases ? stream.timings.phases : {}
           console.log(`[profile api timing] wait=${profileMs(timings.wait)} dns=${profileMs(timings.dns)} tcp=${profileMs(timings.tcp)} tls=${profileMs(timings.tls)} request=${profileMs(timings.request)} firstByte=${profileMs(timings.firstByte)} download=${profileMs(timings.download)} responseAt=${response ? responseAtMs : 'n/a'} firstDataAt=${firstDataAt ? firstDataAt - started : 'n/a'} downloadEnd=${endedAt - started} parse=${Date.now() - endedAt} total=${Date.now() - started} bytes=${total}`)
         }
-        resolve(body)
+        resolve(withMeta
+          ? {
+              notModified: false,
+              statusCode: (response && response.statusCode) || 200,
+              headers: readValidators(response && response.headers),
+              body
+            }
+          : body)
       } catch (e) { finishReject(e) }
     })
   })

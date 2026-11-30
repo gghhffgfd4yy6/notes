@@ -15,6 +15,10 @@ const notifyPath = require.resolve('./xbk_sendNotify_slim')
 
 let gotCalls = []
 let fakeData = []
+// g1（条件请求）：mock 响应的状态码与响应头。304 用例把 gotStatus 设成 304、gotHeaders 带 etag，
+// 用来驱动「上一轮 200 留下的验证码 ⇒ 下一轮带 If-None-Match ⇒ 服务端判未修改」这条链路。
+let gotStatus = 200
+let gotHeaders = {}
 let failCount = 0 // 5xx 类失败次数（无 response，会重试）
 let fail4xx = false // 4xx 失败（带 response，不重试）
 let failTimeout = false // 超时失败（code=ETIMEDOUT，会重试）
@@ -60,8 +64,12 @@ require.cache[gotPath].exports = (url, opts) => {
     throw new Error('boom')
   }
   return {
+    statusCode: gotStatus,
+    headers: gotHeaders,
     json: async () => {
-    // 非 JSON 响应（真实 got 的 .json() 会抛 "Response is not JSON" → fetchData 应重试）
+      // g1：304 按协议没有响应体（真实 got 会返回空体），这里显式抛错把「304 不该走解析」钉死
+      if (gotStatus === 304) throw new Error('304 不应有响应体，也不该被 JSON.parse')
+      // 非 JSON 响应（真实 got 的 .json() 会抛 "Response is not JSON" → fetchData 应重试）
       if (failNonJson) { failNonJson = false; throw new Error('Response is not JSON: <html>') }
       return fakeData
     }
@@ -404,6 +412,8 @@ function reset () {
   gotCalls = []
   pushCalls = []
   fakeData = []
+  gotStatus = 200
+  gotHeaders = {}
   failCount = 0
   fail4xx = false
   fail425Once = false
@@ -1468,6 +1478,99 @@ console.log('========================================\n');
     ok(headers && /^xbk-push-script\/\d+\.\d+\.\d+$/.test(headers['User-Agent']),
         `UA 应含 semver 版本号: ${headers['User-Agent']}`)
     ok(headers && headers.Accept === 'application/json', '应带 Accept')
+  })
+
+  // ==================== 7.16b g1 条件请求（ETag / If-Modified-Since） ====================
+  console.log('\n📂 7.16b g1 条件请求（304 跳过）')
+
+  // 该 pushUrl 对应的判重缓存文件快照（不存在返回 null）——「304 不写缓存」的判据是它一字不变
+  const cacheSnapshot = (suffix) => {
+    const p = path.join(CACHE_DIR, `${suffix}.json`)
+    if (!fs.existsSync(p)) return null
+    const st = fs.statSync(p)
+    return { text: fs.readFileSync(p, 'utf8'), mtimeMs: st.mtimeMs, size: st.size }
+  }
+  const lastSummaryOf = () => lastRunSummary(parseRunLogRows(fs.readFileSync(path.join(CACHE_DIR, 'run.log'), 'utf8')))
+
+  await test('g1 首轮无副本不带条件头，200 的 ETag 成为下一轮的 If-None-Match', async () => {
+    reset()
+    setPushUrl('t_g1_etag')
+    gotHeaders = { etag: '"v1"', 'last-modified': 'Mon, 01 Dec 2025 00:00:00 GMT' }
+    fakeData = [makeItem({ id: 1 })]
+    await xbk.run()
+    ok(gotCalls.length === 1, `首轮应只发一次请求，实际 ${gotCalls.length}`)
+    const firstHeaders = gotCalls[0].opts.headers || {}
+    ok(!firstHeaders['If-None-Match'] && !firstHeaders['If-Modified-Since'],
+      `首轮没有本地副本，不得带任何条件头：${JSON.stringify(firstHeaders)}`)
+    gotCalls = []
+    gotStatus = 304 // 第二轮：服务端判未修改
+    const summary = await xbk.run()
+    ok(gotCalls.length === 1, `304 轮只发一次请求，实际 ${gotCalls.length}`)
+    ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"v1"',
+      `第二轮应带上一轮的 ETag，实际 ${JSON.stringify(gotCalls[0].opts.headers)}`)
+    ok(summary && summary.reused === true, `304 轮的摘要应标 reused=true，实际 ${JSON.stringify(summary)}`)
+  })
+
+  await test('g1 304 跳过本轮：不推送、不去重、不写缓存，run.log 记 reused=1', async () => {
+    reset()
+    setPushUrl('t_g1_skip')
+    gotHeaders = { etag: '"v1"' }
+    fakeData = [makeItem({ id: 11 })]
+    await xbk.run() // 首轮 200：推 1 条 + 落盘判重缓存
+    ok(pushCalls.length === 1, `首轮应推送 1 条，实际 ${pushCalls.length}`)
+    const before = cacheSnapshot('t_g1_skip')
+    ok(before && before.size > 0, '首轮应写出非空判重缓存')
+    pushCalls = []
+    gotCalls = []
+    gotStatus = 304
+    const summary = await xbk.run()
+    ok(pushCalls.length === 0, '304 轮不得推送')
+    const after = cacheSnapshot('t_g1_skip')
+    ok(after && after.text === before.text && after.mtimeMs === before.mtimeMs,
+      '304 轮不得改写判重缓存（内容与 mtime 都必须一字不变）')
+    ok(summary && summary.total === 0 && summary.dedup === 0 && summary.pushed === 0 && summary.reused === true,
+      `304 轮摘要应为全 0 + reused=true，实际 ${JSON.stringify(summary)}`)
+    const last = lastSummaryOf()
+    ok(last && last.extras.reused === 1, `run.log 摘要行应有 reused=1，实际 ${JSON.stringify(last && last.extras)}`)
+    ok(last.counters.total === 0 && last.counters.pushed === 0 && last.counters.failed === 0,
+      `304 轮摘要计数应全 0（控制台统计不被污染），实际 ${JSON.stringify(last.counters)}`)
+  })
+
+  await test('g1 开关关闭（XBK_CONDITIONAL_FETCH=0）时行为同现状：不带条件头、照常全量处理', async () => {
+    reset()
+    setPushUrl('t_g1_off')
+    const origFlag = process.env.XBK_CONDITIONAL_FETCH
+    process.env.XBK_CONDITIONAL_FETCH = '0'
+    try {
+      gotHeaders = { etag: '"v1"' }
+      fakeData = [makeItem({ id: 21 })]
+      await xbk.run()
+      gotCalls = []
+      fakeData = [makeItem({ id: 22 })]
+      await xbk.run()
+      ok((gotCalls[0].opts.headers || {})['If-None-Match'] === undefined,
+        `开关关闭后不得带 If-None-Match，实际 ${JSON.stringify(gotCalls[0].opts.headers)}`)
+      ok(pushCalls.length === 2, `开关关闭时两轮都照常全量处理并推送，实际 ${pushCalls.length} 条`)
+    } finally {
+      if (origFlag === undefined) delete process.env.XBK_CONDITIONAL_FETCH
+      else process.env.XBK_CONDITIONAL_FETCH = origFlag
+    }
+  })
+
+  await test('g1 带条件头时 5xx 仍按原语义重试（条件请求不改变失败/重试路径）', async () => {
+    reset()
+    setPushUrl('t_g1_retry')
+    gotHeaders = { etag: '"v1"' }
+    fakeData = [makeItem({ id: 31 })]
+    await xbk.run() // 建立验证码
+    gotCalls = []
+    failCount = 1 // 下一轮第一次 5xx（无 response ⇒ 可重试），第二次成功
+    fakeData = [makeItem({ id: 32 })]
+    await xbk.run()
+    ok(gotCalls.length === 2, `5xx 应重试一次（共 2 次请求），实际 ${gotCalls.length}`)
+    ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"v1"',
+      `重试前那次也应带条件头，实际 ${JSON.stringify(gotCalls[0].opts.headers)}`)
+    ok(pushCalls.length === 2, `重试成功后应正常推送新条目（共 2 条），实际 ${pushCalls.length}`)
   })
 
   // ==================== 7.17 并行推送模式 ====================

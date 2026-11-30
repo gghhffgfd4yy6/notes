@@ -23,6 +23,11 @@ const { spawn } = require('node:child_process')
 const { EventEmitter } = require('node:events')
 const { PassThrough } = require('node:stream')
 
+// g1 条件请求在这里必须关掉：本文件用真实上游、同一 worker 进程连跑两轮（dry-run 不写判重缓存），
+// 打开时第二轮会按设计收到 304 ⇒ total=0，而一次性 spawn（新进程、无验证码）是全量 20 条，
+// 「第二轮计数与一次性 spawn 一致」这条状态隔离断言就变成 0 vs 20 的假红。条件请求本身由
+// test_app.js / test_app_unit.js / test_http.js / test_network.js 覆盖，不在本文件的口径内。
+process.env.XBK_CONDITIONAL_FETCH = '0'
 const ROOT = __dirname
 const ENTRY = path.join(ROOT, 'xbk_function_v3.js')
 const TMP = path.join(ROOT, 'scratch', `xbk-worker-${process.pid}-${Date.now()}`)
@@ -306,7 +311,10 @@ Module._load = function (request, parent, isMain) {
   const exported = origLoad.apply(this, arguments)
   if (request === './xbk_http' && exported && !exported.__xbkEmptyList) {
     exported.__xbkEmptyList = true
-    exported.fetchJson = async () => []
+    // g1：fetchData 带 withMeta 时期望 meta 形状；不带时仍是裸数组（两种调用都要能跑通）
+    exported.fetchJson = async (url, opts) => (opts && opts.withMeta)
+      ? { notModified: false, statusCode: 200, headers: {}, body: [] }
+      : []
   }
   return exported
 }
@@ -359,7 +367,10 @@ Module._load = function (request, parent, isMain) {
   const exported = origLoad.apply(this, arguments)
   if (request === './xbk_http' && exported && !exported.__xbkEmptyList) {
     exported.__xbkEmptyList = true
-    exported.fetchJson = async () => []
+    // g1：fetchData 带 withMeta 时期望 meta 形状；不带时仍是裸数组（两种调用都要能跑通）
+    exported.fetchJson = async (url, opts) => (opts && opts.withMeta)
+      ? { notModified: false, statusCode: 200, headers: {}, body: [] }
+      : []
   }
   return exported
 }

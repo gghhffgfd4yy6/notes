@@ -16,7 +16,7 @@ const skipEnv = (why) => { envSkips.push(why); console.log('  ⏭ SKIP（环境�
 function makeNetwork (opts = {}) {
   const {
     retry = 2, timeout = 5000, failTimes = 0, errorCode, permanentCodes,
-    responseHeaders, sleep,
+    responseHeaders, sleep, metaResult,
     pushUrl = 'https://api.example.com/push', profile3 = false,
     prewarmDns = async () => ({ ok: true, elapsedMs: 1, family: 'ipv4' }),
     loggerWarn = true
@@ -41,6 +41,8 @@ function makeNetwork (opts = {}) {
       if (statusCode !== undefined) e.response = { statusCode, headers: responseHeaders } // net-7：Retry-After 载体
       throw e
     }
+    // g1：给了 metaResult 就按 fetchJson 的 withMeta 形状返回（{ notModified, statusCode, headers, body }）
+    if (metaResult !== undefined) return metaResult
     return { ok: true, calls }
   }
   const net = createNetwork({
@@ -573,6 +575,52 @@ function makeNetwork (opts = {}) {
     const calls = src.match(/createNetwork\s*\(/g) || []
     assert.strictEqual(calls.length, 1,
       `createNetwork 只应出现在 makeNetwork 工厂里，实际 ${calls.length} 处：手抄调用点会与工厂漂移（C5-052）`)
+  }
+
+  // 28. g1 条件请求：验证码 → 请求头映射、304 作为成功结果、无参数时旧形状不变。
+  //     这三条锁住「条件请求是显式 opt-in」：不带 options 的调用方请求头与返回值都不变。
+  {
+    // 28a. ETag 优先：带 If-None-Match + withMeta，返回 data/etag/lastModified
+    const a = makeNetwork({ retry: 0, metaResult: { notModified: false, statusCode: 200, headers: { etag: '"e1"', lastModified: 'LM' }, body: [{ id: 1 }] } })
+    const r = await a.net.fetchData({ conditional: { etag: '"e1"', lastModified: 'LM' } })
+    const headers = a.getRequestOptions()[0].headers
+    assert.strictEqual(headers['If-None-Match'], '"e1"', '有 ETag 时必须发 If-None-Match')
+    assert.strictEqual(headers['If-Modified-Since'], undefined, 'ETag 优先，不得同时发 If-Modified-Since')
+    assert.strictEqual(a.getRequestOptions()[0].withMeta, true, '条件请求必须要求回报验证码（withMeta）')
+    assert.deepStrictEqual(r, { notModified: false, data: [{ id: 1 }], etag: '"e1"', lastModified: 'LM' },
+      '200 必须把数据与验证码一起返回')
+
+    // 28b. 只有 Last-Modified 时退回 If-Modified-Since
+    const b = makeNetwork({ retry: 0, metaResult: { notModified: false, statusCode: 200, headers: {}, body: [] } })
+    await b.net.fetchData({ conditional: { lastModified: 'Tue, 02 Dec 2025 00:00:00 GMT' } })
+    const hb = b.getRequestOptions()[0].headers
+    assert.strictEqual(hb['If-Modified-Since'], 'Tue, 02 Dec 2025 00:00:00 GMT', '没有 ETag 时必须退回 If-Modified-Since')
+    assert.strictEqual(hb['If-None-Match'], undefined, '没有 ETag 时不得发 If-None-Match')
+
+    // 28c. 304 = 成功结果：不重试（retry=2 也只请求一次），返回 notModified
+    const c = makeNetwork({ retry: 2, metaResult: { notModified: true, statusCode: 304, headers: {}, body: null } })
+    const rc = await c.net.fetchData({ conditional: { etag: '"e1"' } })
+    assert.deepStrictEqual(rc, { notModified: true, data: null, etag: null, lastModified: null },
+      '304 必须原样透出 notModified（不走失败归类）')
+    assert.strictEqual(c.getCalls(), 1, '304 是成功结果，不得重试')
+
+    // 28d. 无参数调用：请求头与返回值都与改动前一致（不带条件头、不带 withMeta、直接返回数据）
+    const d = makeNetwork({ retry: 0 })
+    const rd = await d.net.fetchData()
+    const hd = d.getRequestOptions()[0].headers
+    assert.strictEqual(hd['If-None-Match'], undefined, '无参数调用不得带条件头')
+    assert.strictEqual(hd['If-Modified-Since'], undefined, '无参数调用不得带条件头')
+    assert.strictEqual(d.getRequestOptions()[0].withMeta, undefined, '无参数调用不得要求验证码（等价旧行为）')
+    assert.strictEqual(rd.ok, true, '无参数调用必须原样返回 fetchJson 的结果（旧形状）')
+    assert.strictEqual(d.getCalls(), 1, '无参数调用只请求一次')
+
+    // 28e. 带条件头时 5xx 仍按旧语义重试（条件请求不改失败/重试路径）
+    const e = makeNetwork({ retry: 1, statusCode: 503, failTimes: 1, metaResult: { notModified: false, statusCode: 200, headers: { etag: '"e2"' }, body: [{ id: 2 }] } })
+    const re = await e.net.fetchData({ conditional: { etag: '"e1"' } })
+    assert.strictEqual(e.getCalls(), 2, '5xx 应重试一次')
+    assert.strictEqual(e.getRequestOptions()[1].headers['If-None-Match'], '"e1"', '重试请求仍带同一条件头')
+    assert.deepStrictEqual(re.data, [{ id: 2 }], '重试成功后应返回新数据')
+    assert.strictEqual(re.etag, '"e2"', '重试成功后应更新验证码')
   }
 
   console.log('test_network OK')

@@ -89,7 +89,11 @@ const httpPath = require.resolve('./xbk_http');
 const agentsPath = require.resolve('./xbk_agents');
 const notifyPath = require.resolve('./xbk_sendNotify_slim');
 require.cache[httpPath] = { id: httpPath, filename: httpPath, loaded: true, exports: {
-    fetchJson: async () => [],
+    // g1：fetchData 传 withMeta 时期望 { notModified, statusCode, headers, body } 这个 meta 形状；
+    //     不带时仍是裸数组（旧形状），替身必须两种调用都如实回答
+    fetchJson: async (url, opts) => (opts && opts.withMeta)
+        ? { notModified: false, statusCode: 200, headers: {}, body: [] }
+        : [],
 } };
 require.cache[agentsPath] = { id: agentsPath, filename: agentsPath, loaded: true, exports: {
     prewarmDns: async () => { events.push('dns-warmup'); return { ok: true }; },
@@ -171,7 +175,7 @@ const missingProbe = `
     };
     let fetched = false;
     const httpPath = require.resolve('./xbk_http');
-    require.cache[httpPath] = { id: httpPath, filename: httpPath, loaded: true, exports: { fetchJson: async () => { fetched = true; return []; } } };
+    require.cache[httpPath] = { id: httpPath, filename: httpPath, loaded: true, exports: { fetchJson: async (url, opts) => { fetched = true; return (opts && opts.withMeta) ? { notModified: false, statusCode: 200, headers: {}, body: [] } : []; } } };
     const xbk = require('./xbk_function_v3');
     // 应用侧的缓存目录来自 Config.cache.dir（不读 XBK_CACHE_DIR），探针必须显式改写，
     // 否则这一轮真实 run() 会写进仓库生产 run.log。

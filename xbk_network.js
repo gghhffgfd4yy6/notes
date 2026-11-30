@@ -147,8 +147,20 @@ function createNetwork ({
     /**
        * 拉取数据，失败自动重试
        * 官方 got 自带 retry；这里显式关闭内置重试，由主流程统一实现重试、退避和 4xx 例外语义
+       *
+       * g1（条件请求）：`options.conditional = { etag, lastModified }` 时本条请求带
+       * If-None-Match（有 ETag）/ If-Modified-Since（只有 Last-Modified）；`options.meta === true`
+       * 时只要求额外回报验证码。两者任一成立 ⇒ 返回 `{ notModified, data, etag, lastModified }`，
+       * 304 作为**成功**结果直接返回（不重试、不进失败归类）；都不传 ⇒ 返回值与旧实现一字不差
+       * （数组），既有调用方零改动。
      */
-    async fetchData () {
+    async fetchData (options = {}) {
+      const opts = options && typeof options === 'object' ? options : {}
+      // 空串/非字符串一律当「没有验证码」——绝不发出空的 If-None-Match（会被服务端当通配、判成 304）
+      const conditional = opts.conditional && typeof opts.conditional === 'object' ? opts.conditional : null
+      const etag = conditional && typeof conditional.etag === 'string' ? conditional.etag : ''
+      const lastModified = conditional && typeof conditional.lastModified === 'string' ? conditional.lastModified : ''
+      const wantMeta = opts.meta === true || conditional !== null
       let lastErr
       // v3.223：延迟加载推送模块（含 got）——与接口请求并行，主流程不必先等模块加载完成
       getNotify().catch(() => { /* 加载失败由推送阶段真实报错，这里不阻塞接口 */ })
@@ -191,13 +203,29 @@ function createNetwork ({
           const result = await fetchJson(Config.api.pushUrl, {
             timeout: resolveTimeoutMs(), // net-3：非法 timeout 告警 + 回落默认，不得原样传入 HTTP 层
             retry: { limit: 0 },
+            // g1：wantMeta 走 fetchJson 的自有开关（它会被摘下，不会进 got 的请求选项）
+            ...(wantMeta ? { withMeta: true } : {}),
             headers: {
               'User-Agent': `xbk-push-script/${PKG_VERSION}`,
-              Accept: 'application/json'
+              Accept: 'application/json',
+              // g1：ETag 优先（强/弱校验都支持），没有 ETag 才退回 Last-Modified；两者都没有就不带条件头
+              ...(etag ? { 'If-None-Match': etag } : (lastModified ? { 'If-Modified-Since': lastModified } : {}))
             }
           })
           if (PROFILE3) logger.log(`[profile api attempt] success=${attempt + 1}/${maxRetry + 1}`)
-          return result
+          if (!wantMeta) return result
+          // g1：304（未修改）与 200 都是本轮的成功结果——304 直接返回、不重试也不再走下面的失败归类。
+          if (result && result.notModified === true) {
+            if (PROFILE3) logger.log('[profile api conditional] notModified=true')
+            return { notModified: true, data: null, etag: null, lastModified: null }
+          }
+          const headers = result && result.headers && typeof result.headers === 'object' ? result.headers : {}
+          return {
+            notModified: false,
+            data: result ? result.body : null,
+            etag: typeof headers.etag === 'string' ? headers.etag : null,
+            lastModified: typeof headers.lastModified === 'string' ? headers.lastModified : null
+          }
         } catch (e) {
           lastErr = e
           // net-1：不可重试判定不能只看 HTTP 状态码——无 response 的错误（JSON 契约错误 ERR_BODY_NOT_JSON、

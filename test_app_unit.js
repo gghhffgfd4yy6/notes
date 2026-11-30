@@ -138,7 +138,7 @@ function makeApp (over = {}) {
       writeAppliedSnapshot: () => true,
       readAppliedSnapshot: () => ({ status: 'missing' })
     },
-    Network: {},
+    Network: over.Network || {},
     Pusher: {},
     fs: Object.assign({ existsSync: () => stub.exists }, over.fs),
     path,
@@ -7213,6 +7213,150 @@ checkAsync('O4-5 规则 revision 变化才清用户正则缓存：首轮 1 次�
   const third = await runPrepareQuiet(h.App, h.ctxOf())
   assert.strictEqual(third.rules.active.revision, 2, '第三轮必须读到 revision 2')
   assert.strictEqual(clears, 2, `revision 变化必须清一次（实测 ${clears} 次）`)
+})
+
+// ===== g1：条件请求（ETag / If-Modified-Since）——304 早退与护栏 =====
+// 这些用例直接驱动 App._runFetch/_runReused，注入假的 Network.fetchData：抓取阶段是 304 语义的
+// 唯一落点，用集成套件（test_app.js）造「上一轮 200、这一轮 304」要跨轮维护 mock 头，代价更高。
+const { parseRunSummaryLine: parseSummaryLine } = require('./xbk_state_schema')
+const G1_PUSH_URL = 'https://t.local/plus/json/push.json'
+
+function makeConditionalApp (fetchImpl, pushUrl = G1_PUSH_URL) {
+  const calls = []
+  const app = makeApp({
+    Config: { api: { pushUrl } },
+    Network: {
+      fetchData: async (opts) => {
+        calls.push(opts)
+        return fetchImpl(opts, calls.length)
+      }
+    }
+  })
+  return { app, calls }
+}
+
+function g1Ctx () {
+  return { runStart: Date.now() - 5, timings: {}, checkpoint: () => {}, warmup: {}, reused: false, fetched: null, dryRun: false, summary: null }
+}
+
+checkAsync('g1 无副本：首轮只要求验证码（不带条件头），200 后记住 ETag 与内容副本', async () => {
+  const { app, calls } = makeConditionalApp(() => ({ notModified: false, data: [{ id: 1 }], etag: '"e1"', lastModified: 'LM' }))
+  const ctx = g1Ctx()
+  await app._runFetch(ctx)
+  assert.deepStrictEqual(calls[0], { meta: true }, '无本地副本时不得带 conditional（只要求回报验证码）')
+  assert.deepStrictEqual(ctx.fetched, [{ id: 1 }], '200 的数据必须进 ctx.fetched')
+  assert.strictEqual(ctx.reused, false, '200 轮不得被判成跳过')
+  assert.deepStrictEqual(app._conditionalFetch, { url: G1_PUSH_URL, etag: '"e1"', lastModified: 'LM', body: [{ id: 1 }] },
+    '200 后应记住验证码 + 内容副本（只存内存）')
+  await app._runFetch(g1Ctx())
+  assert.deepStrictEqual(calls[1], { conditional: { etag: '"e1"' } }, '有 ETag 时下一轮必须带 If-None-Match（ETag 优先于 Last-Modified）')
+})
+
+checkAsync('g1 只有 Last-Modified 时退回 If-Modified-Since，ETag 到位后优先用 ETag', async () => {
+  const { app, calls } = makeConditionalApp(() => ({ notModified: false, data: [], etag: null, lastModified: 'Tue, 02 Dec 2025 00:00:00 GMT' }))
+  await app._runFetch(g1Ctx())
+  await app._runFetch(g1Ctx())
+  assert.deepStrictEqual(calls[1], { conditional: { lastModified: 'Tue, 02 Dec 2025 00:00:00 GMT' } },
+    '没有 ETag 时必须退回 If-Modified-Since（只带一个验证码）')
+})
+
+checkAsync('g1 304：本轮跳过（ctx.reused）、不解析、不改内容副本', async () => {
+  const { app, calls } = makeConditionalApp(() => ({ notModified: true }))
+  app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: [{ id: 1 }] }
+  const ctx = g1Ctx()
+  await app._runFetch(ctx)
+  assert.strictEqual(ctx.reused, true, '304 必须置 ctx.reused（_runLocked 据此早退）')
+  assert.strictEqual(ctx.fetched, null, '304 轮不得产生抓取结果（下游不去重、不写缓存）')
+  assert.strictEqual(calls.length, 1, '304 是成功结果，不得重拉')
+  assert.deepStrictEqual(app._conditionalFetch.body, [{ id: 1 }], '304 不得清掉内容副本（下一轮还要用同一验证码）')
+})
+
+checkAsync('g1 护栏：304 但本地无副本 ⇒ 立刻无条件重拉一次并当成本轮数据', async () => {
+  const { app, calls } = makeConditionalApp((_o, n) => n === 1
+    ? { notModified: true }
+    : { notModified: false, data: [{ id: 9 }], etag: '"e2"', lastModified: null })
+  // 状态里只剩验证码、没有内容副本（正常写路径不可达；这里显式造出来打护栏）
+  app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: null }
+  const ctx = g1Ctx()
+  await app._runFetch(ctx)
+  assert.strictEqual(calls.length, 2, '304 + 无副本必须无条件重拉一次')
+  assert.strictEqual(calls[0].conditional.etag, '"e1"', '第一次必须是条件请求（正是它换来了 304）')
+  assert.deepStrictEqual(calls[1], { meta: true }, '重拉不得再带条件头')
+  assert.deepStrictEqual(ctx.fetched, [{ id: 9 }], '重拉到的内容必须当成本轮数据')
+  assert.strictEqual(ctx.reused, false, '重拉成功后本轮不得被判成跳过')
+  assert.strictEqual(app._conditionalFetch.etag, '"e2"', '重拉后应更新验证码')
+})
+
+checkAsync('g1 护栏兜底：重拉仍是 304 ⇒ 清空验证码（否则每轮白跑两次请求）', async () => {
+  const { app, calls } = makeConditionalApp(() => ({ notModified: true }))
+  app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: 'LM', body: null }
+  const ctx = g1Ctx()
+  await app._runFetch(ctx)
+  assert.strictEqual(calls.length, 2, '仍应尝试一次无条件重拉')
+  assert.strictEqual(ctx.reused, true, '重拉还是 304 ⇒ 本轮仍按「未修改」跳过')
+  assert.strictEqual(app._conditionalFetch.etag, null, '必须清空 ETag，否则下一轮条件头还会换来 304')
+  assert.strictEqual(app._conditionalFetch.lastModified, null, 'Last-Modified 也必须清空（只剩它仍会发条件头）')
+  await app._runFetch(g1Ctx())
+  assert.deepStrictEqual(calls[2], { meta: true }, '验证码清空后下一轮必须退回全量拉')
+})
+
+checkAsync('g1 注入的旧 Network 返回裸数组（旧返回值）：按全量数据处理、不误判 304', async () => {
+  const { app } = makeConditionalApp(() => [{ id: 3 }])
+  app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: [{ id: 1 }] }
+  const ctx = g1Ctx()
+  await app._runFetch(ctx)
+  assert.deepStrictEqual(ctx.fetched, [{ id: 3 }], '裸数组必须当成本轮数据（不是 undefined）')
+  assert.strictEqual(ctx.reused, false, '不得把旧返回值误判成「未修改」')
+  assert.strictEqual(app._conditionalFetch.etag, null, '旧形状没有验证码可记 ⇒ 清空，下一轮继续全量拉')
+})
+
+checkAsync('g1 304 摘要行：reused=1、计数全 0、cachesaved=1（可被生产解析器读回）', async () => {
+  const { app } = makeConditionalApp(() => ({ notModified: true }))
+  app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: [{ id: 1 }] }
+  const lines = []
+  app._writeRunLog = (line) => { lines.push(line) }
+  const ctx = g1Ctx()
+  await app._runFetch(ctx)
+  const summary = app._runReused(ctx)
+  assert.strictEqual(lines.length, 1, '304 轮到 run.log 只写一行摘要')
+  const parsed = parseSummaryLine(lines[0].trim())
+  assert.ok(parsed, `摘要行必须能被生产解析器解析：${JSON.stringify(lines[0])}`)
+  assert.strictEqual(parsed.extras.reused, 1, 'run.log 必须有 reused=1 这个可核对标记')
+  assert.deepStrictEqual(parsed.counters, { total: 0, dedup: 0, filtered: 0, truncated: 0, pushed: 0, failed: 0 },
+    '304 轮摘要计数必须全 0（控制台统计与推送口径不被污染）')
+  assert.strictEqual(parsed.extras.cachesaved, 1, '304 轮不是落盘失败（cachesaved=0 会被控制台标「未落盘」）')
+  assert.strictEqual(summary.reused, true)
+  assert.strictEqual(summary.cacheSaved, true, 'cacheSaved=false 会被 classifySummary 判成可重试失败 ⇒ 非零退出码')
+})
+
+checkAsync('g1 开关关闭（XBK_CONDITIONAL_FETCH=0）：按旧口径无参调用、不带条件头、不认 304', async () => {
+  const origFlag = process.env.XBK_CONDITIONAL_FETCH
+  process.env.XBK_CONDITIONAL_FETCH = '0'
+  try {
+    // 开关关闭时 Network 只能走旧路径：返回值就是数组本身（不是 meta 形状）
+    const { app, calls } = makeConditionalApp(() => [{ id: 7 }])
+    app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: [{ id: 1 }] }
+    const ctx = g1Ctx()
+    await app._runFetch(ctx)
+    assert.strictEqual(calls[0], undefined, '开关关闭时必须无参调用 fetchData()（与改动前逐字一致）')
+    assert.deepStrictEqual(ctx.fetched, [{ id: 7 }], '开关关闭时数据照常进 ctx.fetched')
+    assert.strictEqual(ctx.reused, false, '开关关闭时不得有「跳过本轮」这条路径')
+  } finally {
+    if (origFlag === undefined) delete process.env.XBK_CONDITIONAL_FETCH
+    else process.env.XBK_CONDITIONAL_FETCH = origFlag
+  }
+})
+
+checkAsync('g1 换源（pushUrl 变了）不得复用旧验证码；服务端不给验证码时自动降级为全量拉', async () => {
+  const { app, calls } = makeConditionalApp(() => ({ notModified: false, data: [], etag: null, lastModified: null }))
+  app._conditionalFetch = { url: 'https://old.local/plus/json/push.json', etag: '"old"', lastModified: null, body: [{ id: 1 }] }
+  await app._runFetch(g1Ctx())
+  assert.deepStrictEqual(calls[0], { meta: true }, '换源后旧验证码作废：第一轮不得带条件头')
+  assert.strictEqual(app._conditionalFetch.etag, null, '服务端没给 ETag 时必须清空验证码')
+  assert.strictEqual(app._conditionalFetch.url, G1_PUSH_URL, '状态应记到当前 pushUrl 上')
+  const ctx2 = g1Ctx()
+  await app._runFetch(ctx2)
+  assert.deepStrictEqual(calls[1], { meta: true }, '没有验证码时下一轮继续全量拉（绝不发空条件头）')
 })
 
 // ===== 异步用例执行（必须留在文件末尾）=====

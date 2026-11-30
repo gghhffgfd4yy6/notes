@@ -490,6 +490,63 @@ async function withProfileLog (profile, fn) {
     }
   })
 
+  // G1. g1 条件请求：`withMeta: true` 时 200 带回 ETag / Last-Modified，304 是「未修改」这个正常结果；
+  //     未声明 withMeta 的调用方语义一字不变（304 仍按 XHTTP-06 抛 HTTP_304，见上面第 16 组）。
+  {
+    let seenOptions = null
+    const restore = installMockStream({
+      response: { statusCode: 200, headers: { etag: '"v1"', 'last-modified': 'Mon, 01 Dec 2025 00:00:00 GMT' } },
+      chunks: ['{"a":1}'],
+      onOptions: (_url, opts) => { seenOptions = opts }
+    })
+    try {
+      const r = await fetchJson('https://api.example.com/x', { withMeta: true })
+      assert.strictEqual(r.notModified, false, '200 必须标 notModified=false')
+      assert.strictEqual(r.statusCode, 200)
+      assert.deepStrictEqual(r.body, { a: 1 }, '200 的 body 仍是解析后的 JSON')
+      assert.deepStrictEqual(r.headers, { etag: '"v1"', lastModified: 'Mon, 01 Dec 2025 00:00:00 GMT' },
+        '200 必须把 ETag / Last-Modified 一并带回（键名归一成 etag/lastModified）')
+    } finally { restore() }
+    assert.strictEqual(Object.prototype.hasOwnProperty.call(seenOptions, 'withMeta'), false,
+      'withMeta 是本函数自己的开关，不得漏进 got 的请求选项')
+  }
+
+  // G2. 304 + withMeta：没有响应体、不解析，直接作为「未修改」结果返回。
+  {
+    const restore = installMockStream({ response: { statusCode: 304, headers: { etag: '"v1"' } }, chunks: [] })
+    try {
+      const r = await fetchJson('https://api.example.com/x', { withMeta: true })
+      assert.strictEqual(r.notModified, true, 'withMeta 下 304 必须是「未修改」结果而不是错误')
+      assert.strictEqual(r.statusCode, 304)
+      assert.strictEqual(r.body, null, '304 没有响应体，不得尝试解析（否则报 ERR_EMPTY_BODY）')
+      assert.strictEqual(r.headers.etag, '"v1"', '304 也可能带新 ETag')
+    } finally { restore() }
+  }
+
+  // G3. 条件请求是**显式 opt-in**：不传 withMeta 时 304 依旧抛 HTTP_304（XHTTP-06 契约不因本功能放宽）。
+  {
+    const restore = installMockStream({ response: { statusCode: 304, headers: { etag: '"v1"' } }, chunks: [] })
+    try {
+      await assert.rejects(fetchJson('https://api.example.com/x'), (e) => {
+        assert.strictEqual(e.code, 'HTTP_304', '未声明 withMeta 的调用方必须保持旧语义')
+        assert.strictEqual(classifyFailure(e).kind, 'permanent', '304 对未声明的调用方仍是永久性 HTTP 错误')
+        return true
+      }, '不声明 withMeta 时 304 应 reject')
+    } finally { restore() }
+  }
+
+  // G4. withMeta 下的 5xx 仍是错误（只有 304 被特别对待）：错误码/响应体/归类一字不变。
+  {
+    const restore = installMockStream({ response: { statusCode: 503, headers: {} }, chunks: ['oops'] })
+    try {
+      await assert.rejects(fetchJson('https://api.example.com/x', { withMeta: true }), (e) => {
+        assert.strictEqual(e.code, 'HTTP_503')
+        assert.strictEqual(e.response.body, 'oops')
+        return true
+      }, 'withMeta 不得把 5xx 也当成正常结果')
+    } finally { restore() }
+  }
+
   // C5-049 反例锁：env 切换与 console.log 劫持只允许有一处实现（withProfileLog）。
   // 再抄一份即红——此前 7 处各自手写 restore，任一处漏还原就会把 XBK_PROFILE/console.log 污染
   // 带进后续用例（顺序一变就假绿/假红）。

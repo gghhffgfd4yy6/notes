@@ -2845,3 +2845,15 @@ W3 收尾：写盘投影身份对齐 + 字节上限 `_f` 优先 + 控制台恢�
 - **测试（`TZ=UTC`）**：`test_message_store_journal.js` **33 通过 / 0 失败**（新增 J10-01…J10-06）、`test_console.js` **396 通过 / 0 失败**（新增「恢复当场按投影落盘」用例）；`test_message_store_utils.js` 152/152、`test_filter.js` 948/948、`test_utils_pure.js` 287/287、`test_status.js`、`test_qinglong_utils.js` 全绿。
 - **反向验证（逐条回退 → 跑对应套件 → 还原，恢复后 `cmp` 字节一致）**：① 去掉 `canDropBody` 门或把 `trim()` 改回 `id !== ''` ⇒ J10-01/J10-02/J10-06 红；② 淘汰顺序改回数组序 ⇒ J10-03 红（「字节上限必须淘汰最新的 `_f`，而不是最旧的已推送条目」）；③ 恢复路径写回裸文本 ⇒ `test_console` 395/1；④ drop 行改回 `drop.map(写盘投影)` ⇒ J10-05 红（实际仍带 title+content 全文）。
 - 版本：3.535.0 → **3.536.0**（主文件头 banner ／ 本文件 ／ `package.json` ／ `package-lock.json` 顶层与 `packages[""]` 两处）；mutation 的 `v3-entry` 行段同步到 **826 行**（banner +1），`node scripts/check-mutation-ranges.js` 绿。`SYSTEM_CONTRACT.md` 缓存段补 W5 口径。
+
+## v3.537
+
+push.json 拉取改条件请求（g1）：内容未修改（304）的轮次整轮跳过，不再 JSON.parse / 去重 / 写缓存 / 推送。默认开启，`XBK_CONDITIONAL_FETCH=0` 一键回退到旧行为。
+
+- **`xbk_http.fetchJson` 新增 `options.withMeta`**：开启时 200 额外返回 `headers.etag` / `headers.lastModified`，304 作为「未修改」结果 resolve（`notModified:true`、`body:null`、不解析）；**不传 `withMeta` 时行为一字不变**——304 仍按 XHTTP-06 抛 `HTTP_304`（条件请求是显式 opt-in，不改既有调用方的错误路径）。`withMeta` 在函数内摘下，不进 got 的请求选项。
+- **`xbk_network.fetchData(options)`**：`conditional: { etag, lastModified }` ⇒ 有 ETag 才发 `If-None-Match`、只有 Last-Modified 才发 `If-Modified-Since`（空串一律当没有验证码，绝不发空 `If-None-Match`——它会被服务端当通配符，永远判 304）；`meta: true` ⇒ 只回报验证码。两者任一成立时返回 `{ notModified, data, etag, lastModified }`，304 是成功结果（不重试、不进失败归类）；两者都不传时返回值与旧版完全相同（数组），既有调用方零改动。
+- **`xbk_app` 抓取阶段**：只在内存里留 `etag` / `lastModified` / 内容副本（`_conditionalFetch`，不落盘、按 pushUrl 归属）。无副本（首次启动/重启/换源）不带条件头直接全量拉；200 刷新验证码；304 置 `ctx.reused` 整轮早退——不 JSON.parse、不去重、不写判重缓存/近似去重窗口/日报累计、不推送、不推进任何水位，只写一行摘要（`reused=1`，计数全 0）。护栏分支「304 但本地无副本」（正常流程不可达）⇒ 立刻无条件重拉一次，绝不把「未修改」当成内容。服务端不给验证码时两个字段清空 ⇒ 下一轮自动退回全量拉；3xx/5xx/解析失败仍走原错误与重试路径。
+- **回退方法**：`XBK_CONDITIONAL_FETCH=0`（只认字符串 `'0'` 关闭，其余值含未设置都是开）——不带条件头、不认 304，请求头与返回值与改动前逐字一致。删除该环境变量即恢复默认开启。
+- **`xbk_state_schema` 摘要行**：新增 `reused=1`（仅在 `extras.reused > 0` 时写），位置固定在 `elapsed` 之后第一位，不改变既有尾部字段到行尾的距离（`parseRunSummaryExtras` 只看末 64 字符窗口）；解析侧只做展示、不参与聚合，旧行与旧解析器照常工作。
+- **为什么 304 轮仍写摘要行**：控制台的「最近运行」与运行历史都按 run.log 摘要行推导，96% 的轮次一行都不写会让面板显示成「上次运行 N 分钟前」，看起来像停摆。代价如实登记：304 轮不调用 `_updateReport`，跨天日报的发送最多延迟到下一次内容变化。
+- **测试**：`test_http.js`（withMeta 200/304/5xx + 未声明 withMeta 仍抛 `HTTP_304` + `withMeta` 不进 got 选项）、`test_network.js`（条件头映射/304 不重试/无参数旧形状/带条件头 5xx 仍重试）、`test_app.js`（首轮无副本不带条件头→200 的 ETag 成为下一轮 `If-None-Match`；304 轮不推送、判重缓存内容与 mtime 一字不变、run.log `reused=1`；开关关闭等价现状；带条件头 5xx 仍重试）、`test_app_unit.js`（`_runFetch` 直接驱动：无副本/ETag 优先/304 早退/「304 无副本⇒强制重拉」护栏/摘要行可被生产解析器读回/换源降级）。

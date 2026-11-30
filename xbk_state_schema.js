@@ -189,7 +189,10 @@ function parseRunSummaryExtras (line) {
   const similar = grab('similar')
   const similarlogged = grab('similarlogged')
   const similardrop = grab('similardrop')
-  return { cachesaved, noidentity, dryRun, bad, similar, similarlogged, similardrop }
+  // g1：304（内容未修改）轮次的标记，纯展示（不参与聚合）。它写在 elapsed 之后第一位，
+  // 因此长行里可能落在末 64 字符窗口之外 → 读到 null 是既有口径（同 similar 系列），不当异常。
+  const reused = grab('reused')
+  return { cachesaved, noidentity, dryRun, bad, similar, similarlogged, similardrop, reused }
 }
 
 // 摘要行解析（原 scripts/status.js.parseLastRun / readTrends / readRunHistory / parseRunStats
@@ -233,6 +236,10 @@ function parseRunSummaryLine (line) {
 function formatRunSummaryLine ({ stamp = '', counters = {}, elapsed = '', extras = {} } = {}) {
   const dryRun = extras.dryRun === true
   const tail = [
+    // g1：`reused=1`（本轮因内容未修改 304 整轮跳过）。**必须排在最前**（elapsed 之后、pp 之前）：
+    // parseRunSummaryExtras 只看行尾 64 字符窗口，排在最前不会把既有尾部字段
+    // （cachesaved/similar*）挤出窗口，也不会改变它们到行尾的距离。
+    extras.reused > 0 ? ' reused=1' : '',
     extras.preprocessMs != null && Number.isFinite(Number(extras.preprocessMs)) && Number(extras.preprocessMs) >= 0 ? ' pp=' + (Math.round(Number(extras.preprocessMs) * 10) / 10) : '',
     dryRun && extras.dryRunUnpushed > 0 ? ` dry-run未推送=${extras.dryRunUnpushed}` : '',
     extras.noidentity > 0 ? ` noidentity=${extras.noidentity}` : '',

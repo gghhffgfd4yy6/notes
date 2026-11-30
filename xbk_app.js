@@ -2525,6 +2525,10 @@ function createApp ({
       try {
         await this._runPrepare(ctx)
         await this._runFetch(ctx)
+        // g1（条件请求）：304 = 内容未修改 ⇒ 本轮到此为止——不解析、不去重、不写缓存、不推送。
+        // 只落一行带 reused=1 的摘要（控制台的「最近运行」与运行历史都按摘要行推导，96% 的轮次
+        // 若一行都不写，面板会显示成「上次运行 6 分钟前」，看起来像停摆）。
+        if (ctx.reused) return this._runReused(ctx)
         // ingest 是唯一有「本轮不再继续」的业务早退（缓存读取失败，防重复轰炸）的阶段，
         // 它在返回 false 前把摘要写进 ctx.summary；这里显式映射，避免 return 穿透到错误的阶段。
         if (await this._runIngest(ctx) === false) return ctx.summary
@@ -2623,6 +2627,8 @@ function createApp ({
         warmup: { dns: null, tls: null, dnsSettled: false, tlsSettled: false, controller: null, cancelled: false },
         // 抓取结果（数组；非数组在 fetch 阶段当场抛错，不会写进这里）
         fetched: null,
+        // g1：本轮是否「内容未修改（304）⇒ 整轮跳过」（_runFetch 置位，_runLocked 据此早退）
+        reused: false,
         // 本轮计数器：与摘要/run.log 字段一一对应，阶段内不得另开同名局部变量
         counters: { dedup: 0, similar: 0, filtered: 0, truncated: 0, bad: 0, noIdentity: 0, regTime: 0 },
         // 候选项（过了规则过滤、待推送）与本轮全量新数据（写缓存用）
@@ -2965,19 +2971,106 @@ function createApp ({
       }
     },
 
+    // g1（条件请求）的进程内状态：只存内存、不落盘——重启/换源后自然回到「无本地副本」，
+    // 首轮不带条件头、直接全量拉。字段：
+    //   url                 —— 验证码属于哪个 pushUrl（换源后旧码对不上新资源，必须当作无副本）
+    //   etag / lastModified —— 上一轮 200 的验证码（ETag 优先，没有才用 Last-Modified）
+    //   body                —— 上一轮 200 的内容副本；只为「304 时确实有内容可对号」这条护栏存在
+    //                          （304 轮整轮跳过、不读它，也不拿它替代本轮数据）
+    _conditionalFetch: { url: '', etag: null, lastModified: null, body: null },
+
+    // g1：一键开关（默认开启）。只认 '0' 关闭——写成 `=== '1'` 会把默认值变成「关」，
+    // 等于把新功能默认停用（这正是本次要做的能力）。
+    _conditionalEnabled () {
+      return process.env.XBK_CONDITIONAL_FETCH !== '0'
+    },
+
+    // g1：pushUrl 的安全取值（配置可能是脏值；单测里 createApp 也可能没有 Config.api）
+    _conditionalPushUrl () {
+      const api = Config && typeof Config === 'object' ? Config.api : null
+      return api && typeof api.pushUrl === 'string' ? api.pushUrl : ''
+    },
+
+    // g1：本轮该带的验证码；开关关闭 / 换源 / 没有验证码时返回 null（= 不带条件头，等价旧行为）。
+    // 空串不算验证码：空的 If-None-Match 会被服务端当通配符判 304 ⇒ 永远看不到新内容。
+    _conditionalValidators () {
+      if (!this._conditionalEnabled()) return null
+      const state = this._conditionalFetch
+      if (!state || state.url !== this._conditionalPushUrl()) return null
+      if (state.etag) return { etag: state.etag }
+      if (state.lastModified) return { lastModified: state.lastModified }
+      return null
+    },
+
+    // g1：把 Network.fetchData 的返回值归一成 meta 形状。注入的 Network（旧版本 / 测试替身）会忽略
+    // options、直接把数据数组返回 ⇒ 按「全量拉到数据、没有验证码」处理（不误判 304、下一轮自然继续全量拉）。
+    _normalizeFetchResult (raw) {
+      return raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? raw
+        : { notModified: false, data: raw, etag: null, lastModified: null }
+    },
+
     // ③ 抓取：只负责网络取数与「返回必须是数组」的契约校验。
     // 分页/重试/退避参数全在 Network.fetchData 内部（本阶段不复制、不改动）。
     async _runFetch (ctx) {
       const fetchStart = Date.now()
-      const xbkdata = await Network.fetchData()
+      // g1（条件请求）：上一轮留了验证码就带上条件头（服务端判未修改 ⇒ 本轮跳过）；没有就照旧全量拉，
+      // 只顺带把验证码收回来给下一轮用。开关关闭时连 withMeta 都不传——请求与改动前逐字一致。
+      const validators = this._conditionalValidators()
+      const requestOptions = validators ? { conditional: validators } : (this._conditionalEnabled() ? { meta: true } : undefined)
+      let fetched = this._normalizeFetchResult(await Network.fetchData(requestOptions))
+      // g1 护栏：收到 304 但本地没有内容副本 —— 正常流程不可达（条件头只在有验证码时才发），
+      // 一旦可达就绝不能把「未修改」当成内容：立刻无条件重拉一次（自动降级）。
+      if (fetched.notModified === true && !Array.isArray(this._conditionalFetch.body)) {
+        fetched = this._normalizeFetchResult(await Network.fetchData({ meta: true }))
+        // 重拉仍是 304 ⇒ 把验证码清空：否则每一轮都会「带条件头→304→重拉」白跑两次请求
+        if (fetched.notModified === true) {
+          this._conditionalFetch.etag = null
+          this._conditionalFetch.lastModified = null
+        }
+      }
       ctx.timings.fetchMs = Date.now() - fetchStart
+      if (fetched.notModified === true) {
+        // 内容未变：不 JSON.parse（fetchJson 的 304 分支已跳过解析）、不去重、不写缓存、不推进任何水位
+        ctx.reused = true
+        ctx.checkpoint('api-fetch-reused', `fetchMs=${ctx.timings.fetchMs}`)
+        return
+      }
+      const xbkdata = fetched.data
       ctx.checkpoint('api-fetch-complete', `items=${Array.isArray(xbkdata) ? xbkdata.length : 'invalid'} fetchMs=${ctx.timings.fetchMs}`)
       ctx.checkpoint('dns-warmup-observed', ctx.warmup.dnsSettled && ctx.warmup.dns ? `ok=${ctx.warmup.dns.ok} elapsedMs=${ctx.warmup.dns.elapsedMs}` : 'pending')
       if (!Array.isArray(xbkdata)) {
       // 接口返回格式异常时不盲跑 for 循环，抛错让调度感知
         throw new Error(`接口返回数据格式异常：期望数组，实际为 ${xbkdata === null ? 'null' : typeof xbkdata}`)
       }
+      // 200 且确实是数组：把验证码与内容副本记进进程内状态，供下一轮带上条件头。
+      // 服务端没给验证码时两个字段都清空 ⇒ 下一轮退回无条件全量拉（自动降级，不发空条件头）。
+      const state = this._conditionalFetch
+      state.url = this._conditionalPushUrl()
+      state.etag = typeof fetched.etag === 'string' ? fetched.etag : null
+      state.lastModified = typeof fetched.lastModified === 'string' ? fetched.lastModified : null
+      state.body = xbkdata
       ctx.fetched = xbkdata
+    },
+
+    // g1：304 早退——只写一行摘要（带 reused=1 这个可核对标记），其余一切不碰：不解析、不去重、
+    // 不写判重缓存/近似去重窗口/日报累计、不推送、不推进任何水位。
+    // 为什么仍写摘要行：控制台的「最近运行」与运行历史都按 run.log 摘要行推导，96% 的轮次一行
+    // 都不写会让面板显示成「上次运行 N 分钟前」，看起来像停摆。
+    // cacheSaved 记 true：本轮没有「推送成功记录」需要落盘，与「全部去重」的轮次同语义；写成 false
+    // 会被 classifySummary 判成可重试失败 ⇒ 非零退出码 + 告警（把正常跳过变成故障）。
+    _runReused (ctx) {
+      const elapsed = ((Date.now() - ctx.runStart) / 1000).toFixed(1)
+      const summary = { total: 0, dedup: 0, filtered: 0, truncated: 0, pushed: 0, failed: 0, cacheSaved: true, failures: [], reused: true }
+      ctx.summary = summary
+      console.log('内容未修改（HTTP 304），本轮跳过：不解析、不去重、不写缓存、不推送')
+      this._writeRunLog(`${formatRunSummaryLine({
+        stamp: this._localStamp(),
+        counters: { total: 0, dedup: 0, filtered: 0, truncated: 0, pushed: 0, failed: 0 },
+        elapsed: `${elapsed}s`,
+        extras: { reused: 1, dryRun: ctx.dryRun, cachesaved: true }
+      })}\n`)
+      return summary
     },
 
     // ③b 摄入 + ④ 去重/全局过滤（合并为一次遍历，顺序保证：校验→归一化→判重）。
