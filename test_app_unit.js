@@ -7287,17 +7287,166 @@ checkAsync('g1 护栏：304 但本地无副本 ⇒ 立刻无条件重拉一次�
   assert.strictEqual(app._conditionalFetch.etag, '"e2"', '重拉后应更新验证码')
 })
 
-checkAsync('g1 护栏兜底：重拉仍是 304 ⇒ 清空验证码（否则每轮白跑两次请求）', async () => {
+checkAsync('A5 护栏兜底：重拉仍是 304 ⇒ 不当作「未修改」（置待办 + 强制全量 + 抛 protocol 错误）', async () => {
   const { app, calls } = makeConditionalApp(() => ({ notModified: true }))
   app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: 'LM', body: null }
+  const lines = []
+  app._writeRunLog = (line) => { lines.push(line) }
+  const ctx = g1Ctx()
+  // 旧实现：清空验证码后继续 reused=true（4 轮实测 0 告警、退出码 0、run.log 与正常 304 无法区分）
+  await assert.rejects(app._runFetch(ctx), (e) => {
+    assert.strictEqual(e.code, 'CONDITIONAL_FETCH_304_UNEXPECTED', '必须按协议异常抛出（退出码/告警由既有错误路径负责）')
+    assert.strictEqual(e.failureKind, 'retryable', '这是一次可重试的上游异常，不是永久配置错误')
+    return true
+  })
+  assert.strictEqual(calls.length, 2, '仍应尝试一次无条件重拉（同一轮最多一次，不循环）')
+  assert.strictEqual(ctx.reused, false, '重拉还是 304 时绝不能标成「本轮跳过」')
+  assert.strictEqual(app._forceFullFetch, true, '必须置「下一轮强制全量」，让下一轮无条件重拉')
+  assert.deepStrictEqual(app._pendingWork, ['conditional-304'], `必须留下待办原因：${JSON.stringify(app._pendingWork)}`)
+  assert.strictEqual(lines.filter(l => /条件请求护栏/.test(l)).length, 1, `run.log 必须留一行护栏 WARN：${JSON.stringify(lines)}`)
+  // 下一轮：仍是强制全量（不带条件头），且不会因为「验证码还在」而重新发条件头
+  const ctx2 = g1Ctx()
+  await assert.rejects(app._runFetch(ctx2))
+  assert.deepStrictEqual(calls.slice(2), [{ meta: true }, { meta: true }], '下一轮必须继续无条件全量拉（不可退回带条件头）')
+  assert.deepStrictEqual(app._pendingWork, ['conditional-304'], '待办清单不得因反复撞上 304 而无限增长')
+})
+
+checkAsync('A5 首轮没带条件头却收到 304：同样不认（validators===null 不是「内容未修改」的证据）', async () => {
+  const { app, calls } = makeConditionalApp(() => ({ notModified: true }))
+  // 首轮：本地没有任何副本 ⇒ 请求不带条件头；上游（或代理）照样回 304
+  const ctx = g1Ctx()
+  await assert.rejects(app._runFetch(ctx), (e) => {
+    assert.strictEqual(e.code, 'CONDITIONAL_FETCH_304_UNEXPECTED')
+    assert.match(e.message, /没有携带条件头/, `错误文案必须点明「本轮没带条件头」：${e.message}`)
+    return true
+  })
+  assert.strictEqual(calls[0] && calls[0].conditional, undefined, '首轮不得带条件头（没有本地副本）')
+  assert.strictEqual(ctx.reused, false, '首轮 304 不得被当成「内容未修改」')
+  assert.strictEqual(app._forceFullFetch, true, '必须置强制全量')
+})
+
+checkAsync('A3 待办清单：failed/truncated/缓存未落盘 都触发下一轮强制全量（dry-run 不算）', async () => {
+  const app = makeApp()
+  assert.deepStrictEqual(app._recordPendingWork({}), [], '没有待办时清单为空')
+  assert.strictEqual(app._forceFullFetch, false, '没有待办时不得强制全量')
+  assert.deepStrictEqual(app._recordPendingWork({ failed: 2 }), ['failed:2'], '推送失败必须记待办')
+  assert.strictEqual(app._forceFullFetch, true, '有失败 ⇒ 下一轮强制全量')
+  assert.deepStrictEqual(app._recordPendingWork({ truncated: 1 }), ['truncated:1'], '被截断同样记待办')
+  assert.deepStrictEqual(app._recordPendingWork({ cacheSaved: false }), ['cache-save-failed'],
+    '判重缓存没落盘 ⇒ 这批成功记录下一轮仍待重推')
+  assert.deepStrictEqual(app._recordPendingWork({ failed: 3, dryRun: true }), [],
+    'dry-run 按设计不推送、不写缓存，它的「没推」不是待办')
+  assert.strictEqual(app._forceFullFetch, false, 'dry-run 轮不得把强制全量留到下一轮')
+})
+
+checkAsync('A3 有待办 ⇒ 不带条件头（哪怕验证码与内容副本都还在）', async () => {
+  const { app, calls } = makeConditionalApp(() => ({ notModified: false, data: [{ id: 5 }], etag: '"e5"', lastModified: null }))
+  app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: [{ id: 1 }] }
+  assert.deepStrictEqual(app._conditionalValidators(), { etag: '"e1"' }, '前置：无待办时应带 ETag')
+  app._setPendingWork(['failed:1'])
+  assert.strictEqual(app._conditionalValidators(), null, '有待办时不得再带条件头')
   const ctx = g1Ctx()
   await app._runFetch(ctx)
-  assert.strictEqual(calls.length, 2, '仍应尝试一次无条件重拉')
-  assert.strictEqual(ctx.reused, true, '重拉还是 304 ⇒ 本轮仍按「未修改」跳过')
-  assert.strictEqual(app._conditionalFetch.etag, null, '必须清空 ETag，否则下一轮条件头还会换来 304')
-  assert.strictEqual(app._conditionalFetch.lastModified, null, 'Last-Modified 也必须清空（只剩它仍会发条件头）')
-  await app._runFetch(g1Ctx())
-  assert.deepStrictEqual(calls[2], { meta: true }, '验证码清空后下一轮必须退回全量拉')
+  assert.deepStrictEqual(calls[0], { meta: true }, '向 Network 请求时也必须不带 conditional')
+  assert.strictEqual(ctx.reused, false, '强制全量轮不得走 304 早退')
+  assert.deepStrictEqual(ctx.fetched, [{ id: 5 }], '全量拉的数据必须进 ctx.fetched（后续才会重推待办条目）')
+  assert.strictEqual(app._forceFullFetch, false, '全量拉成功后必须清掉强制标记（下一轮恢复条件请求）')
+  assert.deepStrictEqual(app._conditionalFetch.etag, '"e5"', '全量拉成功后刷新验证码')
+})
+
+checkAsync('A5 周期兜底：连续 N 轮条件请求后无条件全量拉一次（N 可配，默认 360 轮 / 30 分钟）', async () => {
+  const origRounds = process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS
+  process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS = '1'
+  try {
+    // 正常上游：带条件头 ⇒ 304；不带 ⇒ 200 全量
+    const { app, calls } = makeConditionalApp((opts) => (opts && opts.conditional
+      ? { notModified: true }
+      : { notModified: false, data: [{ id: 77 }], etag: '"e7"', lastModified: null }))
+    const lines = []
+    app._writeRunLog = (line) => { lines.push(line) }
+    const ctx1 = g1Ctx()
+    await app._runFetch(ctx1) // 第 1 轮：无副本 ⇒ 全量，拿回验证码
+    assert.deepStrictEqual(calls[0], { meta: true }, '第 1 轮没有副本 ⇒ 全量拉')
+    assert.strictEqual(app._conditionalGuard.rounds, 0, '全量拉后兜底轮次归零')
+    const ctx2 = g1Ctx()
+    await app._runFetch(ctx2) // 第 2 轮：带条件头 ⇒ 304（rounds=1）
+    assert.deepStrictEqual(calls[1], { conditional: { etag: '"e7"' } }, '第 2 轮应带条件头')
+    assert.strictEqual(ctx2.reused, true, '第 2 轮是可信 304 ⇒ 跳过')
+    const ctx3 = g1Ctx()
+    await app._runFetch(ctx3) // 第 3 轮：兜底到期（rounds>=1）⇒ 强制全量
+    assert.deepStrictEqual(calls[2], { meta: true }, '兜底到期时本轮不得带条件头')
+    assert.strictEqual(ctx3.reused, false, '兜底轮必须真的全量拉，不许再跳过')
+    assert.deepStrictEqual(ctx3.fetched, [{ id: 77 }], '兜底轮必须拿到数据')
+    assert.strictEqual(app._conditionalGuard.rounds, 0, '全量拉后兜底窗口重新计时')
+    assert.strictEqual(lines.filter(l => /周期兜底到期/.test(l)).length, 1, `run.log 必须留一行兜底 WARN：${JSON.stringify(lines)}`)
+  } finally {
+    if (origRounds === undefined) delete process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS
+    else process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS = origRounds
+  }
+})
+
+checkAsync('A5 周期兜底的非法配置回落默认并告警（0/负数/小数/文本都不是「立刻全量」）', async () => {
+  const name = 'XBK_CONDITIONAL_FULL_FETCH_MS'
+  const orig = process.env[name]
+  try {
+    for (const bad of ['0', '-1', '1.5', 'abc']) {
+      process.env[name] = bad
+      const { app } = makeConditionalApp(() => ({ notModified: false, data: [], etag: null, lastModified: null }), G1_PUSH_URL)
+      assert.strictEqual(app._conditionalGuardDue(), false, `非法值 ${bad} 不得让兜底立即触发`)
+    }
+  } finally {
+    if (orig === undefined) delete process.env[name]
+    else process.env[name] = orig
+  }
+})
+
+checkAsync('B9 空串/非字符串验证码（app 层）：不发 conditional、退回全量拉', async () => {
+  for (const dirty of [{ etag: '' }, { etag: 123 }, { lastModified: '' }, { etag: null, lastModified: 123 }, { etag: {}, lastModified: [] }]) {
+    const { app, calls } = makeConditionalApp(() => ({ notModified: false, data: [], etag: null, lastModified: null }))
+    app._conditionalFetch = { url: G1_PUSH_URL, etag: null, lastModified: null, body: [{ id: 1 }], ...dirty }
+    assert.strictEqual(app._conditionalValidators(), null, `脏验证码不得被当成验证码：${JSON.stringify(dirty)}`)
+    await app._runFetch(g1Ctx())
+    assert.deepStrictEqual(calls[0], { meta: true }, `脏验证码（${JSON.stringify(dirty)}）时不得发出 conditional（空 If-None-Match 会被当通配符判 304）`)
+  }
+})
+
+checkAsync('B10 开关只认字符串 0：false/off/空串/1 都算开启，只有 0 关闭', async () => {
+  const orig = process.env.XBK_CONDITIONAL_FETCH
+  const app = makeApp()
+  try {
+    for (const [value, enabled] of [['0', false], ['false', true], ['off', true], ['', true], ['1', true]]) {
+      process.env.XBK_CONDITIONAL_FETCH = value
+      assert.strictEqual(app._conditionalEnabled(), enabled,
+        `XBK_CONDITIONAL_FETCH=${JSON.stringify(value)} 时必须 ${enabled ? '开启' : '关闭'}（文档承诺：只认字符串 0）`)
+    }
+  } finally {
+    if (orig === undefined) delete process.env.XBK_CONDITIONAL_FETCH
+    else process.env.XBK_CONDITIONAL_FETCH = orig
+  }
+})
+
+checkAsync('B11 304 轮关键副作用一律不写，摘要经生产分类器判「无失败」', async () => {
+  const { classifySummary } = require('./xbk_failure_policy')
+  const { app } = makeConditionalApp(() => ({ notModified: true }))
+  app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: [{ id: 1 }] }
+  const touched = []
+  app._updateReport = async () => { touched.push('report') }
+  app._writeSimilarWindow = () => { touched.push('similar'); return true }
+  app._writeTextAtomic = (p) => { touched.push(`write:${p}`); return true }
+  app._invalidateFilteredCache = () => { touched.push('filter-hash') }
+  app._updateChannelHealth = async () => { touched.push('channel-health') }
+  const lines = []
+  app._writeRunLog = (line) => { lines.push(line) }
+  const ctx = g1Ctx()
+  await app._runFetch(ctx)
+  const summary = app._runReused(ctx)
+  assert.deepStrictEqual(touched, [],
+    `304 轮不得写日报累计/近似去重窗口/过滤 hash（这些是「内容变了」才该动的副作用）：${JSON.stringify(touched)}`)
+  assert.strictEqual(lines.length, 1, '304 轮只写一行摘要（连带 WARN 都不该有）')
+  // ④ 真实调用生产分类器：可信 304（无待办）必须判「无失败」，退出码 0
+  assert.strictEqual(classifySummary(summary), null,
+    `304 摘要必须经 classifySummary 判为无失败（不得用 cachesaved 近似代理）：${JSON.stringify(summary)}`)
+  assert.strictEqual(app._pendingWork.length, 0, '304 轮不得凭空产生待办')
 })
 
 checkAsync('g1 注入的旧 Network 返回裸数组（旧返回值）：按全量数据处理、不误判 304', async () => {

@@ -621,6 +621,17 @@ function makeNetwork (opts = {}) {
     assert.strictEqual(e.getRequestOptions()[1].headers['If-None-Match'], '"e1"', '重试请求仍带同一条件头')
     assert.deepStrictEqual(re.data, [{ id: 2 }], '重试成功后应返回新数据')
     assert.strictEqual(re.etag, '"e2"', '重试成功后应更新验证码')
+    // 28f. B9：空串/非字符串验证码一律当「没有验证码」——绝不发出 `If-None-Match: ""`
+    //      （空串在不少代理/CDN 上被当通配符，直接判 304 ⇒ 客户端永远看不到新内容）。
+    //      反例：判据写成「有 etag 键就发」（`'etag' in conditional`）时本组必红。
+    for (const dirty of [{ etag: '' }, { etag: 123 }, { etag: null }, { etag: {} }, { lastModified: '' }, { lastModified: 456 }, { etag: '', lastModified: '' }]) {
+      const f = makeNetwork({ retry: 0, metaResult: { notModified: false, statusCode: 200, headers: {}, body: [] } })
+      await f.net.fetchData({ conditional: dirty })
+      const hf = f.getRequestOptions()[0].headers
+      assert.strictEqual(hf['If-None-Match'], undefined, `脏验证码不得发 If-None-Match：${JSON.stringify(dirty)}`)
+      assert.strictEqual(hf['If-Modified-Since'], undefined, `脏验证码不得发 If-Modified-Since：${JSON.stringify(dirty)}`)
+      assert.strictEqual(f.getRequestOptions()[0].withMeta, true, '仍应要求回报验证码（wantMeta 与「有没有可发的条件头」无关）')
+    }
   }
 
   console.log('test_network OK')

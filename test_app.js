@@ -19,6 +19,9 @@ let fakeData = []
 // 用来驱动「上一轮 200 留下的验证码 ⇒ 下一轮带 If-None-Match ⇒ 服务端判未修改」这条链路。
 let gotStatus = 200
 let gotHeaders = {}
+// g1/A3：true ⇒ 模拟「内容未修改」的正常上游：只有请求真的带了条件头才回 304，不带就回 200（gotStatus 只
+// 在它为 false 时生效）。跨轮用例靠它区分「本轮带没带条件头」，而不必在断言里猜请求次数。
+let gotConditional304 = false
 let failCount = 0 // 5xx 类失败次数（无 response，会重试）
 let fail4xx = false // 4xx 失败（带 response，不重试）
 let failTimeout = false // 超时失败（code=ETIMEDOUT，会重试）
@@ -63,12 +66,17 @@ require.cache[gotPath].exports = (url, opts) => {
     failCount--
     throw new Error('boom')
   }
+  // g1/A3：请求带了条件头才回 304（模拟「内容未修改」的正常上游）；不带就回 200 全量数据。
+  const conditionalHeader = opts && opts.headers
+    ? (opts.headers['If-None-Match'] || opts.headers['If-Modified-Since'])
+    : undefined
+  const statusForCall = gotConditional304 ? (conditionalHeader ? 304 : 200) : gotStatus
   return {
-    statusCode: gotStatus,
+    statusCode: statusForCall,
     headers: gotHeaders,
     json: async () => {
       // g1：304 按协议没有响应体（真实 got 会返回空体），这里显式抛错把「304 不该走解析」钉死
-      if (gotStatus === 304) throw new Error('304 不应有响应体，也不该被 JSON.parse')
+      if (statusForCall === 304) throw new Error('304 不应有响应体，也不该被 JSON.parse')
       // 非 JSON 响应（真实 got 的 .json() 会抛 "Response is not JSON" → fetchData 应重试）
       if (failNonJson) { failNonJson = false; throw new Error('Response is not JSON: <html>') }
       return fakeData
@@ -414,6 +422,15 @@ function reset () {
   fakeData = []
   gotStatus = 200
   gotHeaders = {}
+  gotConditional304 = false
+  // g1：条件请求的进程内状态逐用例复位——App 是模块级单例，残留的验证码/待办会让下一个用例
+  // 凭空带上条件头或强制全量拉（此前只靠每个用例独有的 pushUrl 兜住，属潜在串扰）。
+  if (xbk.App) {
+    xbk.App._conditionalFetch = { url: '', etag: null, lastModified: null, body: null }
+    xbk.App._pendingWork = []
+    xbk.App._forceFullFetch = false
+    xbk.App._conditionalGuard = { rounds: 0, lastFullAt: Date.now() }
+  }
   failCount = 0
   fail4xx = false
   fail425Once = false
@@ -474,6 +491,15 @@ function readCacheFile (suffix) {
   return JSON.parse(fs.readFileSync(p, 'utf8'))
 }
 
+// 直接预置判重缓存（绕过内存快照）。并行调度会把套件切片，本用例可能成为某一片的第一个用例——
+// 那时缓存目录还没被 MessageStore 建出来，直接写文件会 ENOENT（与用例要验的「去重」无关）。
+function writeCacheFile (suffix, data) {
+  const p = path.join(CACHE_DIR, `${suffix}.json`)
+  fs.mkdirSync(path.dirname(p), { recursive: true })
+  fs.writeFileSync(p, JSON.stringify(data))
+  return p
+}
+
 function makeItem (overrides = {}) {
   return {
     id: 1,
@@ -522,7 +548,7 @@ console.log('========================================\n');
     reset()
     setPushUrl('t02_dedup')
     // 预置缓存（直接写文件，未经过内存缓存）
-    fs.writeFileSync(path.join(CACHE_DIR, 't02_dedup.json'), JSON.stringify([makeItem({ id: 1 })]))
+    writeCacheFile('t02_dedup', [makeItem({ id: 1 })])
     fakeData = [makeItem({ id: 1 }), makeItem({ id: 2, title: '新数据' })]
     await xbk.run()
     ok(pushCalls.length === 1, `应只推新数据1条，实际${pushCalls.length}`)
@@ -981,9 +1007,9 @@ console.log('========================================\n');
   await test('缓存垃圾 url 不应拦截新有效 id 消息', async () => {
     reset()
     setPushUrl('t06e_empty_url_cache')
-    fs.writeFileSync(path.join(CACHE_DIR, 't06e_empty_url_cache.json'), JSON.stringify([
+    writeCacheFile('t06e_empty_url_cache', [
       { url: '#', title: '旧垃圾 URL', content: 'old' }
-    ]))
+    ])
     fakeData = [{ id: 123, url: '#', catename: 'a', title: '新有效 ID', content: 'new' }]
     await xbk.run()
     ok(pushCalls.length === 1, `新有效 id 消息不应被垃圾 URL 判重，实际推送${pushCalls.length}条`)
@@ -1571,6 +1597,248 @@ console.log('========================================\n');
     ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"v1"',
       `重试前那次也应带条件头，实际 ${JSON.stringify(gotCalls[0].opts.headers)}`)
     ok(pushCalls.length === 2, `重试成功后应正常推送新条目（共 2 条），实际 ${pushCalls.length}`)
+  })
+
+  // ==================== 7.16c g1 返工（A3 待办 / A5 恒 304 / B9 脏验证码 / B10 开关边界 / B11 副作用）====================
+  console.log('\n📂 7.16c g1 返工：跨轮待办 / 恒 304 / 脏验证码 / 开关边界 / 304 轮副作用')
+
+  // run.log 是跨用例共享、且超限会「截尾」的文件：断言「本用例写了什么」既不按字节偏移切片（截尾会让偏移
+  // 落到文件中间），也不搜索整份文件（会数到前面用例的 304 摘要）。这里包一层 App._writeRunLog，把本用例
+  // 写入的行按顺序收进内存（仍照常写盘），断言直接打这份内存数组 —— 纯行为观测，不读源码/日志文本。
+  const captureRunLog = () => {
+    const lines = []
+    const original = xbk.App._writeRunLog
+    xbk.App._writeRunLog = function (line, ...rest) {
+      lines.push(String(line))
+      return original.call(this, line, ...rest)
+    }
+    return { lines, restore: () => { xbk.App._writeRunLog = original } }
+  }
+  const rowsOf = (lines) => lines.flatMap(line => parseRunLogRows(line))
+  const reusedRowsOf = (lines) => rowsOf(lines)
+    .filter(row => { const parsed = parseRunSummaryLine(row.raw); return parsed && parsed.extras.reused === 1 })
+
+  await test('A3 失败轮留下待办：下一轮不带条件头全量拉并重推，304 早退全程只出现一次', async () => {
+    reset()
+    setPushUrl('t_g1_a3_pending')
+    const log = captureRunLog()
+    gotHeaders = { etag: '"v1"' }
+    gotConditional304 = true // 正常上游：请求带条件头才回 304
+    fakeData = [makeItem({ id: 41 })]
+    notifyFail = true // 第 1 轮：推送失败 ⇒ 该条不写缓存、留下待办
+    try {
+      const s1 = await xbk.run()
+      ok(s1.failed === 1, `第 1 轮应失败 1 条，实际 ${s1.failed}`)
+      ok(xbk.App._forceFullFetch === true && xbk.App._pendingWork.some(r => r.startsWith('failed:')),
+        `失败轮必须留下待办并置「下一轮强制全量」：${JSON.stringify(xbk.App._pendingWork)}`)
+      notifyFail = false
+      gotCalls = []
+      const s2 = await xbk.run() // 第 2 轮：上游内容未变（带条件头就会 304），但待办要求先全量拉
+      const h2 = gotCalls[0].opts.headers || {}
+      ok(!h2['If-None-Match'] && !h2['If-Modified-Since'],
+        `上一轮有待办时不得带条件头（否则这条消息永远等不到重推）：${JSON.stringify(h2)}`)
+      ok(s2.reused !== true, '待办轮不得走 304 早退')
+      ok(s2.pushed === 1 && pushCalls.length === 1,
+        `第 2 轮必须把失败的那条重推成功（累计成功推送 1 次），实际 pushed=${s2.pushed}、累计 ${pushCalls.length}`)
+      ok(reusedRowsOf(log.lines).length === 0, '前两轮都不允许出现 304 早退摘要')
+      // 第 3 轮：待办已清空 ⇒ 才允许带条件头并走 304 早退（全程只此一次）
+      gotCalls = []
+      const s3 = await xbk.run()
+      ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"v1"',
+        `第 3 轮应带上一轮 200 的 ETag：${JSON.stringify(gotCalls[0].opts.headers)}`)
+      ok(s3.reused === true, '第 3 轮才是真正的 304 早退')
+      ok(reusedRowsOf(log.lines).length === 1, `全程只允许一次 304 早退摘要，实际 ${reusedRowsOf(log.lines).length}`)
+      ok(xbk.App._pendingWork.length === 0 && xbk.App._forceFullFetch === false, '待办清空后必须解除强制全量')
+    } finally {
+      notifyFail = false
+      log.restore()
+    }
+  })
+
+  await test('A3 截断留下待办：下一轮强制全量拉（被截断的条目不在缓存里，只能靠重拉拿到）', async () => {
+    reset()
+    setPushUrl('t_g1_a3_trunc')
+    gotHeaders = { etag: '"t1"' }
+    gotConditional304 = true
+    fakeData = [makeItem({ id: 51 }), makeItem({ id: 52 })]
+    const origMax = Config.push.maxPerRun
+    Config.push.maxPerRun = 1
+    try {
+      const s1 = await xbk.run()
+      ok(s1.truncated === 1, `第 1 轮应截断 1 条，实际 ${s1.truncated}`)
+      ok(xbk.App._pendingWork.includes('truncated:1'), `截断必须记待办：${JSON.stringify(xbk.App._pendingWork)}`)
+      gotCalls = []
+      const s2 = await xbk.run()
+      ok(!(gotCalls[0].opts.headers || {})['If-None-Match'], '截断待办轮不得带条件头')
+      ok(s2.reused !== true && s2.pushed === 1, `第 2 轮应把被截断的那条推出去（pushed=${s2.pushed}）`)
+      ok(pushCalls.length === 2, `两轮累计推送 2 条，实际 ${pushCalls.length}`)
+    } finally {
+      Config.push.maxPerRun = origMax
+    }
+  })
+
+  await test('B9 空串/非字符串验证码（app 层）：进程内状态是脏值也不得发出任何条件头', async () => {
+    for (const dirty of [{ etag: '' }, { etag: 123 }, { lastModified: '' }, { etag: {}, lastModified: [] }]) {
+      reset()
+      setPushUrl('t_g1_b9_dirty')
+      xbk.App._conditionalFetch = { url: Config.api.pushUrl, etag: null, lastModified: null, body: [{ id: 1 }], ...dirty }
+      fakeData = [makeItem({ id: 61 })]
+      await xbk.run()
+      const headers = gotCalls[0].opts.headers || {}
+      ok(!headers['If-None-Match'] && !headers['If-Modified-Since'],
+        `验证码为脏值（${JSON.stringify(dirty)}）时不得带任何条件头：${JSON.stringify(headers)}`)
+    }
+  })
+
+  await test('B10 开关只认字符串 0：false/off/空串/1 都算开启（改成 === "1" 会变红）', async () => {
+    const origFlag = process.env.XBK_CONDITIONAL_FETCH
+    try {
+      for (const [value, enabled] of [['0', false], ['false', true], ['off', true], ['', true], ['1', true]]) {
+        process.env.XBK_CONDITIONAL_FETCH = value
+        assertStrictEqual(xbk.App._conditionalEnabled(), enabled,
+          `XBK_CONDITIONAL_FETCH=${JSON.stringify(value)} 时开关应为 ${enabled}`)
+      }
+      // 端到端：'false' 不是关闭值 ⇒ 第二轮照常带条件头（写成 `=== '1'` 会让它静默关闭）
+      reset()
+      setPushUrl('t_g1_b10_false')
+      process.env.XBK_CONDITIONAL_FETCH = 'false'
+      gotHeaders = { etag: '"s1"' }
+      fakeData = [makeItem({ id: 71 })]
+      await xbk.run()
+      gotCalls = []
+      gotStatus = 304
+      await xbk.run()
+      ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"s1"',
+        `XBK_CONDITIONAL_FETCH=false 仍属开启，第二轮必须带条件头：${JSON.stringify(gotCalls[0].opts.headers)}`)
+    } finally {
+      if (origFlag === undefined) delete process.env.XBK_CONDITIONAL_FETCH
+      else process.env.XBK_CONDITIONAL_FETCH = origFlag
+    }
+  })
+
+  await test('B11 304 轮零副作用：report.state / filter.hash / 近似去重窗口逐字节不变', async () => {
+    reset()
+    setPushUrl('t_g1_b11')
+    Config.report.enabled = true
+    try {
+      gotHeaders = { etag: '"b1"' }
+      fakeData = [makeItem({ id: 81 })]
+      await xbk.run() // 正常轮：写 report.state / filter.hash / similar 窗口 / 判重缓存
+      const paths = {
+        report: path.join(CACHE_DIR, 'report.state'),
+        filterHash: path.join(CACHE_DIR, 'filter.hash'),
+        similar: path.join(CACHE_DIR, `similar-${xbk.getFileName(Config.api.pushUrl)}`)
+      }
+      const snapshotOf = (file) => {
+        ok(fs.existsSync(file), `前置：正常轮应写出 ${file}`)
+        const st = fs.statSync(file)
+        return { text: fs.readFileSync(file, 'utf8'), mtimeMs: st.mtimeMs, ino: st.ino }
+      }
+      const before = {}
+      for (const key of Object.keys(paths)) before[key] = snapshotOf(paths[key])
+      gotCalls = []
+      gotStatus = 304
+      const summary = await xbk.run()
+      ok(summary.reused === true, '304 轮必须早退')
+      for (const key of Object.keys(paths)) {
+        const now = snapshotOf(paths[key])
+        ok(now.text === before[key].text && now.mtimeMs === before[key].mtimeMs && now.ino === before[key].ino,
+          `304 轮不得改写 ${key}（内容与 mtime/inode 都必须一字不变）：${paths[key]}`)
+      }
+      // ④ 真实调用生产分类器（不用 cachesaved 代理）：没有待办的 304 是「无失败」
+      const { classifySummary } = require('./xbk_failure_policy')
+      ok(classifySummary(summary) === null, `304 摘要应判为无失败：${JSON.stringify(summary)}`)
+    } finally {
+      Config.report.enabled = false
+      // 本用例动了默认 CACHE_DIR 的日报状态：内存映射必须清掉（否则后续「跨天发昨日日报」会读到今天
+      // 的缓存状态而漏发），落盘件也一并删除，避免把「今日已累计」泄漏给后面的用例。
+      if (xbk.App._reportMemoryStateByPath) xbk.App._reportMemoryStateByPath.delete(path.join(CACHE_DIR, 'report.state'))
+      for (const file of [path.join(CACHE_DIR, 'report.state'), path.join(CACHE_DIR, `similar-${xbk.getFileName(Config.api.pushUrl)}`)]) {
+        try { fs.unlinkSync(file) } catch (e) { /* 不存在即忽略 */ }
+      }
+    }
+  })
+
+  await test('B 建议 dry-run + 304：早退成立、reused=1 可被生产解析器读回、不写判重缓存', async () => {
+    reset()
+    setPushUrl('t_g1_dry304')
+    const origDry = process.env.XBK_DRY_RUN
+    try {
+      process.env.XBK_DRY_RUN = '1'
+      gotHeaders = { etag: '"d1"' }
+      fakeData = [makeItem({ id: 91 })]
+      await xbk.run() // dry-run 首轮：不写判重缓存记录，但会把验证码与副本记进内存
+      const cacheFile = path.join(CACHE_DIR, 't_g1_dry304.json')
+      // dry-run 仍会落一个空文件（saveBatch([]) 的实现细节），但**不得有任何成功记录**
+      const cacheKeys = () => { try { return Object.keys(JSON.parse(fs.readFileSync(cacheFile, 'utf8'))) } catch (e) { return [] } }
+      assertStrictEqual(cacheKeys().length, 0, `前置：dry-run 不得写入任何判重记录：${JSON.stringify(cacheKeys())}`)
+      gotCalls = []
+      gotStatus = 304
+      const summary = await xbk.run()
+      ok(summary.reused === true && summary.pushed === 0, `dry-run + 304 必须早退：${JSON.stringify(summary)}`)
+      const last = lastSummaryOf()
+      ok(last && last.extras.reused === 1, `run.log 的 reused=1 必须能被生产解析器读回：${JSON.stringify(last && last.extras)}`)
+      assertStrictEqual(cacheKeys().length, 0, '304 轮不得写入任何判重记录')
+      ok(gotCalls.length === 1, `304 轮只发一次请求，实际 ${gotCalls.length}`)
+    } finally {
+      if (origDry === undefined) delete process.env.XBK_DRY_RUN
+      else process.env.XBK_DRY_RUN = origDry
+    }
+  })
+
+  await test('B 建议 304 响应带新 ETag（RFC 允许）：忽略新码，下一轮仍发旧码', async () => {
+    reset()
+    setPushUrl('t_g1_newetag')
+    gotHeaders = { etag: '"old"' }
+    fakeData = [makeItem({ id: 101 })]
+    await xbk.run()
+    gotCalls = []
+    gotStatus = 304
+    gotHeaders = { etag: '"new"' } // RFC 9110：304 可以带 ETag
+    await xbk.run()
+    assertStrictEqual(xbk.App._conditionalFetch.etag, '"old"',
+      '304 不得用新 ETag 覆盖本地验证码（本地内容副本仍是旧码那一版，换码会让 304 永远续下去）')
+    gotCalls = []
+    gotStatus = 304
+    await xbk.run()
+    ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"old"',
+      `下一轮仍应发旧 ETag：${JSON.stringify(gotCalls[0].opts.headers)}`)
+  })
+
+  await test('A5 恒 304 的上游连跑 3 轮：必须告警、每轮都无条件全量拉、run.log 与正常 304 可区分', async () => {
+    reset()
+    setPushUrl('t_g1_a5_always304')
+    Config.alert.enabled = true
+    Config.alert.intervalMs = 0
+    const alertsBefore = notifyCalls
+    const log = captureRunLog()
+    try {
+      gotStatus = 304 // 恒 304：连「没带条件头」也回 304 ⇒ 上游/代理不按 HTTP 语义办事
+      fakeData = []
+      for (let round = 1; round <= 3; round++) {
+        gotCalls = []
+        let caught = null
+        try { await xbk.run() } catch (e) { caught = e }
+        ok(caught, `第 ${round} 轮必须抛错（不能当「内容未修改」静默跳过）`)
+        assertStrictEqual(caught.code, 'CONDITIONAL_FETCH_304_UNEXPECTED', `第 ${round} 轮应报协议异常：${caught.code}`)
+        for (const call of gotCalls) {
+          const headers = call.opts.headers || {}
+          ok(!headers['If-None-Match'] && !headers['If-Modified-Since'],
+            `第 ${round} 轮不得带条件头（恒 304 只能靠无条件全量拉兜底）：${JSON.stringify(headers)}`)
+        }
+        ok(xbk.App._forceFullFetch === true, `第 ${round} 轮护栏必须置「下一轮强制全量」`)
+      }
+      ok(notifyCalls - alertsBefore >= 3, `每轮都必须经 _sendAlert 发出告警，实际 ${notifyCalls - alertsBefore} 次`)
+      const rows = rowsOf(log.lines)
+      ok(rows.filter(row => row.level === 'WARN').length >= 3, `run.log 必须每轮留一行护栏 WARN：${JSON.stringify(rows.map(r => r.level))}`)
+      ok(rows.filter(row => row.level === 'ERROR').length >= 3, `run.log 必须每轮留一行 ERROR（与正常 304 的摘要行可区分）：${JSON.stringify(rows.map(r => r.level))}`)
+      ok(reusedRowsOf(log.lines).length === 0, 'run.log 不得出现 reused=1——恒 304 不能被伪装成「内容未修改」')
+      ok(rows.filter(row => row.level === 'WARN').every(row => row.message.length > 0), 'WARN 行必须带可读说明')
+    } finally {
+      Config.alert.enabled = false
+      Config.alert.intervalMs = 3600000
+      log.restore()
+    }
   })
 
   // ==================== 7.17 并行推送模式 ====================
