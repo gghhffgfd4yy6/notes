@@ -106,6 +106,28 @@ require.cache[notifyPath].exports = { sendNotify: defaultNotifySend }
 // 仅替换 require.cache.exports 不会影响已捕获的引用。
 const notifyMock = require.cache[notifyPath].exports
 
+// g1/S6：预热调用的观测点。包一层 xbk_agents（行为原样转发，只记调用次数），用来断言
+// 「304 跳过轮一条预热都不发 / 200 且有推送照常预热」。必须在 require 主模块之前装好——
+// xbk_function_v3 在加载期就把 prewarmDns/prewarmTls 解构走了。
+// 只数 **wxpusher 那一路**：xbk_network 每轮抓取都会对线报接口域名做 DNS 预热，混在一起数会让
+// 「304 轮没预热」永远判不出（每轮至少 +1）。
+require('./xbk_agents')
+const agentsPath = require.resolve('./xbk_agents')
+const realAgents = require('./xbk_agents')
+const isNotifyHost = (host) => String(host).includes('wxpusher')
+let warmupCalls = { dns: 0, tls: 0 }
+require.cache[agentsPath].exports = {
+  ...realAgents,
+  prewarmDns: (host, ...args) => {
+    if (isNotifyHost(host)) warmupCalls.dns += 1
+    return realAgents.prewarmDns(host, ...args)
+  },
+  prewarmTls: (host, ...args) => {
+    if (isNotifyHost(host)) warmupCalls.tls += 1
+    return realAgents.prewarmTls(host, ...args)
+  }
+}
+
 // ---------- require 主模块 ----------
 const xbk = require('./xbk_function_v3.js')
 const { Config } = xbk
@@ -427,10 +449,12 @@ function reset () {
   // 凭空带上条件头或强制全量拉（此前只靠每个用例独有的 pushUrl 兜住，属潜在串扰）。
   if (xbk.App) {
     xbk.App._conditionalFetch = { url: '', etag: null, lastModified: null, body: null }
+    xbk.App._conditionalFilterHash = null
     xbk.App._pendingWork = []
     xbk.App._forceFullFetch = false
     xbk.App._conditionalGuard = { rounds: 0, lastFullAt: Date.now() }
   }
+  warmupCalls = { dns: 0, tls: 0 }
   failCount = 0
   fail4xx = false
   fail425Once = false
@@ -1927,21 +1951,21 @@ console.log('========================================\n');
     setPushUrl('t_g1_dry304')
     const origDry = process.env.XBK_DRY_RUN
     try {
-      process.env.XBK_DRY_RUN = '1'
+      // 前置：先跑一个真轮把验证码与内容副本拿到手（S1 起 dry-run 自己不建立这份状态——它的 200
+      // 不保存验证码，否则下一真轮会带着它 304 跳过预演看到的那批消息）。
       gotHeaders = { etag: '"d1"' }
       fakeData = [makeItem({ id: 91 })]
-      await xbk.run() // dry-run 首轮：不写判重缓存记录，但会把验证码与副本记进内存
+      await xbk.run()
       const cacheFile = path.join(CACHE_DIR, 't_g1_dry304.json')
-      // dry-run 仍会落一个空文件（saveBatch([]) 的实现细节），但**不得有任何成功记录**
-      const cacheKeys = () => { try { return Object.keys(JSON.parse(fs.readFileSync(cacheFile, 'utf8'))) } catch (e) { return [] } }
-      assertStrictEqual(cacheKeys().length, 0, `前置：dry-run 不得写入任何判重记录：${JSON.stringify(cacheKeys())}`)
+      const cacheBefore = fs.readFileSync(cacheFile, 'utf8')
+      process.env.XBK_DRY_RUN = '1'
       gotCalls = []
       gotStatus = 304
       const summary = await xbk.run()
       ok(summary.reused === true && summary.pushed === 0, `dry-run + 304 必须早退：${JSON.stringify(summary)}`)
       const last = lastSummaryOf()
       ok(last && last.extras.reused === 1, `run.log 的 reused=1 必须能被生产解析器读回：${JSON.stringify(last && last.extras)}`)
-      assertStrictEqual(cacheKeys().length, 0, '304 轮不得写入任何判重记录')
+      assertStrictEqual(fs.readFileSync(cacheFile, 'utf8'), cacheBefore, '304 轮不得改写判重缓存（一字不变）')
       ok(gotCalls.length === 1, `304 轮只发一次请求，实际 ${gotCalls.length}`)
     } finally {
       if (origDry === undefined) delete process.env.XBK_DRY_RUN
@@ -2001,6 +2025,169 @@ console.log('========================================\n');
       Config.alert.enabled = false
       Config.alert.intervalMs = 3600000
       log.restore()
+    }
+  })
+
+  // ==================== 7.16d g1 Sourcery r4（S1 预演不存验证码 / S2 规则指纹 / S3 预演零待办 / S6 预热闸门）====================
+  console.log('\n📂 7.16d g1 Sourcery r4：预演不存验证码 / 规则指纹全量 / 预演零待办 / 304 不预热')
+
+  await test('S1 预演的 200 不保存验证码：下一真轮不带条件头、必须自己拉一次并处理消息', async () => {
+    reset()
+    setPushUrl('t_g1_s1_drystates')
+    const origDryRun = process.env.XBK_DRY_RUN
+    gotHeaders = { etag: '"s1"' }
+    fakeData = [makeItem({ id: 71, title: 'S1 预演条目' })]
+    try {
+      process.env.XBK_DRY_RUN = '1'
+      gotCalls = []
+      const dry = await xbk.run()
+      ok(dry.pushed === 0 && pushCalls.length === 0, `预演轮不得推送：${JSON.stringify(dry)}`)
+      ok(gotCalls.length === 1, `预演轮应拉一次，实际 ${gotCalls.length}`)
+      assertStrictEqual(xbk.App._conditionalFetch.etag, null,
+        `预演轮不得保存验证码（存了下一真轮就会 304 跳过这批消息）：${JSON.stringify(xbk.App._conditionalFetch)}`)
+      assertStrictEqual(xbk.App._conditionalFetch.body, null, '预演轮不得保存内容副本')
+
+      // 下一真轮：预演没留下验证码 ⇒ 不得带条件头，必须全量拉并处理消息
+      if (origDryRun === undefined) delete process.env.XBK_DRY_RUN
+      else process.env.XBK_DRY_RUN = origDryRun
+      gotCalls = []
+      const real = await xbk.run()
+      const headers = gotCalls[0].opts.headers || {}
+      ok(!headers['If-None-Match'] && !headers['If-Modified-Since'],
+        `真轮首跳不得带条件头（预演留下的验证码会让它 304 丢消息）：${JSON.stringify(headers)}`)
+      ok(real.reused !== true && real.pushed === 1 && pushCalls.length === 1,
+        `真轮必须处理并推送预演看到的那条：reused=${real.reused}、pushed=${real.pushed}、累计推送 ${pushCalls.length}`)
+
+      // 对照：真轮保存的验证码照常生效（下一轮条件请求 ⇒ 304 早退），证明 S1 只挡预演的写回
+      gotConditional304 = true
+      gotCalls = []
+      const s3 = await xbk.run()
+      ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"s1"',
+        `真轮拿到的验证码必须照常用于下一轮：${JSON.stringify(gotCalls[0].opts.headers)}`)
+      ok(s3.reused === true, `真轮之后的 304 轮应正常早退：${JSON.stringify(s3)}`)
+    } finally {
+      if (origDryRun === undefined) delete process.env.XBK_DRY_RUN
+      else process.env.XBK_DRY_RUN = origDryRun
+    }
+  })
+
+  await test('S2 过滤规则指纹变化 ⇒ 本轮不带条件头全量拉并重新评估 _f（304 不得把规则变更吞掉）', async () => {
+    reset()
+    setPushUrl('t_g1_s2_filterchanged')
+    gotHeaders = { etag: '"f1"' }
+    gotConditional304 = true // 正常上游：带条件头就 304，不带就 200 全量
+    fakeData = [makeItem({ id: 61, title: '甲条' }), makeItem({ id: 62, title: '普通条' })]
+    Config.filter.pingbibiaoti = '甲'
+    const s1 = await xbk.run()
+    ok(s1.pushed === 1 && s1.filtered === 1,
+      `第 1 轮：拦下「甲条」、推送「普通条」，实际 ${JSON.stringify(s1)}`)
+    const cached = readCacheFile('t_g1_s2_filterchanged')
+    ok(cached.some(m => m && m._f === true), `前置：被拦下的条目必须以 _f 落缓存：${JSON.stringify(cached)}`)
+
+    // 改宽规则：'甲条' 不再被拦 ⇒ 那条 _f 必须在本轮被清掉并重新评估/补推。
+    // 旧实现若照常带条件头，上游回 304、_runReused 在 _runIngest 之前返回，这条永远推不出去。
+    Config.filter.pingbibiaoti = '乙'
+    gotCalls = []
+    const s2 = await xbk.run()
+    const h2 = gotCalls[0].opts.headers || {}
+    ok(!h2['If-None-Match'] && !h2['If-Modified-Since'],
+      `规则指纹变了 ⇒ 本轮不得带条件头（否则 304 早退把 _f 重评估整段跳过）：${JSON.stringify(h2)}`)
+    ok(s2.reused !== true, `规则变更轮不得走 304 早退：${JSON.stringify(s2)}`)
+    ok(s2.pushed === 1 && pushCalls.length === 2,
+      `改宽规则后必须补推之前被拦下的那条：pushed=${s2.pushed}、累计推送 ${pushCalls.length}`)
+    ok(pushCalls.some(call => String(call.text).includes('甲条')), '补推的必须是之前被规则拦下的那条')
+
+    // 对照：规则没再变 ⇒ 下一轮照常带条件头并 304 早退（S2 只拦「指纹变化」那一轮）
+    gotCalls = []
+    const s3 = await xbk.run()
+    ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"f1"',
+      `规则稳定后必须恢复条件请求：${JSON.stringify(gotCalls[0].opts.headers)}`)
+    ok(s3.reused === true, `规则稳定后的 304 轮应正常早退：${JSON.stringify(s3)}`)
+  })
+
+  await test('S3 预演轮（抛错 / 缓存读失败 / 意外 304）不新增待办、不改「下一轮强制全量」', async () => {
+    reset()
+    setPushUrl('t_g1_s3_drypending')
+    const origDryRun = process.env.XBK_DRY_RUN
+    const origRead = xbk.MessageStore.readMessages
+    const cacheFile = xbk.MessageStore.getFilePath(xbk.MessageStore.getFileName(Config.api.pushUrl))
+    process.env.XBK_DRY_RUN = '1'
+    try {
+      // ① 预演轮抛错（4xx 不重试 ⇒ fetch 直接失败）
+      fakeData = [makeItem({ id: 81 })]
+      fail4xx = true
+      let threw1 = false
+      try { await xbk.run() } catch (e) { threw1 = true } finally { fail4xx = false }
+      ok(threw1, '预演轮遇到 4xx 必须照旧抛错（诊断要显红）')
+      assertStrictEqual(xbk.App._pendingWork.length, 0,
+        `预演抛错不得留下待办（旧实现写 run-error，下一真轮被凭空强制全量）：${JSON.stringify(xbk.App._pendingWork)}`)
+      assertStrictEqual(xbk.App._forceFullFetch, false, '预演抛错不得置「下一轮强制全量」')
+
+      // ② 预演轮判重缓存读失败（ingest 早退）
+      xbk.MessageStore.readMessages = function (readPath) {
+        const result = origRead.call(this, readPath)
+        this._readFailed[readPath] = true
+        return result
+      }
+      const s2 = await xbk.run()
+      ok(s2.failed === 1, `前置：预演轮确实走到缓存读失败早退：${JSON.stringify(s2)}`)
+      assertStrictEqual(xbk.App._pendingWork.length, 0,
+        `预演轮缓存读失败不得留下 ingest-aborted：${JSON.stringify(xbk.App._pendingWork)}`)
+      assertStrictEqual(xbk.App._forceFullFetch, false, '预演轮缓存读失败不得置「下一轮强制全量」')
+
+      // ③ 预演轮收到不可信 304（没带条件头却回 304 ⇒ 护栏抛协议异常）
+      gotStatus = 304
+      let code3 = ''
+      try { await xbk.run() } catch (e) { code3 = e && e.code ? e.code : String(e) } finally { gotStatus = 200 }
+      assertStrictEqual(code3, 'CONDITIONAL_FETCH_304_UNEXPECTED', '预演轮遇到不可信 304 必须照旧抛协议异常')
+      assertStrictEqual(xbk.App._pendingWork.length, 0,
+        `预演轮的意外 304 不得留下 conditional-304 待办：${JSON.stringify(xbk.App._pendingWork)}`)
+      assertStrictEqual(xbk.App._forceFullFetch, false, '预演轮的意外 304 不得置「下一轮强制全量」')
+    } finally {
+      if (origDryRun === undefined) delete process.env.XBK_DRY_RUN
+      else process.env.XBK_DRY_RUN = origDryRun
+      xbk.MessageStore.readMessages = origRead
+      delete xbk.MessageStore._readFailed[cacheFile]
+    }
+  })
+
+  await test('S6 304 跳过轮不发起 provider 预热；200 且有推送时预热照常', async () => {
+    reset()
+    setPushUrl('t_g1_s6_warmup')
+    const origHasWx = notifyMock.hasWxPusherConfigured
+    const dnsMod = require('dns')
+    const origLookup = dnsMod.lookup
+    const hasOwn = Object.prototype.hasOwnProperty.call(notifyMock, 'hasWxPusherConfigured')
+    // 预热只在「配置了 WxPusher」时才真发请求；DNS 全部指向本机，避免真实外网解析
+    notifyMock.hasWxPusherConfigured = () => true
+    dnsMod.lookup = (hostname, options, callback) => {
+      if (typeof options === 'function') callback = options
+      callback(null, '127.0.0.1', 4)
+    }
+    try {
+      fakeData = [makeItem({ id: 91, title: 'S6 预热条目' })]
+      gotHeaders = { etag: '"w1"' }
+      const before = { ...warmupCalls }
+      await xbk.run()
+      await new Promise(resolve => setTimeout(resolve, 30))
+      ok(warmupCalls.dns > before.dns && warmupCalls.tls > before.tls,
+        `200 且有推送的轮次必须照常预热（DNS/TLS 各至多 2 条）：${JSON.stringify(warmupCalls)}`)
+
+      // 第二轮：上游 304 ⇒ 本轮不投递，预热必须一条都不发
+      const mid = { ...warmupCalls }
+      gotConditional304 = true
+      gotCalls = []
+      const s2 = await xbk.run()
+      await new Promise(resolve => setTimeout(resolve, 30))
+      ok(s2.reused === true, `前置：第二轮必须是 304 早退：${JSON.stringify(s2)}`)
+      assertStrictEqual(warmupCalls.dns, mid.dns,
+        `304 轮不得发起 DNS 预热（实际多了 ${warmupCalls.dns - mid.dns} 次）`)
+      assertStrictEqual(warmupCalls.tls, mid.tls,
+        `304 轮不得发起 TLS 预热（实际多了 ${warmupCalls.tls - mid.tls} 次）`)
+    } finally {
+      dnsMod.lookup = origLookup
+      if (hasOwn) notifyMock.hasWxPusherConfigured = origHasWx
+      else delete notifyMock.hasWxPusherConfigured
     }
   })
 

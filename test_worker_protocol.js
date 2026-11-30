@@ -337,6 +337,13 @@ const Module = require('node:module')
 const origLoad = Module._load
 Module._load = function (request) {
   const exported = origLoad.apply(this, arguments)
+  // 这条用例跑的是**真轮**（XBK_DRY_RUN 关掉），推送会真的发生；不桩掉通知模块就会因「未配置渠道」
+  // 把第一轮判成失败（exitCode 1），测不到 304 跨轮。桩只需返回 thenable 成功。
+  // 注意匹配面要含绝对路径：getNotify() 走 require(require.resolve(...))，specifier 是绝对路径。
+  if (typeof request === 'string' && /(^|[\\\\/])xbk_sendNotify_slim(\\.js)?$/.test(request) && exported && !exported.__xbkStubNotify) {
+    exported.__xbkStubNotify = true
+    exported.sendNotify = async () => true
+  }
   if (request === './xbk_http' && exported && !exported.__xbkCond304) {
     exported.__xbkCond304 = true
     const item = { id: 987654, catename: '测试分类', title: '条件请求桩数据', content: '内容', url: '/stub/conditional-304.html' }
@@ -355,8 +362,10 @@ Module._load = function (request) {
 test('真实 worker：同进程第二轮 304 ⇒ ok:true / exitCode 0 / run.log 恰好一行 reused=1', async () => {
   const dir = dirOf('conditional-304')
   const preload = writeStub('preload-conditional-304.js', CONDITIONAL_304_PRELOAD)
-  // 本文件顶部把 XBK_CONDITIONAL_FETCH 钉成 '0'（其余 worker 用例按改动前行为跑），这条用例必须显式开启
-  const worker = startRawWorker(dir, { NODE_OPTIONS: `--require ${preload}`, XBK_CONDITIONAL_FETCH: '' })
+  // 本文件顶部把 XBK_CONDITIONAL_FETCH 钉成 '0'（其余 worker 用例按改动前行为跑），这条用例必须显式开启；
+  // 同时必须关掉 workerEnv 默认的 XBK_DRY_RUN=1：这是**真轮**跨轮契约（g1/S1 之后预演轮不再保存验证码、
+  // 也不推送，拿预演跑这条只会测到「预演不写状态」——那是另一条用例的事，且会让本用例永远取不到 304）。
+  const worker = startRawWorker(dir, { NODE_OPTIONS: `--require ${preload}`, XBK_CONDITIONAL_FETCH: '', XBK_DRY_RUN: '' })
   try {
     worker.send({ cmd: 'run', args: [] })
     const first = await worker.next()

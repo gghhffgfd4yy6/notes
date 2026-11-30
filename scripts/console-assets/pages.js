@@ -693,7 +693,7 @@ function RunHistoryPanel ({ onOpenLog, active = true }) {
           <td>${r.dryRun != null ? `试跑 ${r.dryRun}` : (r.pushed == null ? '—' : r.pushed)}</td>
           <td>${r.failed == null ? '—' : (r.failed > 0 ? html`<span class="sync-err">${r.failed}</span>` : r.failed)}</td>
           <td class="mono">${r.elapsed || '—'}</td>
-          <td class="run-actions">${r.cachesaved === 0 ? html`<span class="run-note">未落盘</span>` : ''}
+          <td class="run-actions">${r.reused > 0 ? html`<span class="run-note">未修改跳过</span>` : ''}${r.cachesaved === 0 ? html`<span class="run-note">未落盘</span>` : ''}
             <button type="button" class="row-link" disabled=${!r.at}
               aria-busy=${jumpBusy === `${r.at}-${r.lineNo}` ? 'true' : 'false'}
               aria-label=${jumpBusy === `${r.at}-${r.lineNo}` ? '日志加载中' : '查看该日日志'}

@@ -126,7 +126,8 @@ function makeApp (over = {}) {
   stub.lastMax = null
   return createApp({
     Config: Object.assign({}, over.Config),
-    Utils: Object.assign({ safeErrorText: (e, d) => String((e && e.message) || d) }, over.Utils),
+    // num：与生产 Utils 同口径的最小实现（S7 起 createApp 内部的条件请求旋钮解析要走 Utils.num）
+    Utils: Object.assign({ safeErrorText: (e, d) => String((e && e.message) || d), num: (v, d) => (v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : d) }, over.Utils),
     Formatter: {},
     RuleEngine: {},
     FilterEngine: {},
@@ -7454,6 +7455,67 @@ checkAsync('A5 周期兜底的非法配置回落默认并告警（0/负数/小�
   } finally {
     if (orig === undefined) delete process.env[name]
     else process.env[name] = orig
+  }
+})
+
+checkAsync('S7 readPositiveIntEnv 走 Utils.num：空白/非法/0/负数回落默认，且告警只发一次', async () => {
+  const name = 'XBK_CONDITIONAL_FULL_FETCH_ROUNDS'
+  const orig = process.env[name]
+  const origWarn = console.warn
+  const warns = []
+  console.warn = (line) => { warns.push(String(line)) }
+  try {
+    for (const bad of ['', '   ', 'abc', '-1', '0']) {
+      process.env[name] = bad
+      const { app } = makeConditionalApp(() => ({ notModified: false, data: [], etag: null, lastModified: null }))
+      // 回退默认 360：rounds=0 时必须「未到期」。若空白/非法值被当成 0（Number('') 的老路），
+      // 判据 rounds >= 0 立刻成立 ⇒ 每轮都白做一次全量拉。
+      assert.strictEqual(app._conditionalGuardDue(), false,
+        `非法值 ${JSON.stringify(bad)} 必须回落默认（不得当成 0 ⇒ 每轮都判「兜底到期」）`)
+    }
+    const hits = warns.filter(line => line.includes(name) && line.includes('已回落到默认'))
+    assert.strictEqual(hits.length, 1, `非法/空白值必须告警且只告警一次：${JSON.stringify(warns)}`)
+    assert.match(hits[0], /应为正整数/, `告警必须说明应为正整数：${hits[0]}`)
+    // 空白必须是**第一条**告警：旧实现 `if (text === '') return fallback` 静默回落、一声不响，
+    // 运维把环境变量写成空串时只会看到「兜底定期触发」，永远不知道配置被忽略了。
+    assert.match(hits[0], /空白/, `空白值必须自己触发告警（不得静默回落）：${hits[0]}`)
+    // 合法正整数照常生效（证明判据不是「永远回落默认」）
+    process.env[name] = '2'
+    const { app } = makeConditionalApp(() => ({ notModified: false, data: [], etag: null, lastModified: null }))
+    app._conditionalGuard.rounds = 2
+    assert.strictEqual(app._conditionalGuardDue(), true, '合法正整数必须生效（rounds=2 >= 2）')
+  } finally {
+    console.warn = origWarn
+    if (orig === undefined) delete process.env[name]
+    else process.env[name] = orig
+  }
+})
+
+checkAsync('S4 护栏重拉 200 后重置兜底窗口：rounds 归零、下一轮照常带条件头（不被兜底逼成全量）', async () => {
+  const origRounds = process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS
+  process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS = '1' // 让「有没有重置」一眼可判：rounds>=1 必到期
+  try {
+    // 第 1 跳：带条件头 ⇒ 304；护栏重拉（无条件）⇒ 200 带新验证码
+    const { app, calls } = makeConditionalApp((opts, n) => n === 1
+      ? { notModified: true }
+      : { notModified: false, data: [{ id: 9 }], etag: '"e2"', lastModified: null })
+    // 状态里只剩验证码、没有内容副本（正是「护栏重拉」分支：正常写路径两者同时保存）
+    app._conditionalFetch = { url: G1_PUSH_URL, etag: '"e1"', lastModified: null, body: null }
+    const ctx = g1Ctx()
+    await app._runFetch(ctx)
+    assert.strictEqual(calls.length, 2, '304 + 无副本必须无条件重拉一次')
+    assert.deepStrictEqual(calls[1], { meta: true }, '重拉不得再带条件头')
+    assert.deepStrictEqual(ctx.fetched, [{ id: 9 }], '重拉到的内容必须当成本轮数据')
+    assert.strictEqual(app._conditionalGuard.rounds, 0,
+      `护栏重拉成功 = 一次无条件全量拉成功 ⇒ 兜底窗口必须归零（实测 ${app._conditionalGuard.rounds}）`)
+    // 下一轮：窗口已重置 ⇒ 照常带条件头。若没重置，rounds=1 >= 1 立刻被判「兜底到期」⇒ {meta:true}
+    const ctx2 = g1Ctx()
+    await app._runFetch(ctx2)
+    assert.deepStrictEqual(calls[2], { conditional: { etag: '"e2"' } },
+      `下一轮必须恢复条件请求（不得被兜底判据逼成一次不必要的全量拉）：${JSON.stringify(calls[2])}`)
+  } finally {
+    if (origRounds === undefined) delete process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS
+    else process.env.XBK_CONDITIONAL_FULL_FETCH_ROUNDS = origRounds
   }
 })
 
