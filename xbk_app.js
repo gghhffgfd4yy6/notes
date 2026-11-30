@@ -83,6 +83,14 @@ function runLockPidLimit (kernelPidMax) {
   return Math.min(RUN_LOCK_PID_MAX, bound)
 }
 
+// g1/A5：条件请求「周期兜底」的两个旋钮（约 30 分钟 / 360 轮，任一先到即无条件全量拉一次）。
+// 只接受正整数：0/负数/小数/非数字/空白一律回落默认值并**告警一次**——这里正是「上游一直 304 时
+// 靠它把全量拉兜回来」的时间闸，静默回退会让「我明明设了 60 秒」变成另一个数却无从察觉。
+const CONDITIONAL_FULL_FETCH_ROUNDS_DEFAULT = 360
+const CONDITIONAL_FULL_FETCH_MS_DEFAULT = 30 * 60 * 1000
+// 告警「只发一次」的集合：按变量名去重、进程级共享（同一进程里 app 实例重跑也只有第一条告警）。
+const warnedEnvironmentNames = new Set()
+
 function createApp ({
   Config, Utils, Formatter, RuleEngine, FilterEngine, MessageStore, FilterStore, Network, Pusher,
   fs, path, crypto, readSafeTextResult, writeAtomic, isRegularOrMissing,
@@ -105,6 +113,24 @@ function createApp ({
     const items = Number.isFinite(totalItems) && totalItems > 0 ? Math.floor(totalItems) : 0
     const base = pl > 0 ? Math.floor(pl) : items
     return Math.max(1, Math.min(base, MAX_PARALLEL_WORKERS))
+  }
+  // g1/A5：条件请求「周期兜底」环境变量解析。SYSTEM_CONTRACT 的硬约束：新数值配置统一走
+  // `Utils.num`（只做校验与回退默认，范围/取整由调用点负责）。旧实现用裸 `Number`，于是
+  // `Number('')`/`Number('  ')` 这类空白值静默变成 0 再被 `> 0` 判掉、连告警都没有，
+  // 用户设了却看不到「没生效」；`Number('1e3')`/`'0x10'` 等隐式形态也与其它配置口径不一致。
+  // 这里统一：合法正整数原样用；其余（含空白/非法/0/负数/小数）回落默认并**告警一次**。
+  const readPositiveIntEnv = (name, fallback) => {
+    const raw = process.env[name]
+    if (raw === undefined || raw === null) return fallback
+    const value = Utils.num(raw, NaN)
+    if (Number.isSafeInteger(value) && value > 0) return value
+    if (!warnedEnvironmentNames.has(name)) {
+      warnedEnvironmentNames.add(name)
+      let text
+      try { text = String(raw).trim().slice(0, 40) } catch (e) { text = '<不可转换值>' }
+      console.warn(`⚠️ 环境变量 ${name} 值非法（${text === '' ? '空白' : text}），应为正整数；已回落到默认 ${fallback}`)
+    }
+    return fallback
   }
   const lockWaiter = new Int32Array(new SharedArrayBuffer(4))
   // O1：规则签名短路的进程内状态——**只有**本 App 实例的「上一轮」。
@@ -2525,6 +2551,13 @@ function createApp ({
       try {
         await this._runPrepare(ctx)
         await this._runFetch(ctx)
+        // g1/S6：抓取结果已经决定「本轮要不要投递」——放行预热闸门（200 才真发 DNS/TLS 预热，
+        // reused 路径由 _startNotifyWarmup 自己跳过）。抛错路径由 finally 兜底 resolve。
+        ctx.warmupGate.resolve()
+        // g1（条件请求）：304 = 内容未修改 ⇒ 本轮到此为止——不解析、不去重、不写缓存、不推送。
+        // 只落一行带 reused=1 的摘要（控制台的「最近运行」与运行历史都按摘要行推导，96% 的轮次
+        // 若一行都不写，面板会显示成「上次运行 6 分钟前」，看起来像停摆）。
+        if (ctx.reused) return this._runReused(ctx)
         // ingest 是唯一有「本轮不再继续」的业务早退（缓存读取失败，防重复轰炸）的阶段，
         // 它在返回 false 前把摘要写进 ctx.summary；这里显式映射，避免 return 穿透到错误的阶段。
         if (await this._runIngest(ctx) === false) return ctx.summary
@@ -2532,7 +2565,13 @@ function createApp ({
         await this._runPush(ctx)
         return await this._runFinalize(ctx)
       } catch (error) {
-      // 非 Error 抛出（如字符串）时兜底，避免 error.message undefined
+        // g1/A3：抛错轮同样算「留下待办」——过滤/推送/落盘炸了，这轮没做完的活不能被下一轮的 304
+        // 早退跳过去。保留 _runFetch 护栏已记下的原因（别把清单覆盖成只有 run-error）。
+        // g1/S3：dry-run 是诊断形态——它不推送、不写缓存，一轮失败不是「没做完的活」；改待办/强制
+        // 全量会把预演失败污染到下一真轮（凭空全量拉 + 凭空告警），与 _recordPendingWork 的语义一致。
+        if (!ctx.dryRun && !this._pendingWork.includes('run-error')) this._setPendingWork([...this._pendingWork, 'run-error'])
+        else if (!ctx.dryRun) this._forceFullFetch = true
+        // 非 Error 抛出（如字符串）时兜底，避免 error.message undefined
         const errMsg = Utils.safeErrorText(error, Utils.safeText(error, '未知错误'))
         if (error && error.response) {
           console.log('请求失败，状态码:', error.response.statusCode)
@@ -2555,7 +2594,10 @@ function createApp ({
       // 后台 DNS/TLS 预热不是业务结果，运行结束或失败时取消未完成请求，避免拖住进程退出。
       // v3.233：flag 兜底 getNotify() 未 resolve 的竞态——controller 尚未创建时主流程已结束，
       // then 回调稍后凭 flag 跳过启动，防止预热请求拖住退出。
+      // g1/S6：闸门兜底放行（早退/抛错都没走到 _runFetch 之后的 resolve），否则预热的 then 回调
+      // 会一直挂在 await 上——进程虽能退出，但「预热永不结束」会让观测里少一条 warmup-skipped。
         ctx.warmup.cancelled = true
+        ctx.warmupGate.resolve()
         if (ctx.warmup.controller) ctx.warmup.controller.abort()
       }
     },
@@ -2619,10 +2661,19 @@ function createApp ({
         rules: { active: null, compiled: null, hash: '' },
         // 计时（抓取/预处理/落盘三段，统计行与 profile 行共用）
         timings: { fetchMs: null, preprocessMs: null, cacheMs: null },
-        // 通知通道后台预热（DNS/TLS）：主流程不等它，finally 里取消未完成请求
+        // 通知通道后台预热（DNS/TLS）：主流程不等它，finally 里取消未完成请求。
+        // g1/S6：`warmupGate` 是「本轮到底要不要投递」的闸门——预热请求必须等抓取结果（304 跳过轮
+        // 一条都不该发）；闸门在 _runFetch 返回后 resolve，finally 再兜底 resolve 一次（早退/抛错）。
         warmup: { dns: null, tls: null, dnsSettled: false, tlsSettled: false, controller: null, cancelled: false },
+        warmupGate: (() => {
+          let release = null
+          const promise = new Promise((resolve) => { release = resolve })
+          return { promise, resolve: () => release() }
+        })(),
         // 抓取结果（数组；非数组在 fetch 阶段当场抛错，不会写进这里）
         fetched: null,
+        // g1：本轮是否「内容未修改（304）⇒ 整轮跳过」（_runFetch 置位，_runLocked 据此早退）
+        reused: false,
         // 本轮计数器：与摘要/run.log 字段一一对应，阶段内不得另开同名局部变量
         counters: { dedup: 0, similar: 0, filtered: 0, truncated: 0, bad: 0, noIdentity: 0, regTime: 0 },
         // 候选项（过了规则过滤、待推送）与本轮全量新数据（写缓存用）
@@ -2650,7 +2701,7 @@ function createApp ({
       const warmup = ctx.warmup
       const dryRun = ctx.dryRun
       const checkpoint = ctx.checkpoint
-      const warmupPromise = getNotify().then((notifyModule) => {
+      const warmupPromise = getNotify().then(async (notifyModule) => {
       // dry-run 只保留主数据抓取；通知通道的 DNS/TLS 预热也会发起外部连接，必须跳过。
         if (dryRun) {
           warmup.dns = { ok: true, skipped: true }
@@ -2682,6 +2733,28 @@ function createApp ({
         }
         warmup.controller = typeof AbortController === 'function' ? new AbortController() : null
         const signal = warmup.controller ? warmup.controller.signal : null
+        // g1/S6：预热请求必须等「本轮到底要不要投递」的结论——304 跳过轮不推送，发出去的
+        // DNS/TLS 连接纯属空转（96% 的轮次是 304/空轮，按 5 s 一轮算就是每分钟上百条连接）。
+        // 闸门在 _runFetch 返回后放行（见 _runLocked），这里只做等待与跳过判定。
+        if (ctx.warmupGate && ctx.warmupGate.promise) {
+          await ctx.warmupGate.promise
+          if (warmup.cancelled) {
+            warmup.dns = { ok: true, skipped: true }
+            warmup.tls = { ok: true, skipped: true, okCount: 0, count: 0 }
+            warmup.dnsSettled = true
+            warmup.tlsSettled = true
+            checkpoint('warmup-cancelled', 'run-finished-before-warmup')
+            return null
+          }
+          if (ctx.reused === true) {
+            warmup.dns = { ok: true, skipped: true }
+            warmup.tls = { ok: true, skipped: true, okCount: 0, count: 0 }
+            warmup.dnsSettled = true
+            warmup.tlsSettled = true
+            checkpoint('warmup-skipped', 'content-not-modified-304')
+            return null
+          }
+        }
         const dnsWarmupPromise = Promise.resolve(prewarmDns('wxpusher.zjiecode.com', signal))
           .then((result) => { warmup.dns = result; warmup.dnsSettled = true; return result })
           .catch((error) => { warmup.dns = { ok: false, error: String(error) }; warmup.dnsSettled = true; return warmup.dns })
@@ -2965,19 +3038,245 @@ function createApp ({
       }
     },
 
+    // g1（条件请求）的进程内状态：只存内存、不落盘——重启/换源后自然回到「无本地副本」，
+    // 首轮不带条件头、直接全量拉。字段：
+    //   url                 —— 验证码属于哪个 pushUrl（换源后旧码对不上新资源，必须当作无副本）
+    //   etag / lastModified —— 上一轮 200 的验证码（ETag 优先，没有才用 Last-Modified）
+    //   body                —— 上一轮 200 的内容副本；只为「304 时确实有内容可对号」这条护栏存在
+    //                          （304 轮整轮跳过、不读它，也不拿它替代本轮数据）
+    _conditionalFetch: { url: '', etag: null, lastModified: null, body: null },
+
+    // g1/S2：上面那份验证码是「在哪个过滤规则指纹下拿到的」。规则指纹变了 ⇒ 缓存的 `_f` 行要重新
+    // 评估，而重评估发生在 ingest——304 早退会把它整段跳过去。故下一轮先无条件全量拉一次。
+    // 与 _conditionalFetch 同为进程内状态（重启后没有验证码，自然全量拉）。
+    _conditionalFilterHash: null,
+
+    // g1/A3：上一轮留下的待办（原因清单，如 `failed:2` / `truncated:1` / `ingest-aborted` / `run-error`）。
+    // 非空 ⇒ 下一轮**必须不带条件头全量拉一次**：304 早退跑在 ingest/filter/push 之前，若照常跳过，
+    // 「上一轮没推完的消息」要等到内容真变了的那一轮才会重推（违背 SYSTEM_CONTRACT「推送失败不写缓存
+    // ⇒ 下次运行重新推送」），而 304 摘要的 failed=0 还会把常驻层的连续失败计数清零、抹平重试节奏。
+    _pendingWork: [],
+    // g1/A3：本轮强制全量拉（进程内标记；成功全量拉一次后清掉，失败/抛错则留到下一轮）。
+    _forceFullFetch: false,
+    // g1/A5：周期兜底——即使上游一直 304（或验证码失效但内容在变），也每 N 轮 / 每 30 分钟无条件
+    // 全量拉一次。rounds 只累计「真的带了条件头」的轮次，所以「上游永远 304」时它也照样走满。
+    _conditionalGuard: { rounds: 0, lastFullAt: Date.now() },
+
+    // g1：一键开关（默认开启）。只认 '0' 关闭——写成 `=== '1'` 会把默认值变成「关」，
+    // 等于把新功能默认停用（这正是本次要做的能力）。
+    _conditionalEnabled () {
+      return process.env.XBK_CONDITIONAL_FETCH !== '0'
+    },
+
+    // g1：pushUrl 的安全取值（配置可能是脏值；单测里 createApp 也可能没有 Config.api）
+    _conditionalPushUrl () {
+      const api = Config && typeof Config === 'object' ? Config.api : null
+      return api && typeof api.pushUrl === 'string' ? api.pushUrl : ''
+    },
+
+    // g1/A3：记录本轮的「待办」。只影响下一轮要不要强制全量拉，**不改**摘要/退出码口径。
+    // `cacheSaved === false` 也计入：判重缓存没记下这批成功记录 ⇒ 下一轮它们仍是「待重推」的活。
+    _recordPendingWork ({ failed = 0, truncated = 0, cacheSaved = true, dryRun = false } = {}) {
+      // dry-run 按设计不推送、不写缓存：它既不产生新待办（否则每次预演都会污染下一轮），
+      // 也**不得清掉既有待办**——待办描述的是「真实轮次没做完的活」，一次预演不该让下一轮
+      // 误以为已经做完（连同 _forceFullFetch 一起原样保留）。
+      if (dryRun) return this._pendingWork.slice()
+      const pending = []
+      const failedCount = Number(failed) > 0 ? Number(failed) : 0
+      const truncatedCount = Number(truncated) > 0 ? Number(truncated) : 0
+      if (failedCount > 0) pending.push(`failed:${failedCount}`)
+      if (truncatedCount > 0) pending.push(`truncated:${truncatedCount}`)
+      if (cacheSaved === false) pending.push('cache-save-failed')
+      return this._setPendingWork(pending)
+    },
+
+    // g1/A3：直接设定待办清单（早退/抛错路径用），并同步「下一轮强制全量」标记。
+    // 去重：同一原因（如每轮都撞上的 conditional-304）反复追加不会让清单无限增长。
+    _setPendingWork (pending) {
+      const list = Array.isArray(pending) ? pending.filter(reason => typeof reason === 'string' && reason !== '') : []
+      this._pendingWork = [...new Set(list)]
+      this._forceFullFetch = this._pendingWork.length > 0
+      return this._pendingWork
+    },
+
+    // g1/A5：周期兜底是否到期（轮数 / 时间任一先到）。开关关闭时永不触发。
+    _conditionalGuardDue () {
+      if (!this._conditionalEnabled()) return false
+      const guard = this._conditionalGuard
+      const roundsLimit = readPositiveIntEnv('XBK_CONDITIONAL_FULL_FETCH_ROUNDS', CONDITIONAL_FULL_FETCH_ROUNDS_DEFAULT)
+      const ageLimitMs = readPositiveIntEnv('XBK_CONDITIONAL_FULL_FETCH_MS', CONDITIONAL_FULL_FETCH_MS_DEFAULT)
+      return guard.rounds >= roundsLimit || Date.now() - guard.lastFullAt >= ageLimitMs
+    },
+
+    // g1/A5：全量拉成功一次 ⇒ 清掉强制标记、把兜底窗口重新计时。
+    _markFullFetchDone () {
+      this._forceFullFetch = false
+      this._conditionalGuard.rounds = 0
+      this._conditionalGuard.lastFullAt = Date.now()
+    },
+
+    // g1：本轮该带的验证码；开关关闭 / 强制全量 / 换源 / 没有验证码时返回 null（= 不带条件头，等价旧行为）。
+    // 空串与非字符串都不算验证码：空的 If-None-Match 会被服务端当通配符判 304 ⇒ 永远看不到新内容。
+    _conditionalValidators () {
+      if (!this._conditionalEnabled()) return null
+      // A3：上一轮留了待办（或护栏要求下一轮全量）⇒ 不带条件头，强制全量拉——只有全量拉才能把
+      // 「上一轮没推完的消息」重新拿回来重推。判据同时看清单本身：`_forceFullFetch` 是派生标志，
+      // 可能被别处清掉（一次预演轮真的全量拉过就会清），而「有清单 ⇒ 不带条件头」必须独立成立。
+      if (this._pendingWork.length > 0) return null
+      if (this._forceFullFetch) return null
+      const state = this._conditionalFetch
+      if (!state || state.url !== this._conditionalPushUrl()) return null
+      const etag = typeof state.etag === 'string' ? state.etag : ''
+      const lastModified = typeof state.lastModified === 'string' ? state.lastModified : ''
+      if (etag) return { etag }
+      if (lastModified) return { lastModified }
+      return null
+    },
+
+    // g1：把 Network.fetchData 的返回值归一成 meta 形状。注入的 Network（旧版本 / 测试替身）会忽略
+    // options、直接把数据数组返回 ⇒ 按「全量拉到数据、没有验证码」处理（不误判 304、下一轮自然继续全量拉）。
+    _normalizeFetchResult (raw) {
+      return raw && typeof raw === 'object' && !Array.isArray(raw)
+        ? raw
+        : { notModified: false, data: raw, etag: null, lastModified: null }
+    },
+
+    // g1/A5：304 只有在「本轮确实带了条件头 + 本地有内容副本 + 没有待办」时才是可信的「内容未修改」。
+    // 任何一条不满足都不能当「未修改」——尤其是首轮根本没发条件头（validators===null）却回 304 的情形：
+    // 那说明上游/代理不按 HTTP 语义办事，静默按「跳过」处理就是永久零推送且 run.log 与正常 304 无法区分。
+    _isTrustedNotModified (validators) {
+      return Boolean(validators) && Array.isArray(this._conditionalFetch.body) && this._pendingWork.length === 0
+    },
+
     // ③ 抓取：只负责网络取数与「返回必须是数组」的契约校验。
     // 分页/重试/退避参数全在 Network.fetchData 内部（本阶段不复制、不改动）。
     async _runFetch (ctx) {
       const fetchStart = Date.now()
-      const xbkdata = await Network.fetchData()
+      // g1（条件请求）：上一轮留了验证码就带上条件头（服务端判未修改 ⇒ 本轮跳过）；没有就照旧全量拉，
+      // 只顺带把验证码收回来给下一轮用。开关关闭时连 withMeta 都不传——请求与改动前逐字一致。
+      const conditionalEnabled = this._conditionalEnabled()
+      // 本轮是否「必须不带条件头」（派生自实例标记 + 下面两条判据；dry-run 只影响写回，不改实例标记）。
+      let forceFullThisRound = this._forceFullFetch
+      // A5：周期兜底到期 ⇒ 本轮无条件全量拉（兜住「上游永远 304 / 验证码失效但内容在变」）。
+      if (conditionalEnabled && !this._forceFullFetch && this._conditionalGuardDue()) {
+        forceFullThisRound = true
+        // g1/S3：dry-run 一律不改 force——它不推送、不写缓存，一条待办也没做掉；置了标记会让
+        // 下一真轮凭空全量拉。本轮「不带条件头」由上面的局部变量保证。
+        if (!ctx.dryRun) this._forceFullFetch = true
+        const guardAge = Math.round((Date.now() - this._conditionalGuard.lastFullAt) / 1000)
+        console.warn('⚠️ 条件请求周期兜底到期：本轮无条件全量拉一次（防上游一直 304 / 验证码失效而内容在变）')
+        this._writeRunLog(`${this._localStamp()} WARN 条件请求周期兜底到期（已连续 ${this._conditionalGuard.rounds} 轮条件请求、距上次全量 ${guardAge}s）：本轮无条件全量拉一次\n`)
+      }
+      // A3：上一轮留了待办 ⇒ 本轮强制全量拉。run.log 记下原因，事后能回答「这轮为什么没走 304」。
+      // 判据只认清单本身、不要求 `_forceFullFetch` 也为真：那是派生标志，可能被别处提前清掉（例如一次
+      // 预演轮真的全量拉过）。预演轮与真轮走同一判据、同一文案——预演也得让人看见「这轮为什么全量拉」。
+      if (conditionalEnabled && this._pendingWork.length > 0) {
+        console.warn(`⚠️ 上一轮留下待办（${this._pendingWork.join(',')}）：本轮强制全量拉，先把没做完的活做完`)
+        this._writeRunLog(`${this._localStamp()} WARN 上一轮留下待办（${this._pendingWork.join(',')}）：本轮强制全量拉（不带条件头）\n`)
+      }
+      // ② g1/S2：过滤规则指纹变了 ⇒ 本轮不许走 304 早退。304 早退跑在 _runIngest 之前，而「规则变更
+      // ⇒ 清 _f 缓存、重新评估之前被过滤的条目」正是在 ingest 里做的：若这轮 304，改动后的规则要等到
+      // 上游内容真的变了那一轮才生效（改宽规则后该补推的条目静默漏推）。判据用「上一轮落盘验证码时的
+      // 规则指纹」与「本轮生效规则指纹」比对；两者都取得到且有差异才算变化（单元测试直接调 _runFetch
+      // 时没有规则维度，不误触发）。
+      const filterHash = ctx.rules && typeof ctx.rules.hash === 'string' && ctx.rules.hash !== '' ? ctx.rules.hash : null
+      const filterChanged = conditionalEnabled && filterHash !== null &&
+        this._conditionalFilterHash !== null && this._conditionalFilterHash !== filterHash
+      if (filterChanged) {
+        forceFullThisRound = true
+        if (!ctx.dryRun) this._forceFullFetch = true
+        console.warn(`⚠️ 过滤规则已变更（${this._conditionalFilterHash.slice(0, 8)} → ${filterHash.slice(0, 8)}）：本轮不带条件头全量拉，先让新规则重新评估缓存里的条目`)
+        this._writeRunLog(`${this._localStamp()} WARN 过滤规则指纹变化（${this._conditionalFilterHash.slice(0, 8)} → ${filterHash.slice(0, 8)}）：本轮无条件全量拉（不带条件头），避免 304 早退跳过 _f 重评估\n`)
+      }
+      const validators = forceFullThisRound ? null : this._conditionalValidators()
+      const requestOptions = validators ? { conditional: validators } : (conditionalEnabled ? { meta: true } : undefined)
+      let fetched = this._normalizeFetchResult(await Network.fetchData(requestOptions))
+      // g1/S4：记录「产出成功响应的那次请求是否无条件」——护栏重拉（`{meta:true}`）本身就是一次
+      // 无条件全量拉，成功后必须按「全量拉成功」重置兜底窗口；否则 `_conditionalGuard.rounds`
+      // 只增不减（`_markFullFetchDone` 曾被 `!validators` 判据挡掉），下一轮立刻又判「兜底到期」，
+      // 做一次不必要的全量拉。
+      let successWasUnconditional = !validators
+      // g1/A5 护栏：不可信的 304 一律不认——最多无条件重拉一次（同一轮不允许循环）。
+      // 重拉仍是 304 ⇒ 按协议异常处理（置待办 + 下一轮强制全量 + 抛错走既有告警/退出码路径），
+      // 绝不静默按「跳过」处理：那会让「永远 304」的上游变成永久零推送且看起来一切正常。
+      if (fetched.notModified === true && !this._isTrustedNotModified(validators)) {
+        successWasUnconditional = true
+        fetched = this._normalizeFetchResult(await Network.fetchData({ meta: true }))
+        if (fetched.notModified === true) {
+          const why = validators ? '本地没有内容副本' : '本轮没有携带条件头'
+          // g1/S3：dry-run 不留下待办（同 _recordPendingWork 的语义）——它的失败不该让下一真轮
+          // 凭空全量拉 + 凭空写待办告警；抛错仍照旧，让预演当场显红。
+          if (!ctx.dryRun) this._setPendingWork([...this._pendingWork, 'conditional-304'])
+          this._writeRunLog(`${this._localStamp()} WARN 条件请求护栏：上游返回 304 但${why}——不当作「内容未修改」，下一轮强制全量拉\n`)
+          const error = new Error(`上游返回 304 但${why}：无法确认内容未修改（本轮按失败处理，下一轮无条件全量拉）`)
+          error.code = 'CONDITIONAL_FETCH_304_UNEXPECTED'
+          error.failureKind = 'retryable'
+          throw error
+        }
+      }
       ctx.timings.fetchMs = Date.now() - fetchStart
+      // A5：带了条件头（304 或 200 都算）⇒ 累计兜底轮次；不带条件头说明本轮就是一次全量拉。
+      if (validators) this._conditionalGuard.rounds += 1
+      if (fetched.notModified === true) {
+        // 内容未变：不 JSON.parse（fetchJson 的 304 分支已跳过解析）、不去重、不写缓存、不推进任何水位
+        ctx.reused = true
+        ctx.checkpoint('api-fetch-reused', `fetchMs=${ctx.timings.fetchMs}`)
+        return
+      }
+      const xbkdata = fetched.data
       ctx.checkpoint('api-fetch-complete', `items=${Array.isArray(xbkdata) ? xbkdata.length : 'invalid'} fetchMs=${ctx.timings.fetchMs}`)
       ctx.checkpoint('dns-warmup-observed', ctx.warmup.dnsSettled && ctx.warmup.dns ? `ok=${ctx.warmup.dns.ok} elapsedMs=${ctx.warmup.dns.elapsedMs}` : 'pending')
       if (!Array.isArray(xbkdata)) {
       // 接口返回格式异常时不盲跑 for 循环，抛错让调度感知
         throw new Error(`接口返回数据格式异常：期望数组，实际为 ${xbkdata === null ? 'null' : typeof xbkdata}`)
       }
+      // 200 且确实是数组：把验证码与内容副本记进进程内状态，供下一轮带上条件头。
+      // 服务端没给验证码时两个字段都清空 ⇒ 下一轮退回无条件全量拉（自动降级，不发空条件头）。
+      // g1/S1：**dry-run 一律不写这份状态**——预演轮不处理、不缓存消息，若把它看到的「新 ETag +
+      // 新内容」存下来，下一真轮带着这个验证码就会 304（上游内容确实没变），把预演看到的那批
+      // 消息整轮跳过（真轮首次全量拉才会处理它们）。真轮必须自己拉一次。
+      const state = this._conditionalFetch
+      if (!ctx.dryRun) {
+        state.url = this._conditionalPushUrl()
+        state.etag = typeof fetched.etag === 'string' ? fetched.etag : null
+        state.lastModified = typeof fetched.lastModified === 'string' ? fetched.lastModified : null
+        state.body = xbkdata
+        // g1/S2：这份验证码配的是本轮生效的过滤规则指纹——下一轮若指纹变了就必须重新全量拉。
+        this._conditionalFilterHash = filterHash
+      }
+      // A3/A5：真正全量拉到数据 ⇒ 强制标记清掉、兜底窗口重新计时（下一轮可以继续带条件头）。
+      // 预演轮（dry-run）**不算**：它不推送、不写缓存，一条待办也没做掉 ⇒ 不得消耗「下一轮强制全量」
+      // 的语义。旧实现在这里无条件清标记，于是预演之后的第一真轮首跳又带上 If-None-Match，
+      // 只能靠 304 护栏重拉兜底（待办被白吞一跳）。
+      // g1/S4：判据是「产出这次成功响应的请求是否无条件」——护栏重拉（validators 非空）同样算一次
+      // 全量拉成功，必须重置兜底窗口，否则下一轮立刻又到期、白做一次全量拉。
+      if (successWasUnconditional && !ctx.dryRun) this._markFullFetchDone()
       ctx.fetched = xbkdata
+    },
+
+    // g1：304 早退——只写一行摘要（带 reused=1 这个可核对标记），其余一切不碰：不解析、不去重、
+    // 不写判重缓存/近似去重窗口/日报累计、不推送、不推进任何水位。
+    // 为什么仍写摘要行：控制台的「最近运行」与运行历史都按 run.log 摘要行推导，96% 的轮次一行
+    // 都不写会让面板显示成「上次运行 N 分钟前」，看起来像停摆。
+    // cacheSaved 记 true：本轮没有「推送成功记录」需要落盘，与「全部去重」的轮次同语义；写成 false
+    // 会被 classifySummary 判成可重试失败 ⇒ 非零退出码 + 告警（把正常跳过变成故障）。
+    _runReused (ctx) {
+      const elapsed = ((Date.now() - ctx.runStart) / 1000).toFixed(1)
+      const summary = { total: 0, dedup: 0, filtered: 0, truncated: 0, pushed: 0, failed: 0, cacheSaved: true, failures: [], reused: true }
+      ctx.summary = summary
+      // A3：走到这里必须没有待办（有待办时 _runFetch 会强制全量拉，无条件下仍回 304 则按护栏抛错）。
+      // 真出现说明两条防线都被改坏了——至少不能让摘要装作「一切正常」，留一行 WARN 让它可查。
+      if (this._pendingWork.length > 0) {
+        this._writeRunLog(`${this._localStamp()} WARN 304 跳过轮仍有待办未处理：${this._pendingWork.join(',')}\n`)
+      }
+      console.log('内容未修改（HTTP 304），本轮跳过：不解析、不去重、不写缓存、不推送')
+      this._writeRunLog(`${formatRunSummaryLine({
+        stamp: this._localStamp(),
+        counters: { total: 0, dedup: 0, filtered: 0, truncated: 0, pushed: 0, failed: 0 },
+        elapsed: `${elapsed}s`,
+        extras: { reused: 1, dryRun: ctx.dryRun, cachesaved: true }
+      })}\n`)
+      return summary
     },
 
     // ③b 摄入 + ④ 去重/全局过滤（合并为一次遍历，顺序保证：校验→归一化→判重）。
@@ -3046,6 +3345,11 @@ function createApp ({
         // 使 classifySummary 判可重试失败 → runSingleEntry 置非零退出码，调度感知失败。
         this._writeRunLog(`${this._localStamp()} ERROR 缓存读取失败，跳过本轮推送（防重复轰炸）${cacheFilePath}\n`)
         try { await this._sendAlert(`缓存读取失败，本轮推送已跳过（防重复轰炸）：${cacheFilePath}`, 'cache-read') } catch (e) { /* 告警失败不阻塞 */ }
+        // A3：这是「本轮没做完的活」——判重缓存没读成，上一轮的推送/落盘都可能没到位。
+        // 下一轮不许因为上游 304 就把这轮跳过（尤其是 fetched.length===0 时摘要 failed=0 看起来像成功）。
+        // g1/S3：dry-run 不写待办（它不推送、不写缓存，一轮读失败不是「没做完的活」；写了会让下一
+        // 真轮凭空全量拉 + 凭空告警）。摘要仍如实报 failed，预演当场显红。
+        if (!ctx.dryRun) this._setPendingWork(['ingest-aborted'])
         ctx.summary = {
           total: ctx.fetched.length,
           dedup: 0,
@@ -3733,6 +4037,14 @@ function createApp ({
         failures: ctx.errors
       }
       ctx.summary = summary
+      // g1/A3：把本轮「留下来的活」记成待办（推送失败 / 被截断 / 成功记录没落盘）。
+      // 只影响下一轮「要不要强制全量拉」，摘要字段与退出码口径一字不改。
+      this._recordPendingWork({
+        failed: summary.failed,
+        truncated: summary.truncated,
+        cacheSaved,
+        dryRun: ctx.dryRun
+      })
       if (!ctx.dryRun) await this._updateReport(summary)
 
       // 返回运行摘要（供外部/测试观测，cron 可据此判断）

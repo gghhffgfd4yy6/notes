@@ -11245,6 +11245,24 @@ async function main () {
     assert.strictEqual(exprLabel(markup.attrExpr(statusEl, 'err')), 'statusFailed', 'App 必须把状态接口的失败传给状态卡')
   })
 
+  await aok('结构红线: 304 跳过轮必须显示「未修改跳过」（reused 透传后的两处渲染）', () => {
+    const components = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
+    const statusCards = markup.functionNodeOf(components, 'StatusCards')
+    const reusedBranches = findAll(statusCards, (n) => n.type === 'ConditionalExpression' &&
+      exprLabel(n.test) === 'runReused')
+    assert.ok(reusedBranches.some((node) => exprLabel(node.consequent) === '"未修改跳过"'),
+      '「最近一轮」必须按 runReused 渲染「未修改跳过」徽标（否则 304 轮看起来像一次成功的空轮）')
+    assert.ok(reusedBranches.some((node) => exprLabel(node.consequent) === '"run"'),
+      '304 轮的颜色必须是中性 run（不得沿用「一切正常」的绿色健康态）')
+    // 逐轮历史：行尾沿用既有 run-note 样式给出「未修改跳过」
+    const pages = loadModel(path.join(CONSOLE_ASSET_DIR, 'pages.js'))
+    const rowNotes = findAll(pages, (n) => n.type === 'ConditionalExpression' && exprLabel(n.test) === 'r.reused > 0')
+    assert.ok(rowNotes.length >= 1, '逐轮历史必须按 r.reused 渲染标记（否则历史里 304 轮与空轮同形）')
+    const noteEls = markup.allElements(markup.markupOf(rowNotes[0].consequent, { expandTemplates: true }))
+    assert.ok(noteEls.some((el) => el.name === 'span' && markup.hasClass(el, 'run-note')),
+      '逐轮历史的「未修改跳过」必须沿用既有 .run-note 样式（不新造一套外观）')
+  })
+
   await aok('结构红线: 部件 invalid/tooLarge 不得渲染成「暂无数据」（损坏 ≠ 缺失）', async () => {
     // C7-033：readStatus 对 invalid/tooLarge 不给 value，StatusCards 的 rep/run 都变成 null，
     // 与 missing 走同一条 !rep / !run 分支 ⇒ 卡片写「暂无数据」、徽标写「—」；标题状态点也

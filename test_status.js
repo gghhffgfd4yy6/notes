@@ -5,7 +5,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const nodeCrypto = require('crypto')
-const { readStatus, formatStatus, readMessages, readMessageCount, readMergedRawMessages } = require('./scripts/status')
+const { readStatus, formatStatus, readMessages, readMessageCount, readMergedRawMessages, readRunHistory } = require('./scripts/status')
 const { createMessageStore } = require('./xbk_message_store')
 const { createUtils } = require('./xbk_utils')
 const storage = require('./xbk_storage')
@@ -247,6 +247,20 @@ try {
     assert.strictEqual(guarded.status, 'ok', '带目录成分的 filename 必须整形为纯文件名后再读')
     assert.strictEqual(guarded.value.total, 1)
   }
+
+  // g1/S5：304 跳过轮（摘要行 reused=1）的标记必须透传——控制台据此把该轮显示成「未修改跳过」，
+  // 而不是「成功的空轮」（total=0/pushed=0/失败 0 与「全部去重」无法区分）。
+  writeRunLog([
+    '2026-09-05 10:00:00 total=8 dedup=2 filtered=3 truncated=1 pushed=2 failed=1 elapsed=1.2s',
+    '2026-09-05 10:05:00 total=0 dedup=0 filtered=0 truncated=0 pushed=0 failed=0 elapsed=0.2s reused=1'
+  ].join('\n') + '\n')
+  const reusedRun = readStatus('.', { now: 2000 }).run.value
+  assert.strictEqual(reusedRun.reused, 1, 'reused=1 必须进「最近一轮」（控制台据此显示「未修改跳过」）')
+  assert.strictEqual(reusedRun.total, 0, '304 轮的计数仍是全 0（reused 只是标记，不改口径）')
+  const reusedHistory = readRunHistory('.', { limit: 5 })
+  assert.strictEqual(reusedHistory.status, 'ok')
+  assert.strictEqual(reusedHistory.items[0].reused, 1, 'reused=1 必须进逐轮历史（最新一条在最前）')
+  assert.strictEqual(reusedHistory.items[1].reused, null, '普通轮没有 reused 字段 ⇒ null（不得伪造 0）')
 
   console.log('✅ --status 聚合并展示运行状态，损坏/缺失/符号链接文件安全降级；journal 未合并条目可读且缓存随日志失效，drop 行与运行侧条数一致')
 } finally {

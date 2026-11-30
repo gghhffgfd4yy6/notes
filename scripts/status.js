@@ -396,6 +396,9 @@ function parseLastRun (runLog) {
       failed: counters.failed,
       elapsed: parsed.elapsed,
       dryRun: parsed.extras.dryRun,
+      // g1：304（内容未修改）轮次的标记透传给控制台——否则「最近一轮」会把 304 轮当成一次
+      // 成功的空轮（total=0/pushed=0），看不出它是「上游没变、整轮跳过」。
+      reused: parsed.extras.reused,
       interrupted: classification.interruptedIdx.has(i),
       orphanFailures,
       orphanFailureAt
@@ -696,6 +699,8 @@ function readRunHistory (dir, { limit = 50, before = 0, windowKey = '', excludeC
       cachesaved: parsed.extras.cachesaved,
       noidentity: parsed.extras.noidentity,
       dryRun: parsed.extras.dryRun,
+      // g1：304 跳过轮的标记（逐轮历史里显示「未修改跳过」，不把整轮跳过伪装成空轮）
+      reused: parsed.extras.reused,
       interrupted: interruptedIdx.has(i), // 同秒/相邻失败行已在预扫描归属到本轮
       cancelled: false,
       isPlaceholder: false
@@ -715,6 +720,7 @@ function readRunHistory (dir, { limit = 50, before = 0, windowKey = '', excludeC
       cachesaved: null,
       noidentity: null,
       dryRun: null,
+      reused: null,
       interrupted: true,
       cancelled: false,
       isPlaceholder: true
@@ -738,6 +744,7 @@ function readRunHistory (dir, { limit = 50, before = 0, windowKey = '', excludeC
       cachesaved: null,
       noidentity: null,
       dryRun: null,
+      reused: null,
       interrupted: false,
       cancelled: true,
       isPlaceholder: true
@@ -779,6 +786,7 @@ function readRunHistory (dir, { limit = 50, before = 0, windowKey = '', excludeC
     cachesaved: r.cachesaved,
     noidentity: r.noidentity,
     dryRun: r.dryRun,
+    reused: r.reused,
     interrupted: r.interrupted,
     cancelled: r.cancelled,
     isPlaceholder: r.isPlaceholder,

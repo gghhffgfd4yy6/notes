@@ -832,6 +832,9 @@ function StatusCards ({ state, err }) {
   const repBroken = partBroken(state.report)
   const runBroken = partBroken(state.run)
   const runDry = run && run.dryRun != null
+  // g1/S5：304（内容未修改）轮次的标记（status.js 从摘要行透传）——它不推送也不会失败，
+  // 但「成功的空轮」是误导：徽标直接说「未修改跳过」，tone 保持中性、不冒充绿色健康。
+  const runReused = Boolean(run && typeof run.reused === 'number' && run.reused > 0)
   const runBad = run && (run.interrupted === true || run.failed > 0)
   const chan = channelInfo(state)
   const stats = state.stats && state.stats.status === 'ok' ? state.stats.value : null
@@ -892,12 +895,14 @@ function StatusCards ({ state, err }) {
     },
     {
       title: '最近一轮',
-      tone: runDry ? (runBad ? 'bad' : 'warn') : runTone,
+      tone: runReused ? 'run' : (runDry ? (runBad ? 'bad' : 'warn') : runTone),
       badge: !run
         ? (runBroken ? '异常' : '—')
         : (run.cancelled === true
             ? '已取消'
-            : (runDry ? (runBad ? '试跑异常' : '试跑') : (runBad ? '异常' : '正常'))),
+            : (runReused
+                ? '未修改跳过'
+                : (runDry ? (runBad ? '试跑异常' : '试跑') : (runBad ? '异常' : '正常')))),
       main: run
         ? {
             num: fmtNum(runDry ? run.dryRun : run.pushed),

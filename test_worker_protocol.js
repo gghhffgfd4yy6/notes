@@ -23,6 +23,11 @@ const { spawn } = require('node:child_process')
 const { EventEmitter } = require('node:events')
 const { PassThrough } = require('node:stream')
 
+// g1 条件请求在这里必须关掉：本文件用真实上游、同一 worker 进程连跑两轮（dry-run 不写判重缓存），
+// 打开时第二轮会按设计收到 304 ⇒ total=0，而一次性 spawn（新进程、无验证码）是全量 20 条，
+// 「第二轮计数与一次性 spawn 一致」这条状态隔离断言就变成 0 vs 20 的假红。条件请求本身由
+// test_app.js / test_app_unit.js / test_http.js / test_network.js 覆盖，不在本文件的口径内。
+process.env.XBK_CONDITIONAL_FETCH = '0'
 const ROOT = __dirname
 const ENTRY = path.join(ROOT, 'xbk_function_v3.js')
 const TMP = path.join(ROOT, 'scratch', `xbk-worker-${process.pid}-${Date.now()}`)
@@ -306,7 +311,10 @@ Module._load = function (request, parent, isMain) {
   const exported = origLoad.apply(this, arguments)
   if (request === './xbk_http' && exported && !exported.__xbkEmptyList) {
     exported.__xbkEmptyList = true
-    exported.fetchJson = async () => []
+    // g1：fetchData 带 withMeta 时期望 meta 形状；不带时仍是裸数组（两种调用都要能跑通）
+    exported.fetchJson = async (url, opts) => (opts && opts.withMeta)
+      ? { notModified: false, statusCode: 200, headers: {}, body: [] }
+      : []
   }
   return exported
 }
@@ -320,6 +328,63 @@ fs.unlinkSync = function (target) {
   return realUnlink.apply(fs, arguments)
 }
 `
+
+// g1/A3+A5 常驻 worker 跨轮：把真实上游换成「只有请求真带条件头才回 304」的确定性桩。验证码只存在 App
+// 的进程内状态里，所以这条用例同时锁住：① 同进程第二轮真的带上了第一轮的 ETag（没带 ⇒ 桩回 200 全量，
+// reused 就取不到）；② 304 轮 ok:true / exitCode 0（不被 A5 护栏误判成协议异常）；③ run.log 恰好一行 reused=1。
+const CONDITIONAL_304_PRELOAD = `'use strict'
+const Module = require('node:module')
+const origLoad = Module._load
+Module._load = function (request) {
+  const exported = origLoad.apply(this, arguments)
+  // 这条用例跑的是**真轮**（XBK_DRY_RUN 关掉），推送会真的发生；不桩掉通知模块就会因「未配置渠道」
+  // 把第一轮判成失败（exitCode 1），测不到 304 跨轮。桩只需返回 thenable 成功。
+  // 注意匹配面要含绝对路径：getNotify() 走 require(require.resolve(...))，specifier 是绝对路径。
+  if (typeof request === 'string' && /(^|[\\\\/])xbk_sendNotify_slim(\\.js)?$/.test(request) && exported && !exported.__xbkStubNotify) {
+    exported.__xbkStubNotify = true
+    exported.sendNotify = async () => true
+  }
+  if (request === './xbk_http' && exported && !exported.__xbkCond304) {
+    exported.__xbkCond304 = true
+    const item = { id: 987654, catename: '测试分类', title: '条件请求桩数据', content: '内容', url: '/stub/conditional-304.html' }
+    exported.fetchJson = async (url, opts) => {
+      const headers = (opts && opts.headers) || {}
+      const sent = headers['If-None-Match'] || headers['If-Modified-Since'] || ''
+      if (!(opts && opts.withMeta)) return [item]
+      if (sent) return { notModified: true, statusCode: 304, headers: { etag: '"w1"' }, body: null }
+      return { notModified: false, statusCode: 200, headers: { etag: '"w1"' }, body: [item] }
+    }
+  }
+  return exported
+}
+`
+
+test('真实 worker：同进程第二轮 304 ⇒ ok:true / exitCode 0 / run.log 恰好一行 reused=1', async () => {
+  const dir = dirOf('conditional-304')
+  const preload = writeStub('preload-conditional-304.js', CONDITIONAL_304_PRELOAD)
+  // 本文件顶部把 XBK_CONDITIONAL_FETCH 钉成 '0'（其余 worker 用例按改动前行为跑），这条用例必须显式开启；
+  // 同时必须关掉 workerEnv 默认的 XBK_DRY_RUN=1：这是**真轮**跨轮契约（g1/S1 之后预演轮不再保存验证码、
+  // 也不推送，拿预演跑这条只会测到「预演不写状态」——那是另一条用例的事，且会让本用例永远取不到 304）。
+  const worker = startRawWorker(dir, { NODE_OPTIONS: `--require ${preload}`, XBK_CONDITIONAL_FETCH: '', XBK_DRY_RUN: '' })
+  try {
+    worker.send({ cmd: 'run', args: [] })
+    const first = await worker.next()
+    assert.strictEqual(first.ok, true, `第 1 轮应成功：${JSON.stringify(first)}`)
+    assert.strictEqual(first.exitCode, 0)
+    worker.send({ cmd: 'run', args: [] })
+    const second = await worker.next()
+    assert.strictEqual(second.ok, true, `304 轮不得失败（它就是「内容未修改」的正常轮）：${JSON.stringify(second)}`)
+    assert.strictEqual(second.exitCode, 0, '304 轮必须退出码 0（否则常驻层会把正常轮判成失败）')
+    assert.strictEqual(second.summary && second.summary.reused, true, `同进程第二轮必须走 304 早退：${JSON.stringify(second.summary)}`)
+    const summaries = runLogSummaries(dir)
+    const reusedRows = summaries.filter(line => parseSummaryLine(line).reused === '1')
+    assert.strictEqual(reusedRows.length, 1, `run.log 必须恰好一行 reused=1：${JSON.stringify(summaries)}`)
+    worker.send({ cmd: 'exit' })
+    await withTimeout(worker.exited, 5000, 'exit')
+  } finally {
+    if (worker.child.exitCode === null && worker.child.signalCode === null) worker.kill('SIGKILL')
+  }
+})
 
 test('真实 worker：本轮锁释放失败（unlink EACCES）⇒ 按失败停机（ok:false + 退出码 1），不再回报 ok/busy', async () => {
   const dir = dirOf('release-fail')
@@ -359,7 +424,10 @@ Module._load = function (request, parent, isMain) {
   const exported = origLoad.apply(this, arguments)
   if (request === './xbk_http' && exported && !exported.__xbkEmptyList) {
     exported.__xbkEmptyList = true
-    exported.fetchJson = async () => []
+    // g1：fetchData 带 withMeta 时期望 meta 形状；不带时仍是裸数组（两种调用都要能跑通）
+    exported.fetchJson = async (url, opts) => (opts && opts.withMeta)
+      ? { notModified: false, statusCode: 200, headers: {}, body: [] }
+      : []
   }
   return exported
 }
