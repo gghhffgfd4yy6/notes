@@ -329,6 +329,59 @@ check('formatTemplate: {链接} 危险 url → 空', () => {
   assert.strictEqual(r, '')
 })
 
+// ===== 11b. {链接原文}（CB1）：给 HTML 属性用的原样绝对 URL =====
+// 为什么单独一个占位符：{链接} 走 _mdDestination 的 Markdown 安全化（含空格/括号时用 <> 包裹），
+// 值放进 HTML 属性会把角括号带进 data-clipboard-text、复制到剪贴板的就不是纯 URL。
+check('{链接原文} 在 <copy data-clipboard-text> 里输出完整绝对 URL，且形态与 {链接} 不同（无 <> 包裹）', () => {
+  const url = 'https://example.com/a(b)?q=1'
+  const tpl = '<copy data-clipboard-text="{链接原文}">复制链接</copy>'
+  assert.strictEqual(formatter.tuisong_replace(tpl, { url }), `<copy data-clipboard-text="${url}">复制链接</copy>`)
+  // 同一 URL 下 {链接} 带 <> 包裹（对照：若 {链接原文} 复用了 {链接} 的实现，这条会变红）
+  const md = formatter.tuisong_replace('{链接}', { url })
+  assert.strictEqual(md, `<${url}>`)
+  const raw = formatter.tuisong_replace('{链接原文}', { url })
+  assert.notStrictEqual(raw, md)
+  assert.ok(!raw.includes('<') && !raw.includes('>'), `{链接原文} 不得带 Markdown 角括号包裹: ${raw}`)
+})
+
+check('{链接原文} URL 含 " & < 时属性值被转义，HTML 属性不被裸引号截断（可解析回原 URL）', () => {
+  const url = 'https://example.com/a"b&c<d>e'
+  const html = formatter.tuisong_replace('<copy data-clipboard-text="{链接原文}">复制链接</copy>', { url })
+  // 「属性值内不含裸引号」的解析器必须能整段切出来——裸 " 会让属性提前闭合、按钮被拆成两段
+  const m = html.match(/^<copy data-clipboard-text="([^"]*)">复制链接<\/copy>$/)
+  assert.ok(m, `属性必须闭合且值内无裸引号: ${html}`)
+  assert.ok(!m[1].includes('"'), '属性值内不得残留裸双引号')
+  // 实体解码后必须逐字还原成原始绝对 URL（不丢字符、不改写）
+  assert.strictEqual(Utils.decodeHtmlEntities(m[1]), url)
+})
+
+check('正文含 <copy data-clipboard-text> 时清洗不剥离（按钮能活到推送正文的前提）', () => {
+  const body = '<p>正文</p><copy data-clipboard-text="https://example.com/x?y=1" style="color:#fff">复制链接</copy>'
+  const out = Utils.sanitizeDecodedHtml(body)
+  assert.ok(out.includes('<copy'), 'copy 开标签必须保留')
+  assert.ok(out.includes('</copy>'), 'copy 闭标签必须保留')
+  assert.ok(out.includes('data-clipboard-text="https://example.com/x?y=1"'), 'data-clipboard-text 属性与值必须原样保留')
+  assert.ok(out.includes('>复制链接</copy>'), '按钮文案必须保留')
+  // 端到端：{Html内容} 通道产出同样保留按钮（默认模板走的就是这条路径）
+  const rendered = formatter.tuisong_replace('{Html内容}', { content_html: body })
+  assert.ok(rendered.includes('<copy data-clipboard-text="https://example.com/x?y=1"'), `{Html内容} 渲染后按钮必须还在: ${rendered}`)
+  // 同一次清洗里主动标签仍必须被清掉（证明不是「整段 HTML 放行」）
+  const dirty = Utils.sanitizeDecodedHtml('<script>x</script><copy data-clipboard-text="u">t</copy>')
+  assert.ok(!dirty.includes('<script'), `主动标签仍须剥离: ${dirty}`)
+  assert.ok(dirty.includes('<copy'), '主动标签剥离不得连带删掉 copy')
+})
+
+check('{链接原文} 危险协议/空值 → 输出空，按钮属性为空而不是可执行串', () => {
+  const tpl = '<copy data-clipboard-text="{链接原文}">复制链接</copy>'
+  // 正控：同一模板在合法 URL 下必须填满属性（否则下面的「空」可能只是占位符没被替换）
+  assert.strictEqual(formatter.tuisong_replace(tpl, { url: 'https://example.com/ok' }), '<copy data-clipboard-text="https://example.com/ok">复制链接</copy>')
+  for (const url of ['javascript:alert(1)', ' java\nscript:alert(1)', 'data:text/html,<script>x</script>', '', undefined, null, 123, { href: 'https://x' }]) {
+    const html = formatter.tuisong_replace(tpl, { url })
+    assert.strictEqual(html, '<copy data-clipboard-text="">复制链接</copy>', `危险/空 URL 必须渲染成空属性: ${JSON.stringify(url)} → ${html}`)
+    assert.ok(!/javascript:|data:text/i.test(html), `不得残留可执行串: ${html}`)
+  }
+})
+
 check('formatTemplate: 多个占位符同时替换', () => {
   const text = '{标题} - {日期} - {楼主}'
   const r = formatter.tuisong_replace(text, { title: '标题', datetime: '2026-09-08', louzhu: '楼主' })

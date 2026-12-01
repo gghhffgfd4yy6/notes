@@ -145,6 +145,23 @@ node xbk_function_v3.js --notify-test
 XBK_INTERVAL_MS=30000 node qinglong/xbk_push.js
 ```
 
+## 自定义推送模板
+
+`Config.template.title` / `Config.template.content` 里可以混写占位符（写成 `{标题}` 这样的花括号形式），未在模板中出现的占位符不会参与计算。默认 `content` 是「HTML 正文 + 复制链接按钮」（`<copy data-clipboard-text="{链接原文}">复制链接</copy>`，按钮只负责复制链接、不跳转）。
+
+| 占位符 | 含义 |
+| --- | --- |
+| `{标题}` / `{内容}` | 线报标题 / 原文字段（纯文本） |
+| `{Html内容}` / `{Markdown内容}` | 详情页正文（`content_html`）：前者按 HTML 清洗后原样输出（会追加「原文链接」一段），后者转成 Markdown |
+| `{链接}` | 原文绝对链接，**Markdown 安全化**：含空格/括号时用 `<>` 包裹（只适合放进 Markdown 正文，放进 HTML 属性会破坏标签） |
+| `{链接原文}` | 原文绝对链接，**原样输出（HTML 属性转义后）**：供 HTML 属性使用，如 `data-clipboard-text="{链接原文}"`；URL 为空或危险协议（`javascript:` 等）时输出空串 |
+| `{分类名}` / `{类目}` | 分类名（两者同源） |
+| `{分类ID}` | 分类 ID |
+| `{日期}` / `{时间}` | 帖子日期（`YYYY-MM-DD`）/ 时分（UTC 口径，与部署时区无关） |
+| `{楼主}` | 楼主/作者 |
+| `{价格}` / `{商城}` / `{品牌}` | 价格 / 商城名 / 品牌 |
+| `{图片}` | 图片地址（危险协议时为空） |
+
 ## 配置过滤规则
 
 主要配置在 `xbk_function_v3.js` 顶部的 `Config` 中，常用部分如下：

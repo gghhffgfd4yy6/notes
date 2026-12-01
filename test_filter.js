@@ -8090,7 +8090,8 @@ console.log('========================================\n');
 
   await test('契约: template/push 新配置默认值锁定（v3.97）', () => {
     assertEqual(Config.template.title, '【{分类名}】{标题}', 'template.title 默认')
-    assertEqual(Config.template.content, '{Markdown内容}', 'template.content 默认')
+    // v3.538（CB1）：默认模板改为 HTML + 复制按钮；{链接原文} 是给 data-clipboard-text 用的原样绝对 URL
+    assertEqual(Config.template.content, '{Html内容}<br><copy data-clipboard-text="{链接原文}" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#07c160;color:#fff;font-size:15px;text-decoration:none">复制链接</copy>', 'template.content 默认')
     assertEqual(Config.push.titleMax, 100, 'push.titleMax 默认')
     assertEqual(Config.push.contentMax, 3000, 'push.contentMax 默认')
     assertEqual(Config.push.mode, 'parallel', 'push.mode 默认')
@@ -11010,7 +11011,7 @@ console.log('========================================\n');
   await test('_validateTplConfig：全部支持占位符不告警（CodeRabbit 建议——杀 SUPPORTED_TPL_KEYS 15 个 StringLiteral）', () => {
     const saved = Config.template === undefined ? undefined : JSON.stringify(Config.template)
     try {
-      const keys = ['分类名', '分类ID', '标题', '链接', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容']
+      const keys = ['分类名', '分类ID', '标题', '链接', '链接原文', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容']
       // 全组合：title+content 用全部 key
       Config.template = { title: keys.map(k => `{${k}}`).join(' '), content: keys.map(k => `{${k}}`).join(' ') }
       assertEqual(V3App._validateTplConfig().length, 0, '全部支持占位符不应警告')

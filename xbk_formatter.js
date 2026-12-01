@@ -42,7 +42,7 @@ function createFormatter ({ Utils, safeRe }) {
   if (!Utils || typeof safeRe !== 'function') throw new TypeError('createFormatter requires Utils and safeRe')
   // 模板占位符全集（与 xbk_app.js SUPPORTED_TPL_KEYS 及 tuisong_replace 的 map 键一致）：单趟
   // 替换用固定字面量正则，无回溯风险（同 _finalizeMd 的固定正则，无需 safeRe）。
-  const TPL_PLACEHOLDER_RE = /\{标题\}|\{内容\}|\{Html内容\}|\{Markdown内容\}|\{分类名\}|\{分类ID\}|\{链接\}|\{日期\}|\{时间\}|\{楼主\}|\{类目\}|\{价格\}|\{商城\}|\{品牌\}|\{图片\}/g
+  const TPL_PLACEHOLDER_RE = /\{标题\}|\{内容\}|\{Html内容\}|\{Markdown内容\}|\{分类名\}|\{分类ID\}|\{链接原文\}|\{链接\}|\{日期\}|\{时间\}|\{楼主\}|\{类目\}|\{价格\}|\{商城\}|\{品牌\}|\{图片\}/g
   // 推送正文 / HTML 内容的 100k 硬上限（SYSTEM_CONTRACT.md:31：超出必须按 UTF-16 安全截断，
   // 不得按码元切断代理对）。htmlToMarkdown 入口与 tuisong_replace 的 {Html内容} 共用本常量，
   // 避免两处各写一个字面量后漂移（C10-070：后者曾用 raw.slice，10 万边界切出半个 emoji）。
@@ -544,6 +544,7 @@ function createFormatter ({ Utils, safeRe }) {
     const rawUrlInput = Utils.safeGet(data, 'url')
     const rawUrl = Utils.safeUrl(rawUrlInput)
     const safeHtmlUrl = rawUrl
+    // escUrl 是 HTML 属性转义后的原样 URL：{Html内容} 的 href 与 CB1 的 {链接原文}（供 HTML 属性使用）共用
     const escUrl = safeHtmlUrl
       .replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     // 与 htmlToMarkdown 口径一致：非字符串 content_html 视为空（避免 [object Object] 泄漏）
@@ -568,6 +569,11 @@ function createFormatter ({ Utils, safeRe }) {
     // PR 评审 #143-1：改为直接调用 _mdDestination，不再自留第二份包裹实现——那份漏了角括号编码，
     // 与锚点路径行为分叉（`https://x/a(b)>c` 会产出 `<https://x/a(b)>c>` 被提前截断）。
     const linkText = () => this._mdDestination(Utils.safeUrl(Utils.safeGet(data, 'url')))
+    // {链接原文}（CB1）：给 HTML 属性（如 WxPusher 模板里的 <copy data-clipboard-text="…">）用的
+    // 绝对 URL——_mdDestination 那层 Markdown 安全化（含空格/括号时用 <> 包裹）会污染属性值，故这里
+    // 直接复用 escUrl（同一份 Utils.safeUrl 结果 + HTML 属性转义）：空 URL / 危险协议（javascript: 等）
+    // 时 escUrl 为空串，占位符整体输出空，绝不会在属性里留下裸引号或可执行串。
+    const linkRawText = () => escUrl
     // 审查 2026-09-14 F-07：无 url 时不再输出悬空的「原文链接：」，与 Markdown 路径（:419
     // mdUrl 为假则整段不追加）同口径。危险协议/非字符串 url 被 safeUrl 过滤后 rawUrlInput 仍非空，
     // 保留纯文本提示且不生成 href（test_filter「危险 URL 仍保留原文链接文本提示」）。
@@ -586,6 +592,8 @@ function createFormatter ({ Utils, safeRe }) {
       '{分类名}': data.catename,
       '{分类ID}': data.cateid,
       '{链接}': text.includes('{链接}') ? linkText() : undefined,
+      // CB1：与 {链接} 同口径「模板用到才计算」；值不含 Markdown 的 <> 包裹，可直接放进 HTML 属性
+      '{链接原文}': text.includes('{链接原文}') ? linkRawText() : undefined,
       '{日期}': data.datetime,
       '{时间}': data.shorttime,
       '{楼主}': data.louzhu,
