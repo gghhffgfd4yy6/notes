@@ -1524,7 +1524,7 @@ async function withFixedNowAsync (now, fn) {
 
 const ALERT_PATH = path.join(CACHE_DIR, 'alert.state')
 const REPORT_PATH = path.join(CACHE_DIR, 'report.state')
-const TPL_SUPPORTED_TAIL = '{分类名} {分类ID} {标题} {链接} {日期} {时间} {楼主} {类目} {内容} {价格} {商城} {品牌} {图片} {Html内容} {Markdown内容}'
+const TPL_SUPPORTED_TAIL = '{分类名} {分类ID} {标题} {链接} {链接原文} {日期} {时间} {楼主} {类目} {内容} {价格} {商城} {品牌} {图片} {Html内容} {Markdown内容}'
 const SUMMARY1 = { total: 1, dedup: 2, filtered: 3, pushed: 4, failed: 5, truncated: 6 }
 
 // ---------------------------------------------------------------- _enabledFlag
