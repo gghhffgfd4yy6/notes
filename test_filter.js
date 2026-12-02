@@ -11009,7 +11009,7 @@ console.log('========================================\n');
     ), { numRuns: 200, seed: 20260801 })
   })
 
-  await test('_validateTplConfig：全部支持占位符不告警（CodeRabbit 建议——杀 SUPPORTED_TPL_KEYS 15 个 StringLiteral）', () => {
+  await test('_validateTplConfig：全部支持占位符不告警（CodeRabbit 建议——杀 SUPPORTED_TPL_KEYS 17 个 StringLiteral）', () => {
     const saved = Config.template === undefined ? undefined : JSON.stringify(Config.template)
     try {
       const keys = ['分类名', '分类ID', '标题', '链接', '链接原文', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容', '纯文本内容']

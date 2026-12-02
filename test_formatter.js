@@ -609,6 +609,18 @@ check('stripEmptyCopyTag：无 copy / 畸形标签的文本逐字不变（绝不
   assert.strictEqual(formatter.stripEmptyCopyTag(undefined), '')
 })
 
+check('stripEmptyCopyTag：U+0130（İ）不得让大小写折叠错位（折叠必须保长，绝不剪出半截标签）', () => {
+  // İ 小写化成 2 个码元（i + 组合点），旧实现拿 s.toLowerCase() 的下标回原串切片 ⇒ 位置右移 1，
+  // 只删掉 `copy data-…` 而留下裸 `<`。折叠只折 ASCII A-Z，长度不变，位置两串同口径。
+  const s = 'İ<br><copy data-clipboard-text="">复制正文</copy>'
+  const out = formatter.stripEmptyCopyTag(s)
+  assert.strictEqual(out, 'İ', `空值标签必须整段删掉（含前导 <br>），İ 原样保留: ${JSON.stringify(out)}`)
+  assert.ok(out.includes('İ'), 'İ 必须原样保留')
+  assert.ok(!out.includes('<'), `不得留下半截 <copy: ${JSON.stringify(out)}`)
+  // 标签前有正文（无 <br>）：同样整段删除，不得留半截
+  assert.strictEqual(formatter.stripEmptyCopyTag('İ 正文<copy data-clipboard-text="">复制正文</copy>'), 'İ 正文')
+})
+
 check('formatTemplate: 多个占位符同时替换', () => {
   const text = '{标题} - {日期} - {楼主}'
   const r = formatter.tuisong_replace(text, { title: '标题', datetime: '2026-09-08', louzhu: '楼主' })

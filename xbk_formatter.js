@@ -663,7 +663,10 @@ function createFormatter ({ Utils, safeRe }) {
   stripEmptyCopyTag (text) {
     const s = typeof text === 'string' ? text : ''
     if (s === '') return s
-    const lower = s.toLowerCase()
+    // 大小写折叠必须**保长**：`s.toLowerCase()` 会把 U+0130（İ）拆成 i + 组合点（2 个码元），
+    // lower 的下标整体右移 1 ⇒ 用 lower 求到的位置回原串切片会剪掉 `<` 留下半截 `<copy`。
+    // 只折 ASCII A-Z（长度不变），因此扫描位置在两个串上同口径。
+    const lower = s.replace(/[A-Z]/g, c => c.toLowerCase())
     const ranges = []
     let scan = 0
     while (scan < lower.length) {
