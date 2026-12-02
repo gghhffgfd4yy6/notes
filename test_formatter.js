@@ -249,7 +249,7 @@ check('{Html内容} 危险协议 url → 保留纯文本提示但不生成 href�
 check('{Html内容} 合法 url → 仍生成可点击原文链接（对照，首分支不变）', () => {
   const r = formatter.tuisong_replace('{Html内容}', { content_html: '正文', url: 'https://example.com/a' })
   assert.strictEqual(r,
-    '正文<br>&nbsp;<br>&nbsp;<br>原文链接：<a href="https://example.com/a" target="_blank">https://example.com/a</a><br>&nbsp;<br>&nbsp;<br>')
+    '正文<br><br>原文链接：<a href="https://example.com/a" target="_blank">https://example.com/a</a>')
 })
 
 // ===== 10. 复杂混合 HTML =====
@@ -380,6 +380,245 @@ check('{链接原文} 危险协议/空值 → 输出空，按钮属性为空而�
     assert.strictEqual(html, '<copy data-clipboard-text="">复制链接</copy>', `危险/空 URL 必须渲染成空属性: ${JSON.stringify(url)} → ${html}`)
     assert.ok(!/javascript:|data:text/i.test(html), `不得残留可执行串: ${html}`)
   }
+})
+
+// ===== 11c. {纯文本内容}（CB2）：正文纯文本，供 <copy data-clipboard-text> 用 =====
+// 语义：content_html（缺失/空串回退 content）→ htmlToMarkdown → 去图片/降级链接/去 Markdown 标记
+// → ASCII 双引号规范成 ' + 属性转义（& < >）+ 换行 &#10;。默认模板的「复制正文」按钮就吃这个值。
+// 引号必须规范成 ' 而不能转 &quot;：出口 decodeHtmlEntities 递归解码到不动点，实体一定被还原成裸引号。
+const PLAIN_BODY = '<h2>标题</h2><p>正文 <b>加粗</b> 与 <a href="https://example.com/buy?a=1">购买入口</a></p><p><img src="https://img.example/i.jpg" alt="图"></p>'
+
+check('{纯文本内容} 输出正文与 URL，且不留 原文链接/图片/Markdown 语法/HTML 标签', () => {
+  const out = formatter.tuisong_replace('<copy data-clipboard-text="{纯文本内容}">复制正文</copy>', {
+    content_html: PLAIN_BODY,
+    url: 'https://example.com/post'
+  })
+  assert.ok(out.includes('标题'), `应含正文标题: ${out}`)
+  assert.ok(out.includes('正文 加粗 与 购买入口'), `应含正文文本（粗体标记已去掉）: ${out}`)
+  assert.ok(out.includes('https://example.com/buy?a=1'), `应含正文里的 URL: ${out}`)
+  // 推送出口追加的尾巴不属于正文；图片与 Markdown/HTML 语法也不该进剪贴板
+  assert.ok(!out.includes('原文链接'), `不得含推送出口追加的原文链接段: ${out}`)
+  assert.ok(!out.includes('<img'), `不得含 img 标签: ${out}`)
+  assert.ok(!out.includes('!['), `不得含 Markdown 图片语法: ${out}`)
+  assert.ok(!out.includes('**'), `不得含粗体标记: ${out}`)
+  assert.ok(!out.includes('<a '), `不得含锚点标签: ${out}`)
+  assert.ok(!out.includes('img.example'), `图片 URL 不得进纯文本: ${out}`)
+  // content 回退：纯文本帖只有 content 字段时也要能复制正文
+  assert.strictEqual(formatter.tuisong_replace('{纯文本内容}', { content: '纯文本正文' }), '纯文本正文')
+})
+
+// 默认模板取生产配置（同一对象，test_utils_pure/test_filter 另有两处逐字契约断言）。
+// 端到端用例必须走真实默认模板，否则「属性被出口解码截断」这条线上故障复现不出来。
+const DEFAULT_CONTENT_TPL = require('./xbk_function_v3').Config.template.content
+
+check('{纯文本内容} 正文含 " < & 时属性可整段捕获，引号规范成 \' 而不输出 &quot;（A8）', () => {
+  const out = formatter.tuisong_replace('<copy data-clipboard-text="{纯文本内容}">复制正文</copy>', {
+    content_html: '<p>价格 <100 元 & "特价"</p>',
+    url: 'https://example.com/p'
+  })
+  // 核心断言：属性从 data-clipboard-text=" 到闭合 "> 必须能被 [^"]* 整段切出（值内无裸引号）
+  const m = /data-clipboard-text="([^"]*)"\s*>/.exec(out)
+  assert.ok(m, `属性必须可被 data-clipboard-text="([^"]*)" 整段捕获: ${out}`)
+  assert.ok(m[1] !== '', `属性值不得为空: ${out}`)
+  assert.ok(!m[1].includes('"'), '属性值内不得残留裸双引号')
+  // 出口 decodeHtmlEntities 递归解码：任何引号实体都会变回裸引号，故不得再输出 &quot;（也不得用 &#34;/&#x22;）
+  assert.ok(!m[1].includes('&quot;') && !m[1].includes('&#34;') && !m[1].includes('&#x22;'), `属性值内不得出现任何引号实体: ${m[1]}`)
+  assert.ok(m[1].includes('&lt;') && m[1].includes('&amp;'), `" < & 中 < 与 & 仍须转实体: ${m[1]}`)
+  // 解码后逐字等于期望正文：ASCII 双引号已规范成单引号，< 与 & 原样还原
+  assert.strictEqual(Utils.decodeHtmlEntities(m[1]), "价格 <100 元 & '特价'")
+})
+
+check('A8 端到端：含 " 的正文渲染默认模板后，走真实出口解码链仍能整段捕获属性值', () => {
+  const body = '<p>点击右上角"•••"-点"在浏览器打开"</p>'
+  const desp = formatter.tuisong_replace(DEFAULT_CONTENT_TPL, { content_html: body, url: 'https://example.com/p' })
+  // 推送出口 xbk_pusher 的实际形态：先递归解码实体，再清洗解码产物（不加这一步测不出线上截断）
+  const exported = Utils.sanitizeDecodedHtml(Utils.decodeHtmlEntities(desp))
+  const m = /data-clipboard-text="([^"]*)"/.exec(exported)
+  assert.ok(m, `出口链之后属性仍必须可整段捕获（不得在第一个引号处截断）: ${exported}`)
+  assert.ok(!m[1].includes('"'), `出口解码后属性值内不得出现裸双引号: ${m[1]}`)
+  // 值内 &#10;/实体被出口解码成原字符，期望正文逐字还原（引号已变单引号）
+  assert.strictEqual(m[1], "点击右上角'•••'-点'在浏览器打开'")
+  // 按钮结构与样式属性必须完整（截断会连带吃掉 </copy> 与 style）
+  assert.ok(exported.includes('<copy data-clipboard-text='), `按钮开标签必须还在: ${exported}`)
+  assert.ok(exported.includes('</copy>'), `按钮闭合必须还在: ${exported}`)
+  assert.ok(exported.includes('border-radius:999px'), `style 属性必须完整: ${exported}`)
+  assert.ok(exported.includes('>复制正文</copy>'), `按钮文案必须还在: ${exported}`)
+})
+
+check('{纯文本内容} 换行编码成 &#10;（裸换行进属性会让复制结果多出空行）', () => {
+  const out = formatter.tuisong_replace('<copy data-clipboard-text="{纯文本内容}">复制正文</copy>', {
+    content_html: '<p>第一行</p><p>第二行</p>',
+    url: 'https://example.com/p'
+  })
+  const m = out.match(/^<copy data-clipboard-text="([^"]*)">复制正文<\/copy>$/)
+  assert.ok(m, `属性必须闭合: ${out}`)
+  assert.ok(m[1].includes('&#10;'), `换行必须编码成 &#10;: ${m[1]}`)
+  assert.ok(!m[1].includes('\n') && !m[1].includes('\r'), `属性值内不得有裸换行: ${JSON.stringify(m[1])}`)
+  assert.ok(m[1].includes('第一行') && m[1].includes('第二行'), `两行正文都要在: ${m[1]}`)
+})
+
+check('{纯文本内容} 正文里的图片整段去掉（图片 URL 不进剪贴板）', () => {
+  const out = formatter.tuisong_replace('{纯文本内容}', {
+    content_html: '<p>前</p><p><img src="https://img.example/secret.png" alt="海报"></p><p>后</p>'
+  })
+  assert.ok(out.includes('前') && out.includes('后'), `正文文本必须保留: ${out}`)
+  assert.ok(!out.includes('secret.png') && !out.includes('img.example'), `图片 URL 不得出现: ${out}`)
+  assert.ok(!out.includes('![') && !out.includes('海报'), `图片语法与 alt 都不该复制出去: ${out}`)
+})
+
+check('{Html内容} 间距收紧：不含 &nbsp;，且「原文链接」前恰为两个 <br>（防回退成大间距）', () => {
+  const r = formatter.tuisong_replace('{Html内容}', { content_html: '正文', url: 'https://example.com/a' })
+  assert.strictEqual(r, '正文<br><br>原文链接：<a href="https://example.com/a" target="_blank">https://example.com/a</a>')
+  assert.ok(!r.includes('&nbsp;'), `不得再输出 &nbsp;: ${r}`)
+  const idx = r.indexOf('原文链接：')
+  assert.ok(idx > 0, '必须仍输出原文链接段')
+  assert.strictEqual(r.slice(0, idx), '正文<br><br>', `原文链接前恰为两个 <br>: ${JSON.stringify(r.slice(0, idx))}`)
+  assert.ok(!/<\/a><br/.test(r), `链接后不得再补 <br>（按钮紧跟其后）: ${r}`)
+  // 无可用 URL 但原始值非空的提示分支同口径（不再有尾部空行）
+  assert.strictEqual(formatter.tuisong_replace('{Html内容}', { content_html: '正文', url: 'javascript:alert(1)' }), '正文<br><br>原文链接：')
+})
+
+check('{纯文本内容} 正文自带方括号时不误吞后续正文（`[已结束]` 不得跨段匹配到后面的链接）', () => {
+  const out = formatter.tuisong_replace('{纯文本内容}', {
+    content_html: '<p>【作业】[已结束] 活动</p><p><a href="https://example.com/x">查看</a></p>'
+  })
+  assert.strictEqual(Utils.decodeHtmlEntities(out), '【作业】[已结束] 活动\n\n查看 https://example.com/x')
+})
+
+check('{纯文本内容} 含括号/空格的 URL（_mdDestination 的 <> 包裹形态）降级后仍是完整 URL', () => {
+  const out = formatter.tuisong_replace('{纯文本内容}', {
+    content_html: '<p><a href="https://example.com/a(b)c">点我</a></p>'
+  })
+  assert.strictEqual(Utils.decodeHtmlEntities(out), '点我 https://example.com/a(b)c')
+})
+
+check('TPL_PLACEHOLDER_RE 覆盖 {纯文本内容}（漏加会原样输出占位符字面量）', () => {
+  // 空数据：占位符若未进正则，输出会是字面量 '{纯文本内容}' 而不是空串
+  assert.strictEqual(formatter.tuisong_replace('{纯文本内容}', {}), '')
+  const out = formatter.tuisong_replace('前{纯文本内容}后', { content_html: '<p>中间</p>' })
+  assert.ok(!out.includes('{纯文本内容}'), `占位符必须被替换: ${out}`)
+  assert.strictEqual(out, '前中间后')
+})
+
+// ===== 11d. 截断后的 copy 按钮完整性（v3.539 / FIX-1）=====
+// 背景：默认模板把正文同时放进 {Html内容} 与 data-clipboard-text="{纯文本内容}"，desp 约翻倍；
+// pushOne 按 contentMax=3000 截断时切点会落进 <copy> 属性内部 ⇒ 按钮与 </copy> 消失、属性未闭合。
+// 这里用**生产默认模板**（DEFAULT_CONTENT_TPL，见 11c 顶部）+ 生产 Utils.truncateUtf16 复现 pushOne 的两步。
+function renderDefault (body) {
+  const item = { title: '标题', content_html: body, url: 'https://example.com/p' }
+  const full = Utils.sanitizeSurrogates(formatter.tuisong_replace(DEFAULT_CONTENT_TPL, item))
+  return { full, desp: Utils.truncateUtf16(full, 3000) }
+}
+
+check('默认模板 + 2000 字正文：contentMax 截断后 copy 标签完整、属性可完整捕获且值为正文前缀', () => {
+  const body = 'A'.repeat(2000)
+  const { full, desp } = renderDefault(body)
+  assert.ok(!desp.includes('</copy>'), `前置：2000 字正文在 3000 截断下必须切进 copy 标签（否则本用例验不到修复）: ${desp.slice(-60)}`)
+  const fixed = formatter.fitTrailingCopyTag(full, desp, 3000)
+  assert.ok(fixed.length <= 3000, `修复后长度必须 ≤ 3000，实际 ${fixed.length}`)
+  assert.ok(fixed.includes('</copy>'), `按钮必须完整保留: ${fixed.slice(-60)}`)
+  assert.ok(!/data-clipboard-text="[^"]*$/.test(fixed), '不得留下未闭合的 data-clipboard-text="')
+  const m = fixed.match(/data-clipboard-text="([^"]*)"/)
+  assert.ok(m, `属性必须可被 data-clipboard-text="([^"]*)" 完整捕获: ${fixed.slice(-80)}`)
+  assert.ok(fixed.endsWith('复制正文</copy>'), `按钮必须完整且闭合在尾部: ${fixed.slice(-60)}`)
+  const value = Utils.decodeHtmlEntities(m[1])
+  assert.ok(value.length > 0 && body.startsWith(value), `属性值必须是正文前缀（实际 ${value.length} 字符）`)
+})
+
+check('默认模板 + 2800 字正文：按钮要么完整要么整段省略，绝不出现半截 data-clipboard-text="', () => {
+  const { full, desp } = renderDefault('B'.repeat(2800))
+  assert.ok(!desp.includes('</copy>'), '前置：2800 字正文在 3000 截断下必须切进 copy 标签')
+  const fixed = formatter.fitTrailingCopyTag(full, desp, 3000)
+  assert.ok(fixed.length <= 3000, `修复后长度必须 ≤ 3000，实际 ${fixed.length}`)
+  assert.ok(!/data-clipboard-text="[^"]*$/.test(fixed), `不得留下未闭合属性: ${fixed.slice(-80)}`)
+  if (fixed.includes('<copy')) {
+    // 保留按钮的唯一合法形态：完整开闭标签，属性值可被解析器整段切出
+    assert.ok(fixed.includes('</copy>'), '出现 <copy 就必须有 </copy>')
+    const m = fixed.match(/data-clipboard-text="([^"]*)"/)
+    assert.ok(m, `属性必须可被 data-clipboard-text="([^"]*)" 完整捕获: ${fixed.slice(-80)}`)
+    assert.ok(fixed.endsWith('复制正文</copy>'), `按钮必须完整且闭合在尾部: ${fixed.slice(-60)}`)
+    assert.ok('B'.repeat(2800).startsWith(Utils.decodeHtmlEntities(m[1])), '属性值必须是正文前缀')
+  } else {
+    assert.ok(!fixed.includes('data-clipboard-text'), '省略按钮时不得残留属性碎片')
+  }
+})
+
+check('默认模板 + 短正文（≤contentMax）：fitTrailingCopyTag 逐字原样返回（短正文零变化）', () => {
+  const { full, desp } = renderDefault('短正文'.repeat(10))
+  assert.ok(full.length <= 3000, `前置：短正文不应触发截断，实际 ${full.length}`)
+  assert.strictEqual(desp, full)
+  assert.ok(full.includes('</copy>'), '短正文的按钮本来就完整')
+  assert.strictEqual(formatter.fitTrailingCopyTag(full, desp, 3000), desp, '短正文输出必须逐字不变')
+  // 已含 </copy> 的任意输入直接原样返回（幂等）
+  assert.strictEqual(formatter.fitTrailingCopyTag(full, 'x</copy>y', 3000), 'x</copy>y')
+})
+
+check('截断切在实体中间：重建的属性值去掉尾部残缺实体，标签仍闭合且长度 ≤ max', () => {
+  const head = '<p>正文</p>'
+  const filler = 'x'.repeat(200)
+  const value = filler + '&amp;def'
+  const tag = '<copy data-clipboard-text="' + value + '">复制正文</copy>'
+  const full = head + tag
+  // 模拟 truncateUtf16 把 `x…x&amp;` 切成 `x…x&a`（切点落在实体内部）；预算 202 仍 ≥120
+  const cutAt = filler.length + 2
+  const desp = head + tag.slice(0, tag.indexOf(value) + cutAt)
+  const max = head.length + (tag.length - value.length) + cutAt
+  const fixed = formatter.fitTrailingCopyTag(full, desp, max)
+  const m = fixed.match(/data-clipboard-text="([^"]*)"/)
+  assert.ok(m, `属性必须可完整捕获: ${fixed}`)
+  assert.strictEqual(m[1], filler, `残缺实体必须整体去掉（不得留下 &、&a、&amp 半截）: ${m[1].slice(-10)}`)
+  assert.ok(fixed.endsWith('复制正文</copy>'), '按钮必须完整闭合')
+  assert.ok(fixed.length <= max, `长度必须 ≤ max，实际 ${fixed.length}`)
+})
+
+// ===== 11e. 空剪贴板按钮的剥离（v3.539 / C2）=====
+// 纯图片帖：content_html 只有 <img>、content 为空 ⇒ {纯文本内容} 为空串，默认模板渲染出
+// data-clipboard-text="" 的死按钮。xbk_app.pushOne 在 desp 定稿后调 Formatter.stripEmptyCopyTag 收口。
+check('stripEmptyCopyTag：空值 copy 标签整段删除（双/单引号空值、大小写不敏感、连同前导 <br>）', () => {
+  const tpl = '正文<br><copy data-clipboard-text="" style="color:#fff">复制正文</copy>'
+  assert.strictEqual(formatter.stripEmptyCopyTag(tpl), '正文')
+  assert.strictEqual(formatter.stripEmptyCopyTag("正文<br><copy data-clipboard-text=''>复制正文</copy>"), '正文')
+  // 大小写不敏感
+  assert.strictEqual(formatter.stripEmptyCopyTag('正文<br><COPY DATA-CLIPBOARD-TEXT="" STYLE="x">复制正文</COPY>'), '正文')
+  // 前导 <br> 只删一个：正文自己的换行保留
+  assert.strictEqual(formatter.stripEmptyCopyTag('A<br><br><copy data-clipboard-text="">b</copy>'), 'A<br>')
+  // 没有前导 <br> 时只删标签本身，标签后的文本逐字保留
+  assert.strictEqual(formatter.stripEmptyCopyTag('A<copy data-clipboard-text="">b</copy>C'), 'AC')
+  // 空串输入
+  assert.strictEqual(formatter.stripEmptyCopyTag(''), '')
+})
+
+check('stripEmptyCopyTag：有值的 copy 标签逐字不动（不得误删可用的复制按钮）', () => {
+  const keep = '正文<br><copy data-clipboard-text="原文" style="color:#fff">复制正文</copy>'
+  assert.strictEqual(formatter.stripEmptyCopyTag(keep), keep)
+  // 值只有空白也不算空值（生产语义：空串才无内容可复制）
+  const blank = '<copy data-clipboard-text=" ">复制正文</copy>'
+  assert.strictEqual(formatter.stripEmptyCopyTag(blank), blank)
+})
+
+check('stripEmptyCopyTag：无 copy / 畸形标签的文本逐字不变（绝不产出半截标签）', () => {
+  const plain = '正文<br>原文链接：<a href="https://example.com/p">https://example.com/p</a>'
+  assert.strictEqual(formatter.stripEmptyCopyTag(plain), plain)
+  // 无闭合：整段保留（删开标签会留下孤立的 </copy> 文案）
+  const noClose = 'A<br><copy data-clipboard-text="">复制正文'
+  assert.strictEqual(formatter.stripEmptyCopyTag(noClose), noClose)
+  // 开标签没有 `>`：不构成完整标签
+  const noGt = 'A<br><copy data-clipboard-text=""'
+  assert.strictEqual(formatter.stripEmptyCopyTag(noGt), noGt)
+  // 非字符串输入按空串处理（与同文件其余纯函数同口径）
+  assert.strictEqual(formatter.stripEmptyCopyTag(undefined), '')
+})
+
+check('stripEmptyCopyTag：U+0130（İ）不得让大小写折叠错位（折叠必须保长，绝不剪出半截标签）', () => {
+  // İ 小写化成 2 个码元（i + 组合点），旧实现拿 s.toLowerCase() 的下标回原串切片 ⇒ 位置右移 1，
+  // 只删掉 `copy data-…` 而留下裸 `<`。折叠只折 ASCII A-Z，长度不变，位置两串同口径。
+  const s = 'İ<br><copy data-clipboard-text="">复制正文</copy>'
+  const out = formatter.stripEmptyCopyTag(s)
+  assert.strictEqual(out, 'İ', `空值标签必须整段删掉（含前导 <br>），İ 原样保留: ${JSON.stringify(out)}`)
+  assert.ok(out.includes('İ'), 'İ 必须原样保留')
+  assert.ok(!out.includes('<'), `不得留下半截 <copy: ${JSON.stringify(out)}`)
+  // 标签前有正文（无 <br>）：同样整段删除，不得留半截
+  assert.strictEqual(formatter.stripEmptyCopyTag('İ 正文<copy data-clipboard-text="">复制正文</copy>'), 'İ 正文')
 })
 
 check('formatTemplate: 多个占位符同时替换', () => {
@@ -796,7 +1035,7 @@ check('{Html内容}：URL 的 & " < > 必须实体转义（href 与链接文本�
   const esc = 'https://e.com/?a=1&amp;b=&quot;x&quot;&lt;y&gt;'
   assert.strictEqual(
     formatter.tuisong_replace('{Html内容}', { content_html: 'z', url: 'https://e.com/?a=1&b="x"<y>' }),
-    `z<br>&nbsp;<br>&nbsp;<br>原文链接：<a href="${esc}" target="_blank">${esc}</a><br>&nbsp;<br>&nbsp;<br>`
+    `z<br><br>原文链接：<a href="${esc}" target="_blank">${esc}</a>`
   )
 })
 
@@ -805,7 +1044,7 @@ check('{Html内容}：非字符串 content_html 视为空（不得泄漏 [object
   assert.strictEqual(formatter.tuisong_replace('{Html内容}', { content_html: 123 }), '')
   assert.strictEqual(
     formatter.tuisong_replace('{Html内容}', { content_html: 123, url: 'u' }),
-    '<br>&nbsp;<br>&nbsp;<br>原文链接：<a href="u" target="_blank">u</a><br>&nbsp;<br>&nbsp;<br>'
+    '<br><br>原文链接：<a href="u" target="_blank">u</a>'
   )
 })
 

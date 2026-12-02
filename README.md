@@ -147,7 +147,7 @@ XBK_INTERVAL_MS=30000 node qinglong/xbk_push.js
 
 ## 自定义推送模板
 
-`Config.template.title` / `Config.template.content` 里可以混写占位符（写成 `{标题}` 这样的花括号形式），未在模板中出现的占位符不会参与计算。默认 `content` 是「HTML 正文 + 复制链接按钮」（`<copy data-clipboard-text="{链接原文}">复制链接</copy>`，按钮只负责复制链接、不跳转）。
+`Config.template.title` / `Config.template.content` 里可以混写占位符（写成 `{标题}` 这样的花括号形式），未在模板中出现的占位符不会参与计算。默认 `content` 是「HTML 正文 + 复制正文按钮」（`<copy data-clipboard-text="{纯文本内容}">复制正文</copy>`，按钮只负责复制正文、不跳转；正文与「原文链接」段之间只留两个 `<br>`，不再用 `&nbsp;` 撑间距；纯图片帖没有正文可复制，这个空按钮会被整段删掉，不会出现点了没反应的死按钮）。
 
 | 占位符 | 含义 |
 | --- | --- |
@@ -155,6 +155,7 @@ XBK_INTERVAL_MS=30000 node qinglong/xbk_push.js
 | `{Html内容}` / `{Markdown内容}` | 详情页正文（`content_html`）：前者按 HTML 清洗后原样输出（会追加「原文链接」一段），后者转成 Markdown |
 | `{链接}` | 原文绝对链接，**Markdown 安全化**：含空格/括号时用 `<>` 包裹（只适合放进 Markdown 正文，放进 HTML 属性会破坏标签） |
 | `{链接原文}` | 原文绝对链接，**原样输出（HTML 属性转义后）**：供 HTML 属性使用，如 `data-clipboard-text="{链接原文}"`；URL 为空或危险协议（`javascript:` 等）时输出空串 |
+| `{纯文本内容}` | 详情页正文的**纯文本**：按行裁掉末尾「原文链接：…」段（推送出口自己追加的尾巴，不属于正文）、去掉图片、把 Markdown 链接降级成「文本 URL」、去 `**` 与行首 `#`，ASCII 双引号规范为单引号（不能转 `&quot;`：推送出口会递归解码实体，`&quot;` 最终还原成裸引号把属性截断），再把 `&` `<` `>` 转成实体、换行编码成 `&#10;`——**正文纯文本，供 HTML 属性/复制按钮使用**，如 `data-clipboard-text="{纯文本内容}"`；`content_html` 缺失时回退 `content` |
 | `{分类名}` / `{类目}` | 分类名（两者同源） |
 | `{分类ID}` | 分类 ID |
 | `{日期}` / `{时间}` | 帖子日期（`YYYY-MM-DD`）/ 时分（UTC 口径，与部署时区无关） |

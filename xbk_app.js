@@ -1369,7 +1369,8 @@ function createApp ({
       }
       // v3.159：模板占位符有效性检查——{价格}/{商城}/{品牌}/{图片} 已由 tuisong_replace 实际支持
       // v3.538（CB1）：新增 {链接原文}（HTML 属性用的原样绝对 URL），与 xbk_formatter 的 map 键同步
-      const SUPPORTED_TPL_KEYS = ['分类名', '分类ID', '标题', '链接', '链接原文', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容']
+      // v3.539（CB2）：新增 {纯文本内容}（正文纯文本，供复制按钮等 HTML 属性使用），同样与 map 键同步
+      const SUPPORTED_TPL_KEYS = ['分类名', '分类ID', '标题', '链接', '链接原文', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容', '纯文本内容']
       for (const tplName of ['title', 'content']) {
         const tpl = Config.template[tplName]
         if (typeof tpl !== 'string') continue
@@ -3703,6 +3704,12 @@ function createApp ({
           const rawDesp = Formatter.tuisong_replace(contentTpl, renderItem)
           const rawClean = Utils.sanitizeSurrogates(rawDesp)
           desp = Utils.truncateUtf16(rawClean, contentMax)
+          // v3.539：默认模板把正文同时放进 {Html内容} 与 data-clipboard-text="{纯文本内容}"，desp
+          // 长度约翻倍，contentMax 切点会落进 <copy data-clipboard-text="…"> 属性内部——按钮与
+          // </copy> 一起消失，还留下未闭合属性。截断后按剩余预算重建完整标签，预算不足则整段省略。
+          if (typeof Formatter.fitTrailingCopyTag === 'function') {
+            desp = Formatter.fitTrailingCopyTag(rawClean, desp, contentMax)
+          }
           // v3.152：长内容截断曾把尾部"原文链接"截掉（用户看不到链接）——检测并保留
           const safePushUrl = Utils.safeUrl(pushItem.url)
           if (rawClean.includes('原文链接') && !desp.includes('原文链接') && safePushUrl) {
@@ -3713,8 +3720,21 @@ function createApp ({
             // 才补」+ keep≥1 保证总长 ≤ contentMax（link+2 == contentMax 时 keep=0 会触发上述缺陷）
             if (link.length + 2 < contentMax) {
               const keep = contentMax - link.length - 2
-              desp = Utils.truncateUtf16(desp, keep) + '\n\n' + link
+              let body = Utils.truncateUtf16(desp, keep)
+              // v3.539：链接补回前的二次截断同样可能切进 copy 标签（自定义模板把链接排在按钮之后时
+              // 才会走到这里）；先在 keep 预算内把按钮复原/省略，再拼链接，标签与链接都不残缺。
+              if (typeof Formatter.fitTrailingCopyTag === 'function') {
+                body = Formatter.fitTrailingCopyTag(desp, body, keep)
+              }
+              desp = body + '\n\n' + link
             }
+          }
+          // v3.539：纯图片帖（content_html 只有图片、content 为空）⇒ `{纯文本内容}` 是空串，默认模板会
+          // 渲染出 `data-clipboard-text=""` 的死按钮（生产缓存 10k 条中 1143 条、11.4%）。desp 最终形态
+          // 确定后整段删掉该按钮（连同前导 `<br>`）；只删不改，长度只会变短，contentMax 上限仍成立。
+          // 放在 v3.152 链接补回之后：补链只会加文本、不会凭空生出空值按钮，最后统一收口一次。
+          if (typeof Formatter.stripEmptyCopyTag === 'function') {
+            desp = Formatter.stripEmptyCopyTag(desp)
           }
           if (preview(text, desp)) return { item, ok: false, preview: true }
         } catch (e) {

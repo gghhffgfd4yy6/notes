@@ -4370,7 +4370,7 @@ console.log('========================================\n');
   await test('tuisong_replace {Html内容} content_html为空', () => {
     const r = tuisong_replace('{Html内容}', { url: 'http://x', content_html: undefined })
     // 空 content_html ⇒ 正文段整段为空，只保留原文链接段（不得残留 undefined/null/花括号）
-    assertEqual(r, '<br>&nbsp;<br>&nbsp;<br>原文链接：<a href="http://x" target="_blank">http://x</a><br>&nbsp;<br>&nbsp;<br>',
+    assertEqual(r, '<br><br>原文链接：<a href="http://x" target="_blank">http://x</a>',
       '空 content_html 必须只输出原文链接段，正文段为空')
     // 空内容不应显示 "undefined" 文本
     assertEqual(r.includes('undefined'), false, 'r.includes(\'undefined\') 应等于 false')
@@ -8091,7 +8091,8 @@ console.log('========================================\n');
   await test('契约: template/push 新配置默认值锁定（v3.97）', () => {
     assertEqual(Config.template.title, '【{分类名}】{标题}', 'template.title 默认')
     // v3.538（CB1）：默认模板改为 HTML + 复制按钮；{链接原文} 是给 data-clipboard-text 用的原样绝对 URL
-    assertEqual(Config.template.content, '{Html内容}<br><copy data-clipboard-text="{链接原文}" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#07c160;color:#fff;font-size:15px;text-decoration:none">复制链接</copy>', 'template.content 默认')
+    // v3.539（CB2）：按钮改复制正文（data-clipboard-text="{纯文本内容}"），并补 font-weight:600
+    assertEqual(Config.template.content, '{Html内容}<br><copy data-clipboard-text="{纯文本内容}" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#07c160;color:#fff;font-size:15px;font-weight:600;text-decoration:none">复制正文</copy>', 'template.content 默认')
     assertEqual(Config.push.titleMax, 100, 'push.titleMax 默认')
     assertEqual(Config.push.contentMax, 3000, 'push.contentMax 默认')
     assertEqual(Config.push.mode, 'parallel', 'push.mode 默认')
@@ -11008,10 +11009,10 @@ console.log('========================================\n');
     ), { numRuns: 200, seed: 20260801 })
   })
 
-  await test('_validateTplConfig：全部支持占位符不告警（CodeRabbit 建议——杀 SUPPORTED_TPL_KEYS 15 个 StringLiteral）', () => {
+  await test('_validateTplConfig：全部支持占位符不告警（CodeRabbit 建议——杀 SUPPORTED_TPL_KEYS 17 个 StringLiteral）', () => {
     const saved = Config.template === undefined ? undefined : JSON.stringify(Config.template)
     try {
-      const keys = ['分类名', '分类ID', '标题', '链接', '链接原文', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容']
+      const keys = ['分类名', '分类ID', '标题', '链接', '链接原文', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容', '纯文本内容']
       // 全组合：title+content 用全部 key
       Config.template = { title: keys.map(k => `{${k}}`).join(' '), content: keys.map(k => `{${k}}`).join(' ') }
       assertEqual(V3App._validateTplConfig().length, 0, '全部支持占位符不应警告')
