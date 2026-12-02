@@ -249,7 +249,7 @@ check('{Html内容} 危险协议 url → 保留纯文本提示但不生成 href�
 check('{Html内容} 合法 url → 仍生成可点击原文链接（对照，首分支不变）', () => {
   const r = formatter.tuisong_replace('{Html内容}', { content_html: '正文', url: 'https://example.com/a' })
   assert.strictEqual(r,
-    '正文<br>&nbsp;<br>&nbsp;<br>原文链接：<a href="https://example.com/a" target="_blank">https://example.com/a</a><br>&nbsp;<br>&nbsp;<br>')
+    '正文<br><br>原文链接：<a href="https://example.com/a" target="_blank">https://example.com/a</a>')
 })
 
 // ===== 10. 复杂混合 HTML =====
@@ -380,6 +380,99 @@ check('{链接原文} 危险协议/空值 → 输出空，按钮属性为空而�
     assert.strictEqual(html, '<copy data-clipboard-text="">复制链接</copy>', `危险/空 URL 必须渲染成空属性: ${JSON.stringify(url)} → ${html}`)
     assert.ok(!/javascript:|data:text/i.test(html), `不得残留可执行串: ${html}`)
   }
+})
+
+// ===== 11c. {纯文本内容}（CB2）：正文纯文本，供 <copy data-clipboard-text> 用 =====
+// 语义：content_html（缺失/空串回退 content）→ htmlToMarkdown → 去图片/降级链接/去 Markdown 标记
+// → 属性转义（& < > " + 换行 &#10;）。默认模板的「复制正文」按钮就吃这个值。
+const PLAIN_BODY = '<h2>标题</h2><p>正文 <b>加粗</b> 与 <a href="https://example.com/buy?a=1">购买入口</a></p><p><img src="https://img.example/i.jpg" alt="图"></p>'
+
+check('{纯文本内容} 输出正文与 URL，且不留 原文链接/图片/Markdown 语法/HTML 标签', () => {
+  const out = formatter.tuisong_replace('<copy data-clipboard-text="{纯文本内容}">复制正文</copy>', {
+    content_html: PLAIN_BODY,
+    url: 'https://example.com/post'
+  })
+  assert.ok(out.includes('标题'), `应含正文标题: ${out}`)
+  assert.ok(out.includes('正文 加粗 与 购买入口'), `应含正文文本（粗体标记已去掉）: ${out}`)
+  assert.ok(out.includes('https://example.com/buy?a=1'), `应含正文里的 URL: ${out}`)
+  // 推送出口追加的尾巴不属于正文；图片与 Markdown/HTML 语法也不该进剪贴板
+  assert.ok(!out.includes('原文链接'), `不得含推送出口追加的原文链接段: ${out}`)
+  assert.ok(!out.includes('<img'), `不得含 img 标签: ${out}`)
+  assert.ok(!out.includes('!['), `不得含 Markdown 图片语法: ${out}`)
+  assert.ok(!out.includes('**'), `不得含粗体标记: ${out}`)
+  assert.ok(!out.includes('<a '), `不得含锚点标签: ${out}`)
+  assert.ok(!out.includes('img.example'), `图片 URL 不得进纯文本: ${out}`)
+  // content 回退：纯文本帖只有 content 字段时也要能复制正文
+  assert.strictEqual(formatter.tuisong_replace('{纯文本内容}', { content: '纯文本正文' }), '纯文本正文')
+})
+
+check('{纯文本内容} 正文含 " < & 时属性值被转义，标签不被破坏（可被 data-clipboard-text="([^"]*)" 完整捕获）', () => {
+  const out = formatter.tuisong_replace('<copy data-clipboard-text="{纯文本内容}">复制正文</copy>', {
+    content_html: '<p>价格 <100 元 & "特价"</p>',
+    url: 'https://example.com/p'
+  })
+  const m = out.match(/^<copy data-clipboard-text="([^"]*)">复制正文<\/copy>$/)
+  assert.ok(m, `属性必须闭合且值内无裸引号: ${out}`)
+  assert.ok(!m[1].includes('"'), '属性值内不得残留裸双引号')
+  assert.ok(m[1].includes('&quot;') && m[1].includes('&lt;') && m[1].includes('&amp;'), `" < & 必须转实体: ${m[1]}`)
+  const decoded = Utils.decodeHtmlEntities(m[1])
+  assert.ok(decoded.includes('<100'), `实体解码后应还原正文: ${decoded}`)
+  assert.ok(decoded.includes('& "特价"'), `实体解码后应还原 & 与引号: ${decoded}`)
+})
+
+check('{纯文本内容} 换行编码成 &#10;（裸换行进属性会让复制结果多出空行）', () => {
+  const out = formatter.tuisong_replace('<copy data-clipboard-text="{纯文本内容}">复制正文</copy>', {
+    content_html: '<p>第一行</p><p>第二行</p>',
+    url: 'https://example.com/p'
+  })
+  const m = out.match(/^<copy data-clipboard-text="([^"]*)">复制正文<\/copy>$/)
+  assert.ok(m, `属性必须闭合: ${out}`)
+  assert.ok(m[1].includes('&#10;'), `换行必须编码成 &#10;: ${m[1]}`)
+  assert.ok(!m[1].includes('\n') && !m[1].includes('\r'), `属性值内不得有裸换行: ${JSON.stringify(m[1])}`)
+  assert.ok(m[1].includes('第一行') && m[1].includes('第二行'), `两行正文都要在: ${m[1]}`)
+})
+
+check('{纯文本内容} 正文里的图片整段去掉（图片 URL 不进剪贴板）', () => {
+  const out = formatter.tuisong_replace('{纯文本内容}', {
+    content_html: '<p>前</p><p><img src="https://img.example/secret.png" alt="海报"></p><p>后</p>'
+  })
+  assert.ok(out.includes('前') && out.includes('后'), `正文文本必须保留: ${out}`)
+  assert.ok(!out.includes('secret.png') && !out.includes('img.example'), `图片 URL 不得出现: ${out}`)
+  assert.ok(!out.includes('![') && !out.includes('海报'), `图片语法与 alt 都不该复制出去: ${out}`)
+})
+
+check('{Html内容} 间距收紧：不含 &nbsp;，且「原文链接」前恰为两个 <br>（防回退成大间距）', () => {
+  const r = formatter.tuisong_replace('{Html内容}', { content_html: '正文', url: 'https://example.com/a' })
+  assert.strictEqual(r, '正文<br><br>原文链接：<a href="https://example.com/a" target="_blank">https://example.com/a</a>')
+  assert.ok(!r.includes('&nbsp;'), `不得再输出 &nbsp;: ${r}`)
+  const idx = r.indexOf('原文链接：')
+  assert.ok(idx > 0, '必须仍输出原文链接段')
+  assert.strictEqual(r.slice(0, idx), '正文<br><br>', `原文链接前恰为两个 <br>: ${JSON.stringify(r.slice(0, idx))}`)
+  assert.ok(!/<\/a><br/.test(r), `链接后不得再补 <br>（按钮紧跟其后）: ${r}`)
+  // 无可用 URL 但原始值非空的提示分支同口径（不再有尾部空行）
+  assert.strictEqual(formatter.tuisong_replace('{Html内容}', { content_html: '正文', url: 'javascript:alert(1)' }), '正文<br><br>原文链接：')
+})
+
+check('{纯文本内容} 正文自带方括号时不误吞后续正文（`[已结束]` 不得跨段匹配到后面的链接）', () => {
+  const out = formatter.tuisong_replace('{纯文本内容}', {
+    content_html: '<p>【作业】[已结束] 活动</p><p><a href="https://example.com/x">查看</a></p>'
+  })
+  assert.strictEqual(Utils.decodeHtmlEntities(out), '【作业】[已结束] 活动\n\n查看 https://example.com/x')
+})
+
+check('{纯文本内容} 含括号/空格的 URL（_mdDestination 的 <> 包裹形态）降级后仍是完整 URL', () => {
+  const out = formatter.tuisong_replace('{纯文本内容}', {
+    content_html: '<p><a href="https://example.com/a(b)c">点我</a></p>'
+  })
+  assert.strictEqual(Utils.decodeHtmlEntities(out), '点我 https://example.com/a(b)c')
+})
+
+check('TPL_PLACEHOLDER_RE 覆盖 {纯文本内容}（漏加会原样输出占位符字面量）', () => {
+  // 空数据：占位符若未进正则，输出会是字面量 '{纯文本内容}' 而不是空串
+  assert.strictEqual(formatter.tuisong_replace('{纯文本内容}', {}), '')
+  const out = formatter.tuisong_replace('前{纯文本内容}后', { content_html: '<p>中间</p>' })
+  assert.ok(!out.includes('{纯文本内容}'), `占位符必须被替换: ${out}`)
+  assert.strictEqual(out, '前中间后')
 })
 
 check('formatTemplate: 多个占位符同时替换', () => {
@@ -796,7 +889,7 @@ check('{Html内容}：URL 的 & " < > 必须实体转义（href 与链接文本�
   const esc = 'https://e.com/?a=1&amp;b=&quot;x&quot;&lt;y&gt;'
   assert.strictEqual(
     formatter.tuisong_replace('{Html内容}', { content_html: 'z', url: 'https://e.com/?a=1&b="x"<y>' }),
-    `z<br>&nbsp;<br>&nbsp;<br>原文链接：<a href="${esc}" target="_blank">${esc}</a><br>&nbsp;<br>&nbsp;<br>`
+    `z<br><br>原文链接：<a href="${esc}" target="_blank">${esc}</a>`
   )
 })
 
@@ -805,7 +898,7 @@ check('{Html内容}：非字符串 content_html 视为空（不得泄漏 [object
   assert.strictEqual(formatter.tuisong_replace('{Html内容}', { content_html: 123 }), '')
   assert.strictEqual(
     formatter.tuisong_replace('{Html内容}', { content_html: 123, url: 'u' }),
-    '<br>&nbsp;<br>&nbsp;<br>原文链接：<a href="u" target="_blank">u</a><br>&nbsp;<br>&nbsp;<br>'
+    '<br><br>原文链接：<a href="u" target="_blank">u</a>'
   )
 })
 

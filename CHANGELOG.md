@@ -2884,3 +2884,15 @@ push.json 拉取改条件请求（g1）：内容未修改（304）的轮次整�
 - **文档**：README 新增「自定义推送模板」小节与占位符表，标注 `{链接原文}` 为「供 HTML 属性使用，原样绝对 URL」，并说明 `{链接}`（Markdown 安全化）与它的差别。
 - **测试与验证口径（`TZ=UTC`）**：`test_formatter.js` 新增 4 条——① `<copy data-clipboard-text="{链接原文}">` 输出完整绝对 URL，且与同一 URL 下的 `{链接}`（带 `<>`）形态不同；② URL 含 `"` / `&` / `<` 时属性值被转义，用「属性值内不含裸引号」的解析器能整段切出、实体解码后逐字还原原 URL；③ 正文含 `<copy … data-clipboard-text …>` 时 `Utils.sanitizeDecodedHtml` 不剥离（`{Html内容}` 通道端到端同样保留），同一次清洗里 `<script>` 仍被剥离；④ `javascript:` / `data:` / 空值 / 非字符串 URL ⇒ `{链接原文}` 输出空、按钮属性为空（含合法 URL 的正控）。反向验证：删掉 map 里的 `{链接原文}` 项 ⇒ ①②④ 三条变红（③ 验的是 Utils 清洗面，与 map 无关），还原后 153/153 全绿。`test_app_unit.js` 的 `TPL_SUPPORTED_TAIL` 与 `test_filter.js` 的支持占位符清单、默认模板契约断言同步；`node --check`、`npx standard`、`check-version` 全绿。
 - **回退方法**：把 `Config.template.content` 改回 `{Markdown内容}`（或在 `push_config.local.js` 覆盖 `template`）即恢复旧正文形态；`{链接原文}` 不被模板引用时零影响，`{链接}` 行为一字未变。
+
+## v3.539
+
+推送模板新增 `{纯文本内容}`（正文纯文本，供复制按钮使用）；详情页「正文 → 原文链接 → 复制按钮」三段间距收紧（用户线上反馈过大）；默认模板的按钮从「复制链接」改为「复制正文」。
+
+- **`xbk_formatter.js` 新增 `{纯文本内容}`**：由 `content_html`（缺失/空串回退 `content`）经既有 `htmlToMarkdown` 转文本后处理——按行裁掉末尾「原文链接：…」段（推送出口自己追加的尾巴，不属于正文）、去掉图片 `![alt](src)`（alt/src 都不进剪贴板）、Markdown 链接降级为纯文本（`t !== u` ⇒ `t u`，否则只留 `u`）、去 `**` 与行首 `#`，最后做属性转义（`&` `<` `>` `"` 转实体，换行转 `&#10;`：裸引号会截断属性、裸换行会让复制结果多出空行）。懒计算守卫 `text.includes('{纯文本内容}')` 与 `{Html内容}`/`{Markdown内容}` 一致（模板没用到就完全不跑 htmlToMarkdown）；单趟替换正则 `TPL_PLACEHOLDER_RE` 同步加入该键（漏加会让占位符原样输出，线上临时版踩过）。扫描全程线性（无惰性量词/嵌套回溯），10 万字符的 `content_html` 不会拖慢推送。
+- **`{Html内容}` 间距收紧（用户可见）**：`getContentHtml()` 由 `${rawHtml}<br>&nbsp;<br>&nbsp;<br>原文链接：<a …></a><br>&nbsp;<br>&nbsp;<br>` 改为 `${rawHtml}<br><br>原文链接：<a …></a>`；无可用 URL 但原始值非空的提示分支同口径改为 `${rawHtml}<br><br>原文链接：`。不再输出任何 `&nbsp;`，正文/原文链接/复制按钮三段紧凑；Markdown 链路与发送通道未改。
+- **默认模板（`xbk_function_v3.js`）**：`template.content` 的按钮改为 `data-clipboard-text="{纯文本内容}"`、文案「复制正文」、样式补 `font-weight:600`（CB1 的 `{链接原文}` 保留，自定义模板仍可拿它复制原文链接）。
+- **启动期白名单（`xbk_app.js`）**：`SUPPORTED_TPL_KEYS` 增加 `纯文本内容`，否则用默认模板启动会误报「模板含未知占位符」。
+- **文档**：README 的模板占位符表新增 `{纯文本内容}`（正文纯文本，供 HTML 属性/复制按钮使用），并把默认模板描述从「复制链接」改为「复制正文」。
+- **测试与验证口径（`TZ=UTC`）**：`test_formatter.js` 新增 7 条（规格要求的 6 条 + 正文自带方括号不误吞后续正文的回归 1 条）——① 输出含正文文本与正文里的 URL，且不含「原文链接」/`<img`/`![`/`**`/`<a `；② 正文含 `"` `<` `&` 时属性可被 `data-clipboard-text="([^"]*)"` 完整捕获、实体解码后还原；③ 换行编码成 `&#10;` 而不是裸换行；④ 图片 URL 与 alt 都不进纯文本；⑤ `{Html内容}` 不含 `&nbsp;` 且「原文链接」前恰为两个 `<br>`；⑥ `TPL_PLACEHOLDER_RE` 覆盖性（空数据输出空串而非字面量）。反向验证：删掉 map 里的 `{纯文本内容}` 项 ⇒ 除 `{Html内容}` 间距那条外的 6 条全部变红（①②③④⑥ + 方括号回归），还原后 160/160 全绿。`test_app_unit.js` 的 `TPL_SUPPORTED_TAIL`、`test_filter.js` 的支持占位符清单与默认模板契约、`test_utils_pure.js` 的默认模板断言同步；`npx standard`、`check-version` 全绿。
+- **回退方法**：把 `Config.template.content` 的按钮改回 `data-clipboard-text="{链接原文}"`（或在 `push_config.local.js` 覆盖 `template`）即恢复「复制链接」；`{纯文本内容}` 不被模板引用时零影响。

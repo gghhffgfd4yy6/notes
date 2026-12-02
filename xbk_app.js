@@ -1369,7 +1369,8 @@ function createApp ({
       }
       // v3.159：模板占位符有效性检查——{价格}/{商城}/{品牌}/{图片} 已由 tuisong_replace 实际支持
       // v3.538（CB1）：新增 {链接原文}（HTML 属性用的原样绝对 URL），与 xbk_formatter 的 map 键同步
-      const SUPPORTED_TPL_KEYS = ['分类名', '分类ID', '标题', '链接', '链接原文', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容']
+      // v3.539（CB2）：新增 {纯文本内容}（正文纯文本，供复制按钮等 HTML 属性使用），同样与 map 键同步
+      const SUPPORTED_TPL_KEYS = ['分类名', '分类ID', '标题', '链接', '链接原文', '日期', '时间', '楼主', '类目', '内容', '价格', '商城', '品牌', '图片', 'Html内容', 'Markdown内容', '纯文本内容']
       for (const tplName of ['title', 'content']) {
         const tpl = Config.template[tplName]
         if (typeof tpl !== 'string') continue

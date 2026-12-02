@@ -42,7 +42,9 @@ function createFormatter ({ Utils, safeRe }) {
   if (!Utils || typeof safeRe !== 'function') throw new TypeError('createFormatter requires Utils and safeRe')
   // 模板占位符全集（与 xbk_app.js SUPPORTED_TPL_KEYS 及 tuisong_replace 的 map 键一致）：单趟
   // 替换用固定字面量正则，无回溯风险（同 _finalizeMd 的固定正则，无需 safeRe）。
-  const TPL_PLACEHOLDER_RE = /\{标题\}|\{内容\}|\{Html内容\}|\{Markdown内容\}|\{分类名\}|\{分类ID\}|\{链接原文\}|\{链接\}|\{日期\}|\{时间\}|\{楼主\}|\{类目\}|\{价格\}|\{商城\}|\{品牌\}|\{图片\}/g
+  // v3.539：新增 {纯文本内容}（正文纯文本，供 HTML 属性/复制按钮使用）——漏加本正则会让该占位符
+  // 原样输出（线上临时版踩过这个坑），故新增 map 键时必须同步这里。
+  const TPL_PLACEHOLDER_RE = /\{标题\}|\{内容\}|\{Html内容\}|\{Markdown内容\}|\{纯文本内容\}|\{分类名\}|\{分类ID\}|\{链接原文\}|\{链接\}|\{日期\}|\{时间\}|\{楼主\}|\{类目\}|\{价格\}|\{商城\}|\{品牌\}|\{图片\}/g
   // 推送正文 / HTML 内容的 100k 硬上限（SYSTEM_CONTRACT.md:31：超出必须按 UTF-16 安全截断，
   // 不得按码元切断代理对）。htmlToMarkdown 入口与 tuisong_replace 的 {Html内容} 共用本常量，
   // 避免两处各写一个字面量后漂移（C10-070：后者曾用 raw.slice，10 万边界切出半个 emoji）。
@@ -506,6 +508,86 @@ function createFormatter ({ Utils, safeRe }) {
     return this._finalizeMd(result)
   },
 
+  /** `{纯文本内容}` 的落地形态（v3.539）：把 htmlToMarkdown 的结果压成「可放进 HTML 属性」的正文纯文本。
+   *  输入可达 10 万字符且来自外部接口，故全程单趟扫描（无惰性量词、无嵌套回溯）：
+   *  ① 裁掉末尾「原文链接：…」段——htmlToMarkdown 追加的尾巴不属于正文，正文自带同名尾行一并裁掉；
+   *  ② 图片 `![alt](src)` 整段去掉（alt/src 都不该进剪贴板）；③ Markdown 链接降级为 `t u`
+   *  （`t === u` 时只留 `u`，避免正文里重复一遍裸 URL）；④ 去 `**` 与行首 `#`；
+   *  ⑤ `& < > "` 转实体、换行转 `&#10;`——裸引号会截断属性、裸换行会让复制结果多出空行。 */
+  _plainTextAttr (md) {
+    let s = typeof md === 'string' ? md : ''
+    if (s === '') return ''
+    // 行尾归一：CRLF 的 `\r` 留在属性值里虽然合法，但复制到剪贴板会带出不可见字符
+    s = s.replace(/\r\n?/g, '\n')
+    // ① 末尾「原文链接：…」段整行裁掉（htmlToMarkdown 的追加段与正文自带的同名尾行同一形态）
+    const lines = s.split('\n')
+    let tail = lines.length - 1
+    while (tail >= 0 && lines[tail].trim() === '') tail--
+    if (tail >= 0 && lines[tail].trim().startsWith('原文链接：')) s = lines.slice(0, tail).join('\n')
+    // ②③ 图片丢弃 + 链接降级：先反向填三张「下一个未转义 `]` / `[` / `)`」的位置表，再单趟拼接。
+    //    判据全部 O(1) 查表 ⇒ 10 万字符输入也是线性；不用 `\[([^\]]*)\]\(([^)]*)\)` 这类正则——
+    //    它在「大量 `[` 且无闭合」的构造输入上会逐位回扫（O(n²)，本仓历史事故同型）。
+    const n = s.length
+    const nextClose = new Int32Array(n + 1).fill(-1)
+    const nextOpen = new Int32Array(n + 1).fill(-1)
+    const nextParen = new Int32Array(n + 1).fill(-1)
+    const nextGt = new Int32Array(n + 1).fill(-1)
+    for (let i = n - 1; i >= 0; i--) {
+      const c = s[i]
+      nextClose[i] = c === ']' && s[i - 1] !== '\\' ? i : nextClose[i + 1]
+      nextOpen[i] = c === '[' && s[i - 1] !== '\\' ? i : nextOpen[i + 1]
+      nextParen[i] = c === ')' ? i : nextParen[i + 1]
+      nextGt[i] = c === '>' ? i : nextGt[i + 1]
+    }
+    let out = ''
+    let pos = 0
+    while (pos < n) {
+      const lb = nextOpen[pos]
+      if (lb === -1) { out += s.slice(pos); break }
+      const rb = nextClose[lb + 1]
+      // 目标串有两种形态：裸 URL `(u)`；含空格/括号/`]` 时 _mdDestination 用 `(<u>)` 包裹
+      // （内部 `<`/`>` 已被转成 %3C/%3E，故首个 `>` 就是包裹结束）。按形态取目标区间。
+      let destStart = rb + 2
+      let destEnd = -1
+      let close = -1
+      if (rb !== -1 && s[rb + 1] === '(') {
+        if (s[destStart] === '<') {
+          const gt = nextGt[destStart + 1]
+          if (gt !== -1 && s[gt + 1] === ')') { destStart += 1; destEnd = gt; close = gt + 1 }
+        } else {
+          destEnd = nextParen[destStart]
+          close = destEnd
+        }
+      }
+      // 只认本函数生成的那种 `[t](u)` / `![alt](src)`：正文自带方括号（`[已结束]`）时若照收，
+      // label 会跨段落一路吞到后面真正的链接（把中间正文重复/打乱）——此时按字面保留、继续往后找。
+      const nested = rb !== -1 && nextOpen[lb + 1] !== -1 && nextOpen[lb + 1] < rb
+      if (close === -1 || nested) { out += s.slice(pos, lb + 1); pos = lb + 1; continue }
+      const label = s.slice(lb + 1, rb)
+      const dest = s.slice(destStart, destEnd)
+      if (lb > pos && s[lb - 1] === '!') {
+        out += s.slice(pos, lb - 1) // 图片：连 `!` 一起丢掉（保留 pos 之前的文本，不留下孤立 `!`）
+      } else {
+        // anchorText 为 Markdown 语法转义的 `\[` `\]` `\\` 在纯文本里还原成原字符
+        const text = label.replace(/\\([\\[\]])/g, '$1')
+        out += s.slice(pos, lb) + (text === dest ? dest : (text ? `${text} ${dest}` : dest))
+      }
+      pos = close + 1
+    }
+    s = out
+    // ④ 去粗体标记与行首井号（htmlToMarkdown 产出 `**x**` / `## x`）
+    s = s.replace(/\*\*/g, '').replace(/^#+[ \t]*/gm, '')
+    // 图片/空段落留下的连空行收一收（复制到剪贴板的多余空行没有意义）
+    s = s.replace(/\n{3,}/g, '\n\n').trim()
+    // ⑤ 属性转义：`&` 必须最先替换（否则会把后面生成的实体再转一次）；换行最后编码成 `&#10;`
+    return s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/\n/g, '&#10;')
+  },
+
   tuisong_replace (text, shuju) {
     // 防御：模板缺失/非字符串时转空串或字符串化，避免 text.includes 崩溃
     // v3.108 fuzz：String(嵌套 Symbol 数组) 崩 → 视为空模板
@@ -535,7 +617,7 @@ function createFormatter ({ Utils, safeRe }) {
       }
     }
 
-    // 惰性计算：只有模板里真正用到 {Html内容} / {Markdown内容} 时才跑一遍替换/正则，
+    // 惰性计算：只有模板里真正用到 {Html内容} / {Markdown内容} / {纯文本内容} 时才跑一遍替换/正则，
     // 避免像 App.run 里那样对同一条数据分别调用 tuisong_replace 生成 text/desp 时，
     // 没用到 Markdown 的那次也白白算一遍 htmlToMarkdown
     // url 做 HTML 转义，避免特殊字符破坏 <a href="..."> 结构；换行先剥离（v3.85，与 linkText 口径一致）；非字符串视为无链接（R6-1）
@@ -578,17 +660,30 @@ function createFormatter ({ Utils, safeRe }) {
     // mdUrl 为假则整段不追加）同口径。危险协议/非字符串 url 被 safeUrl 过滤后 rawUrlInput 仍非空，
     // 保留纯文本提示且不生成 href（test_filter「危险 URL 仍保留原文链接文本提示」）。
     const hasRawUrl = typeof rawUrlInput === 'string' && rawUrlInput.length > 0
+    // v3.539：三段（正文 → 原文链接 → 复制按钮）紧凑排布。旧实现用 `<br>&nbsp;<br>&nbsp;<br>`
+    // 在每段之间撑出大间距（用户线上反馈「间距过大」），改为段间只留两个 `<br>`，且不再输出 `&nbsp;`。
     const getContentHtml = () => safeHtmlUrl
-      ? `${rawHtml}<br>&nbsp;<br>&nbsp;<br>原文链接：<a href="${escUrl}" target="_blank">${escUrl}</a><br>&nbsp;<br>&nbsp;<br>`
+      ? `${rawHtml}<br><br>原文链接：<a href="${escUrl}" target="_blank">${escUrl}</a>`
       : hasRawUrl
-        ? `${rawHtml}<br>&nbsp;<br>&nbsp;<br>原文链接：<br>&nbsp;<br>&nbsp;<br>`
+        ? `${rawHtml}<br><br>原文链接：`
         : rawHtml
+    // {纯文本内容}（v3.539）：正文纯文本，供 `<copy data-clipboard-text="…">` 等 HTML 属性使用。
+    // 与 {Html内容}/{Markdown内容} 同口径懒计算（模板没用到就完全不跑 htmlToMarkdown）；
+    // 正文来源 content_html 优先，缺失/空串回退 content——纯文本帖常常只有 content 字段。
+    const plainText = () => {
+      let source = data.content_html
+      if (typeof source !== 'string' || source === '') source = typeof data.content === 'string' ? data.content : ''
+      if (source === '') return ''
+      return this._plainTextAttr(this.htmlToMarkdown({ content_html: source, url: data.url }))
+    }
 
     const map = {
       '{标题}': data.title,
       '{内容}': data.content,
       '{Html内容}': text.includes('{Html内容}') ? getContentHtml() : undefined,
       '{Markdown内容}': text.includes('{Markdown内容}') ? this.htmlToMarkdown(data) : undefined,
+      // v3.539：正文纯文本（属性安全），与 {Markdown内容} 同源文本但去图片/链接语法、去 Markdown 标记
+      '{纯文本内容}': text.includes('{纯文本内容}') ? plainText() : undefined,
       '{分类名}': data.catename,
       '{分类ID}': data.cateid,
       '{链接}': text.includes('{链接}') ? linkText() : undefined,

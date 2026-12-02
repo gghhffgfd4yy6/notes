@@ -1886,7 +1886,7 @@ check('Config 其余口径：通道超时/重试、推送模式与截断、缓�
   assert.strictEqual(C.api.retry, 2, '通道重试 2 次')
   assert.deepStrictEqual(C.push, { mode: 'parallel', parallelLimit: 10, titleMax: 100, contentMax: 3000, maxPerRun: 100 }, '推送默认并行模式与截断/单轮上限')
   assert.deepStrictEqual(C.cache, { maxSize: 10000, dir: 'xianbaoku_cache' }, '缓存上限与目录（与 Config.cache.dir 同源）')
-  assert.deepStrictEqual(C.template, { title: '【{分类名}】{标题}', content: '{Html内容}<br><copy data-clipboard-text="{链接原文}" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#07c160;color:#fff;font-size:15px;text-decoration:none">复制链接</copy>' }, '推送模板默认值：HTML 正文 + 复制链接按钮')
+  assert.deepStrictEqual(C.template, { title: '【{分类名}】{标题}', content: '{Html内容}<br><copy data-clipboard-text="{纯文本内容}" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#07c160;color:#fff;font-size:15px;font-weight:600;text-decoration:none">复制正文</copy>' }, '推送模板默认值：HTML 正文 + 复制正文按钮（v3.539）')
   assert.deepStrictEqual(C.timing, { pushInterval: 0, finalWait: 0 }, '顺序/并行补位间隔默认 0')
 })
 
