@@ -74,7 +74,8 @@
   "license": "UNLICENSED",
   "private": true,
   "overrides": {
-    "qs": "6.17.1"
+    "qs": "6.17.1",
+    "tar": "8.0.5"
   },
   "devDependencies": {
     "@stryker-mutator/core": "^10.0.0",

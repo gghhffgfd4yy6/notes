@@ -2886,6 +2886,7 @@ push.json 拉取改条件请求（g1）：内容未修改（304）的轮次整�
 - **回退方法**：把 `Config.template.content` 改回 `{Markdown内容}`（或在 `push_config.local.js` 覆盖 `template`）即恢复旧正文形态；`{链接原文}` 不被模板引用时零影响，`{链接}` 行为一字未变。
 
 ## v3.539
+- **依赖覆盖（构建期安全）**：`package.json` 的 `overrides` 增加 `"tar": "8.0.5"`。npm audit 新披露 18 条 tar advisory（受影响 `<=8.0.1`，含解压路径穿越/PAX 解析等），命中链为 `re2(optional)→node-gyp→tar@7.5.22`；node-gyp 13.1.0 仍声明 `^7.5.7`，上游无兼容 8.x 的版本，故用 overrides 升到 8.0.5（node-gyp 仅用 `tar.extract` 解官方 Node headers，实测 13.1.0 + tar 8.0.5 安装头文件通过）。`npm audit --omit=dev` 高危归零；lockfile 仅 tar 条目与随之移除的 minipass 系依赖变化。
 
 推送模板新增 `{纯文本内容}`（正文纯文本，供复制按钮使用）；详情页「正文 → 原文链接 → 复制按钮」三段间距收紧（用户线上反馈过大）；默认模板的按钮从「复制链接」改为「复制正文」。
 
