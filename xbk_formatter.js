@@ -516,7 +516,8 @@ function createFormatter ({ Utils, safeRe }) {
    *  ① 裁掉末尾「原文链接：…」段——htmlToMarkdown 追加的尾巴不属于正文，正文自带同名尾行一并裁掉；
    *  ② 图片 `![alt](src)` 整段去掉（alt/src 都不该进剪贴板）；③ Markdown 链接降级为 `t u`
    *  （`t === u` 时只留 `u`，避免正文里重复一遍裸 URL）；④ 去 `**` 与行首 `#`；
-   *  ⑤ `& < > "` 转实体、换行转 `&#10;`——裸引号会截断属性、裸换行会让复制结果多出空行。 */
+   *  ⑤ ASCII 双引号规范成 `'`、`& < >` 转实体、换行转 `&#10;`——裸换行会让复制结果多出空行；
+   *  引号不能靠实体逃逸，见下方实现处的根因说明。 */
   _plainTextAttr (md) {
     let s = typeof md === 'string' ? md : ''
     if (s === '') return ''
@@ -582,12 +583,17 @@ function createFormatter ({ Utils, safeRe }) {
     s = s.replace(/\*\*/g, '').replace(/^#+[ \t]*/gm, '')
     // 图片/空段落留下的连空行收一收（复制到剪贴板的多余空行没有意义）
     s = s.replace(/\n{3,}/g, '\n\n').trim()
-    // ⑤ 属性转义：`&` 必须最先替换（否则会把后面生成的实体再转一次）；换行最后编码成 `&#10;`
+    // ⑤ 属性转义。ASCII 双引号在这里**不能**转成 `&quot;`：推送出口 xbk_pusher 对 desp 走的是
+    //    `sanitizeDecodedHtml(decodeHtmlEntities(desp))`，而 decodeHtmlEntities 会递归解码到不动点
+    //    （最多 8 轮）——`&quot;` / `&#34;` / `&#x22;` 任何写法都会被还原成裸 `"`，属性在第一个引号处
+    //    被截断（生产缓存 10k 条中 46 条正文含 `"`，端到端全部截断，复制值只剩前半句）。故正文里的
+    //    ASCII `"` 直接规范成 `'`（语义等价、可读性不受影响），载荷里不再出现任何会产生裸引号的字符。
+    //    转义顺序：`&` 必须最先替换（否则会把后面生成的实体再转一次）；换行最后编码成 `&#10;`。
+    s = s.replace(/"/g, "'")
     return s
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
       .replace(/\n/g, '&#10;')
   },
 
@@ -624,7 +630,8 @@ function createFormatter ({ Utils, safeRe }) {
     if (!full.startsWith(out) || out.length <= copyStart) return out
     const kept = out.slice(0, copyStart)
     const tagFull = full.slice(copyStart, copyEnd + closeTag.length)
-    // 属性值区间 data-clipboard-text="…"：值内无裸引号（_plainTextAttr 已转 &quot;），[^"]* 可整段切出
+    // 属性值区间 data-clipboard-text="…"：值内无裸引号（_plainTextAttr 已把正文的 `"` 规范成 `'`），
+    // [^"]* 可整段切出
     const valueMatch = /data-clipboard-text="([^"]*)"/.exec(tagFull)
     if (!valueMatch) {
       // 无属性值的 copy 标签：整段放得下才留，放不下就省略（不留半截）
@@ -640,6 +647,50 @@ function createFormatter ({ Utils, safeRe }) {
     // ② 属性值按剩余预算截短；truncateUtf16 可能切在实体中间 ⇒ 去掉尾部残缺实体
     const value = Utils.truncateUtf16(valueMatch[1], budget).replace(/&[a-zA-Z#0-9]*$/, '')
     return kept + prefix + value + suffix
+  },
+
+  /** v3.539：删掉「空剪贴板」的 `<copy …>…</copy>` 按钮（纯图片帖的死按钮）。
+   *
+   *  背景：`{纯文本内容}` 是正文纯文本（图片整段丢掉），纯图片帖的 content_html 只有 `<img>`、
+   *  content 也是空串 ⇒ 属性值空串，默认模板照样渲染出
+   *  `<copy data-clipboard-text="" …>复制正文</copy>`——点一下复制不到任何东西（生产缓存 10k 条中
+   *  1143 条、11.4% 是这种纯图片帖，且全部带 url，旧模板的按钮复制该 URL 是可用的）。
+   *
+   *  纯函数（不读外部状态）：只删 `data-clipboard-text` 为空值（`""` 或 `''`）的整段 copy 标签，
+   *  连同其前**紧邻**的一个 `<br>`（否则正文尾部会留下一根孤立的换行）；大小写不敏感；开标签
+   *  必须有 `>`、闭合必须有 `</copy>`，否则原样保留（绝不留半截标签）；无匹配时逐字返回原串。
+   *  单趟扫描 + 少量 `indexOf`：10 万字符输入也是线性，不用跨标签的惰性量词正则。 */
+  stripEmptyCopyTag (text) {
+    const s = typeof text === 'string' ? text : ''
+    if (s === '') return s
+    const lower = s.toLowerCase()
+    const ranges = []
+    let scan = 0
+    while (scan < lower.length) {
+      const openAt = lower.indexOf('<copy', scan)
+      if (openAt === -1) break
+      const gt = s.indexOf('>', openAt + 5)
+      if (gt === -1) break // 没有 `>` 的开标签：不构成完整标签，原样保留
+      // 只看开标签本身（到第一个 `>` 为止），空值属性必须出现在这里
+      const isEmpty = /data-clipboard-text\s*=\s*(?:""|'')/.test(lower.slice(openAt, gt + 1))
+      if (!isEmpty) { scan = gt + 1; continue }
+      const closeAt = lower.indexOf('</copy>', gt + 1)
+      if (closeAt === -1) { scan = gt + 1; continue } // 无闭合：整段保留，不切半截
+      // 前导 `<br>`：只认紧邻（中间允许空白）的那一个，键值前面没有就不删
+      let start = openAt
+      const before = /<br\s*\/?>\s*$/i.exec(s.slice(Math.max(0, openAt - 16), openAt))
+      if (before) start = openAt - before[0].length
+      ranges.push([start, closeAt + '</copy>'.length])
+      scan = closeAt + '</copy>'.length
+    }
+    if (ranges.length === 0) return s
+    let out = ''
+    let pos = 0
+    for (const [from, to] of ranges) {
+      out += s.slice(pos, from)
+      pos = to
+    }
+    return out + s.slice(pos)
   },
 
   tuisong_replace (text, shuju) {

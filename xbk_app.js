@@ -3729,6 +3729,13 @@ function createApp ({
               desp = body + '\n\n' + link
             }
           }
+          // v3.539：纯图片帖（content_html 只有图片、content 为空）⇒ `{纯文本内容}` 是空串，默认模板会
+          // 渲染出 `data-clipboard-text=""` 的死按钮（生产缓存 10k 条中 1143 条、11.4%）。desp 最终形态
+          // 确定后整段删掉该按钮（连同前导 `<br>`）；只删不改，长度只会变短，contentMax 上限仍成立。
+          // 放在 v3.152 链接补回之后：补链只会加文本、不会凭空生出空值按钮，最后统一收口一次。
+          if (typeof Formatter.stripEmptyCopyTag === 'function') {
+            desp = Formatter.stripEmptyCopyTag(desp)
+          }
           if (preview(text, desp)) return { item, ok: false, preview: true }
         } catch (e) {
           // 非 Error 兜底（R1）：与发送段同口径，内容渲染异常不得中止整轮推送

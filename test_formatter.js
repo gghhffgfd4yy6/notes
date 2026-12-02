@@ -384,7 +384,8 @@ check('{链接原文} 危险协议/空值 → 输出空，按钮属性为空而�
 
 // ===== 11c. {纯文本内容}（CB2）：正文纯文本，供 <copy data-clipboard-text> 用 =====
 // 语义：content_html（缺失/空串回退 content）→ htmlToMarkdown → 去图片/降级链接/去 Markdown 标记
-// → 属性转义（& < > " + 换行 &#10;）。默认模板的「复制正文」按钮就吃这个值。
+// → ASCII 双引号规范成 ' + 属性转义（& < >）+ 换行 &#10;。默认模板的「复制正文」按钮就吃这个值。
+// 引号必须规范成 ' 而不能转 &quot;：出口 decodeHtmlEntities 递归解码到不动点，实体一定被还原成裸引号。
 const PLAIN_BODY = '<h2>标题</h2><p>正文 <b>加粗</b> 与 <a href="https://example.com/buy?a=1">购买入口</a></p><p><img src="https://img.example/i.jpg" alt="图"></p>'
 
 check('{纯文本内容} 输出正文与 URL，且不留 原文链接/图片/Markdown 语法/HTML 标签', () => {
@@ -406,18 +407,42 @@ check('{纯文本内容} 输出正文与 URL，且不留 原文链接/图片/Mar
   assert.strictEqual(formatter.tuisong_replace('{纯文本内容}', { content: '纯文本正文' }), '纯文本正文')
 })
 
-check('{纯文本内容} 正文含 " < & 时属性值被转义，标签不被破坏（可被 data-clipboard-text="([^"]*)" 完整捕获）', () => {
+// 默认模板取生产配置（同一对象，test_utils_pure/test_filter 另有两处逐字契约断言）。
+// 端到端用例必须走真实默认模板，否则「属性被出口解码截断」这条线上故障复现不出来。
+const DEFAULT_CONTENT_TPL = require('./xbk_function_v3').Config.template.content
+
+check('{纯文本内容} 正文含 " < & 时属性可整段捕获，引号规范成 \' 而不输出 &quot;（A8）', () => {
   const out = formatter.tuisong_replace('<copy data-clipboard-text="{纯文本内容}">复制正文</copy>', {
     content_html: '<p>价格 <100 元 & "特价"</p>',
     url: 'https://example.com/p'
   })
-  const m = out.match(/^<copy data-clipboard-text="([^"]*)">复制正文<\/copy>$/)
-  assert.ok(m, `属性必须闭合且值内无裸引号: ${out}`)
+  // 核心断言：属性从 data-clipboard-text=" 到闭合 "> 必须能被 [^"]* 整段切出（值内无裸引号）
+  const m = /data-clipboard-text="([^"]*)"\s*>/.exec(out)
+  assert.ok(m, `属性必须可被 data-clipboard-text="([^"]*)" 整段捕获: ${out}`)
+  assert.ok(m[1] !== '', `属性值不得为空: ${out}`)
   assert.ok(!m[1].includes('"'), '属性值内不得残留裸双引号')
-  assert.ok(m[1].includes('&quot;') && m[1].includes('&lt;') && m[1].includes('&amp;'), `" < & 必须转实体: ${m[1]}`)
-  const decoded = Utils.decodeHtmlEntities(m[1])
-  assert.ok(decoded.includes('<100'), `实体解码后应还原正文: ${decoded}`)
-  assert.ok(decoded.includes('& "特价"'), `实体解码后应还原 & 与引号: ${decoded}`)
+  // 出口 decodeHtmlEntities 递归解码：任何引号实体都会变回裸引号，故不得再输出 &quot;（也不得用 &#34;/&#x22;）
+  assert.ok(!m[1].includes('&quot;') && !m[1].includes('&#34;') && !m[1].includes('&#x22;'), `属性值内不得出现任何引号实体: ${m[1]}`)
+  assert.ok(m[1].includes('&lt;') && m[1].includes('&amp;'), `" < & 中 < 与 & 仍须转实体: ${m[1]}`)
+  // 解码后逐字等于期望正文：ASCII 双引号已规范成单引号，< 与 & 原样还原
+  assert.strictEqual(Utils.decodeHtmlEntities(m[1]), "价格 <100 元 & '特价'")
+})
+
+check('A8 端到端：含 " 的正文渲染默认模板后，走真实出口解码链仍能整段捕获属性值', () => {
+  const body = '<p>点击右上角"•••"-点"在浏览器打开"</p>'
+  const desp = formatter.tuisong_replace(DEFAULT_CONTENT_TPL, { content_html: body, url: 'https://example.com/p' })
+  // 推送出口 xbk_pusher 的实际形态：先递归解码实体，再清洗解码产物（不加这一步测不出线上截断）
+  const exported = Utils.sanitizeDecodedHtml(Utils.decodeHtmlEntities(desp))
+  const m = /data-clipboard-text="([^"]*)"/.exec(exported)
+  assert.ok(m, `出口链之后属性仍必须可整段捕获（不得在第一个引号处截断）: ${exported}`)
+  assert.ok(!m[1].includes('"'), `出口解码后属性值内不得出现裸双引号: ${m[1]}`)
+  // 值内 &#10;/实体被出口解码成原字符，期望正文逐字还原（引号已变单引号）
+  assert.strictEqual(m[1], "点击右上角'•••'-点'在浏览器打开'")
+  // 按钮结构与样式属性必须完整（截断会连带吃掉 </copy> 与 style）
+  assert.ok(exported.includes('<copy data-clipboard-text='), `按钮开标签必须还在: ${exported}`)
+  assert.ok(exported.includes('</copy>'), `按钮闭合必须还在: ${exported}`)
+  assert.ok(exported.includes('border-radius:999px'), `style 属性必须完整: ${exported}`)
+  assert.ok(exported.includes('>复制正文</copy>'), `按钮文案必须还在: ${exported}`)
 })
 
 check('{纯文本内容} 换行编码成 &#10;（裸换行进属性会让复制结果多出空行）', () => {
@@ -478,8 +503,7 @@ check('TPL_PLACEHOLDER_RE 覆盖 {纯文本内容}（漏加会原样输出占位
 // ===== 11d. 截断后的 copy 按钮完整性（v3.539 / FIX-1）=====
 // 背景：默认模板把正文同时放进 {Html内容} 与 data-clipboard-text="{纯文本内容}"，desp 约翻倍；
 // pushOne 按 contentMax=3000 截断时切点会落进 <copy> 属性内部 ⇒ 按钮与 </copy> 消失、属性未闭合。
-// 这里用**生产默认模板**（Config.template.content）+ 生产 Utils.truncateUtf16 复现 pushOne 的两步。
-const DEFAULT_CONTENT_TPL = require('./xbk_function_v3').Config.template.content
+// 这里用**生产默认模板**（DEFAULT_CONTENT_TPL，见 11c 顶部）+ 生产 Utils.truncateUtf16 复现 pushOne 的两步。
 function renderDefault (body) {
   const item = { title: '标题', content_html: body, url: 'https://example.com/p' }
   const full = Utils.sanitizeSurrogates(formatter.tuisong_replace(DEFAULT_CONTENT_TPL, item))
@@ -545,6 +569,44 @@ check('截断切在实体中间：重建的属性值去掉尾部残缺实体，�
   assert.strictEqual(m[1], filler, `残缺实体必须整体去掉（不得留下 &、&a、&amp 半截）: ${m[1].slice(-10)}`)
   assert.ok(fixed.endsWith('复制正文</copy>'), '按钮必须完整闭合')
   assert.ok(fixed.length <= max, `长度必须 ≤ max，实际 ${fixed.length}`)
+})
+
+// ===== 11e. 空剪贴板按钮的剥离（v3.539 / C2）=====
+// 纯图片帖：content_html 只有 <img>、content 为空 ⇒ {纯文本内容} 为空串，默认模板渲染出
+// data-clipboard-text="" 的死按钮。xbk_app.pushOne 在 desp 定稿后调 Formatter.stripEmptyCopyTag 收口。
+check('stripEmptyCopyTag：空值 copy 标签整段删除（双/单引号空值、大小写不敏感、连同前导 <br>）', () => {
+  const tpl = '正文<br><copy data-clipboard-text="" style="color:#fff">复制正文</copy>'
+  assert.strictEqual(formatter.stripEmptyCopyTag(tpl), '正文')
+  assert.strictEqual(formatter.stripEmptyCopyTag("正文<br><copy data-clipboard-text=''>复制正文</copy>"), '正文')
+  // 大小写不敏感
+  assert.strictEqual(formatter.stripEmptyCopyTag('正文<br><COPY DATA-CLIPBOARD-TEXT="" STYLE="x">复制正文</COPY>'), '正文')
+  // 前导 <br> 只删一个：正文自己的换行保留
+  assert.strictEqual(formatter.stripEmptyCopyTag('A<br><br><copy data-clipboard-text="">b</copy>'), 'A<br>')
+  // 没有前导 <br> 时只删标签本身，标签后的文本逐字保留
+  assert.strictEqual(formatter.stripEmptyCopyTag('A<copy data-clipboard-text="">b</copy>C'), 'AC')
+  // 空串输入
+  assert.strictEqual(formatter.stripEmptyCopyTag(''), '')
+})
+
+check('stripEmptyCopyTag：有值的 copy 标签逐字不动（不得误删可用的复制按钮）', () => {
+  const keep = '正文<br><copy data-clipboard-text="原文" style="color:#fff">复制正文</copy>'
+  assert.strictEqual(formatter.stripEmptyCopyTag(keep), keep)
+  // 值只有空白也不算空值（生产语义：空串才无内容可复制）
+  const blank = '<copy data-clipboard-text=" ">复制正文</copy>'
+  assert.strictEqual(formatter.stripEmptyCopyTag(blank), blank)
+})
+
+check('stripEmptyCopyTag：无 copy / 畸形标签的文本逐字不变（绝不产出半截标签）', () => {
+  const plain = '正文<br>原文链接：<a href="https://example.com/p">https://example.com/p</a>'
+  assert.strictEqual(formatter.stripEmptyCopyTag(plain), plain)
+  // 无闭合：整段保留（删开标签会留下孤立的 </copy> 文案）
+  const noClose = 'A<br><copy data-clipboard-text="">复制正文'
+  assert.strictEqual(formatter.stripEmptyCopyTag(noClose), noClose)
+  // 开标签没有 `>`：不构成完整标签
+  const noGt = 'A<br><copy data-clipboard-text=""'
+  assert.strictEqual(formatter.stripEmptyCopyTag(noGt), noGt)
+  // 非字符串输入按空串处理（与同文件其余纯函数同口径）
+  assert.strictEqual(formatter.stripEmptyCopyTag(undefined), '')
 })
 
 check('formatTemplate: 多个占位符同时替换', () => {

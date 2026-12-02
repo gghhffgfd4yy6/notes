@@ -131,6 +131,9 @@ require.cache[agentsPath].exports = {
 // ---------- require 主模块 ----------
 const xbk = require('./xbk_function_v3.js')
 const { Config } = xbk
+// v3.539：生产默认模板快照。reset() 会把 Config.template.content 恢复成 '{Markdown内容}'，故必须在
+// 任何 reset() 之前取一份——「复制按钮」相关用例要验的是真实默认模板（纯图片帖死按钮、超长正文截断）。
+const DEFAULT_CONTENT_TPL = Config.template.content
 const fs = require('fs')
 const path = require('path')
 // run.log 摘要行的解析口径**唯一来源**：生产写入侧是 xbk_state_schema.formatRunSummaryLine，
@@ -2681,6 +2684,56 @@ console.log('========================================\n');
       Config.template.title = origTitle
       Config.template.content = origContent
     }
+  })
+
+  // ===== v3.539（CB2）：默认模板复制按钮的两条线上故障 =====
+  await test('v3.539：纯图片帖（无正文可复制）不渲染空的复制按钮，但仍保留图片与原文链接', async () => {
+    reset()
+    setPushUrl('t539_plain_image')
+    Config.template.content = DEFAULT_CONTENT_TPL
+    fakeData = [makeItem({
+      id: 'plain-image-1',
+      title: '纯图片线报',
+      content: '',
+      content_html: '<p><img src="https://img.example/poster.jpg" alt="海报"></p>'
+    })]
+    await xbk.run()
+    ok(pushCalls.length === 1, `应推送 1 条，实际 ${pushCalls.length}`)
+    const desp = pushCalls[0].desp
+    // 死按钮必须整段消失：不得留下 <copy 开标签、属性或按钮文案
+    ok(!desp.includes('<copy'), `空剪贴板按钮必须整段删除: ${desp}`)
+    ok(!desp.includes('data-clipboard-text'), `不得残留 data-clipboard-text 属性: ${desp}`)
+    ok(!desp.includes('复制正文'), `不得残留按钮文案: ${desp}`)
+    ok(!desp.includes('</copy>'), `不得残留孤立闭合标签: ${desp}`)
+    // 帖子本体不受影响
+    ok(desp.includes('<img') && desp.includes('poster.jpg'), `图片必须保留: ${desp}`)
+    ok(desp.includes('原文链接'), `原文链接必须保留: ${desp}`)
+    ok(pushCalls[0].text.includes('纯图片线报'), `标题不受影响: ${pushCalls[0].text}`)
+  })
+
+  await test('v3.539：正文 2500 字长帖截断后 <copy> 成对、data-clipboard-text 可整段捕获（fitTrailingCopyTag 接线）', async () => {
+    reset()
+    setPushUrl('t539_long_copy')
+    Config.template.content = DEFAULT_CONTENT_TPL
+    const body = '长'.repeat(2500)
+    fakeData = [makeItem({
+      id: 'long-copy-1',
+      title: '长帖',
+      content: body,
+      content_html: `<p>${body}</p>`
+    })]
+    await xbk.run()
+    ok(pushCalls.length === 1, `应推送 1 条，实际 ${pushCalls.length}`)
+    const desp = pushCalls[0].desp
+    ok(desp.length <= Config.push.contentMax, `desp 长度必须 ≤ contentMax=${Config.push.contentMax}，实际 ${desp.length}`)
+    // 2500 字正文 + 复制正文属性 ⇒ 总长约翻倍，切点必然落进 copy 标签；接线断了这里就是半截属性
+    ok(desp.includes('<copy'), `长帖的复制按钮应保留: ${desp.slice(-120)}`)
+    ok(desp.includes('</copy>'), `按钮必须闭合（无 </copy> 即被截断）: ${desp.slice(-120)}`)
+    const m = /data-clipboard-text="([^"]*)"/.exec(desp)
+    ok(m, `属性必须可被 data-clipboard-text="([^"]*)" 整段捕获: ${desp.slice(-120)}`)
+    ok(m[1].length > 0, '属性值不得为空')
+    ok(!m[1].includes('"'), '属性值内不得出现裸双引号')
+    ok(body.startsWith(m[1].replace(/&[a-zA-Z#0-9]*$/, '')), `属性值必须是正文前缀: ${m[1].slice(-30)}`)
   })
 
   await test('自定义 {内容} 模板绕过 Formatter 后仍清理主动 HTML（最终推送出口防护）', async () => {
