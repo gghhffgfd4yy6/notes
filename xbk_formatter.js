@@ -51,6 +51,9 @@ function createFormatter ({ Utils, safeRe }) {
   // 注：xbk_pusher.js 的 HTML_LIKE_MAX_LEN 同值但独立持有——那里 Utils 是注入依赖、缺
   // truncateUtf16 时要退回本地代理对退位实现，跨文件合并常量得同时改注入契约，不在本次范围。
   const HTML_TEXT_MAX_LEN = 100000
+  // v3.539：截断后重建尾部复制按钮时，data-clipboard-text 至少要装下的字符数。少于这个预算就不放
+  // 按钮——否则「复制正文」只能复制半句话，比没有按钮更糟（宁缺毋滥，也不留半截标签）。
+  const MIN_TRAILING_COPY_VALUE_CHARS = 120
   // C10-055：最近一次 _quotedAttrSpans 的结果（同一次转换里 h/a/script/style 三次调用共用；只留一份）
   let attrSpanCache = null
   const Formatter = {
@@ -586,6 +589,57 @@ function createFormatter ({ Utils, safeRe }) {
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/\n/g, '&#10;')
+  },
+
+  /** v3.539：截断后保持尾部 `<copy>` 复制按钮完整（任何情况下不得产出半截 copy 标签）。
+   *
+   *  背景：v3.539 默认模板把正文同时放进 `{Html内容}` 与 `data-clipboard-text="{纯文本内容}"`，
+   *  desp 长度约翻倍；pushOne 在 tuisong_replace 之后按 contentMax 截断，切点很容易落进
+   *  `<copy data-clipboard-text="…">` 属性内部——`</copy>` 连同按钮一起消失，输出还留着未闭合的
+   *  `data-clipboard-text="`（生产缓存抽样已见半截标签）。
+   *
+   *  纯函数（不读外部状态，截断能力来自注入的 Utils.truncateUtf16）：
+   *  ① `truncatedText` 已含 `</copy>`（标签完整）→ 原样返回，短正文逐字不变；
+   *  ② `fullText` 含完整 copy 标签而 `truncatedText` 没有 `</copy>`（切点进了标签）→ 裁到 `<copy`
+   *  之前，用 `fullText` 的完整标签重建，属性值按剩余预算 `Utils.truncateUtf16` 截短并去掉尾部
+   *  残缺实体（`&quot;`/`&#10;` 被切一半会让属性不可解析），结果总长 ≤ max 且属性闭合；
+   *  ③ 剩余预算装不下 MIN_TRAILING_COPY_VALUE_CHARS 个字符 → 整段省略按钮（宁无按钮，不留残标签，
+   *  也不让复制结果只剩半句话）；
+   *  ④ 未切到标签（正文长度 ≤ max）或 `fullText` 没有完整标签 → 原样返回。
+   *  `truncatedText` 必须是 `fullText` 的前缀（truncateUtf16 的返回性质）；不是前缀时不做重建。 */
+  fitTrailingCopyTag (fullText, truncatedText, max) {
+    const full = typeof fullText === 'string' ? fullText : ''
+    const out = typeof truncatedText === 'string' ? truncatedText : ''
+    if (full === '' || out === '') return out
+    if (!Number.isFinite(max) || max <= 0) return out
+    // ① 标签已经完整（短正文或切点恰在标签之后）：逐字返回
+    if (out.includes('</copy>')) return out
+    // 只认最后一个完整 copy 标签：模板按钮在尾部；正文自带的 copy 标签更早
+    const copyStart = full.lastIndexOf('<copy')
+    if (copyStart === -1) return out
+    const closeTag = '</copy>'
+    const copyEnd = full.indexOf(closeTag, copyStart)
+    if (copyEnd === -1) return out
+    // ④ 截断是 full 的前缀：长度没越过 '<copy' ⇒ 标签没被切到
+    if (!full.startsWith(out) || out.length <= copyStart) return out
+    const kept = out.slice(0, copyStart)
+    const tagFull = full.slice(copyStart, copyEnd + closeTag.length)
+    // 属性值区间 data-clipboard-text="…"：值内无裸引号（_plainTextAttr 已转 &quot;），[^"]* 可整段切出
+    const valueMatch = /data-clipboard-text="([^"]*)"/.exec(tagFull)
+    if (!valueMatch) {
+      // 无属性值的 copy 标签：整段放得下才留，放不下就省略（不留半截）
+      return kept.length + tagFull.length <= max ? kept + tagFull : kept
+    }
+    const valueStart = valueMatch.index + valueMatch[0].indexOf('"') + 1
+    const valueEnd = valueStart + valueMatch[1].length
+    const prefix = tagFull.slice(0, valueStart)
+    const suffix = tagFull.slice(valueEnd)
+    const budget = max - kept.length - prefix.length - suffix.length
+    // ③ 预算连 120 字符都装不下：整段省略按钮
+    if (budget < MIN_TRAILING_COPY_VALUE_CHARS) return kept
+    // ② 属性值按剩余预算截短；truncateUtf16 可能切在实体中间 ⇒ 去掉尾部残缺实体
+    const value = Utils.truncateUtf16(valueMatch[1], budget).replace(/&[a-zA-Z#0-9]*$/, '')
+    return kept + prefix + value + suffix
   },
 
   tuisong_replace (text, shuju) {

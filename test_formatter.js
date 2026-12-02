@@ -475,6 +475,78 @@ check('TPL_PLACEHOLDER_RE 覆盖 {纯文本内容}（漏加会原样输出占位
   assert.strictEqual(out, '前中间后')
 })
 
+// ===== 11d. 截断后的 copy 按钮完整性（v3.539 / FIX-1）=====
+// 背景：默认模板把正文同时放进 {Html内容} 与 data-clipboard-text="{纯文本内容}"，desp 约翻倍；
+// pushOne 按 contentMax=3000 截断时切点会落进 <copy> 属性内部 ⇒ 按钮与 </copy> 消失、属性未闭合。
+// 这里用**生产默认模板**（Config.template.content）+ 生产 Utils.truncateUtf16 复现 pushOne 的两步。
+const DEFAULT_CONTENT_TPL = require('./xbk_function_v3').Config.template.content
+function renderDefault (body) {
+  const item = { title: '标题', content_html: body, url: 'https://example.com/p' }
+  const full = Utils.sanitizeSurrogates(formatter.tuisong_replace(DEFAULT_CONTENT_TPL, item))
+  return { full, desp: Utils.truncateUtf16(full, 3000) }
+}
+
+check('默认模板 + 2000 字正文：contentMax 截断后 copy 标签完整、属性可完整捕获且值为正文前缀', () => {
+  const body = 'A'.repeat(2000)
+  const { full, desp } = renderDefault(body)
+  assert.ok(!desp.includes('</copy>'), `前置：2000 字正文在 3000 截断下必须切进 copy 标签（否则本用例验不到修复）: ${desp.slice(-60)}`)
+  const fixed = formatter.fitTrailingCopyTag(full, desp, 3000)
+  assert.ok(fixed.length <= 3000, `修复后长度必须 ≤ 3000，实际 ${fixed.length}`)
+  assert.ok(fixed.includes('</copy>'), `按钮必须完整保留: ${fixed.slice(-60)}`)
+  assert.ok(!/data-clipboard-text="[^"]*$/.test(fixed), '不得留下未闭合的 data-clipboard-text="')
+  const m = fixed.match(/data-clipboard-text="([^"]*)"/)
+  assert.ok(m, `属性必须可被 data-clipboard-text="([^"]*)" 完整捕获: ${fixed.slice(-80)}`)
+  assert.ok(fixed.endsWith('复制正文</copy>'), `按钮必须完整且闭合在尾部: ${fixed.slice(-60)}`)
+  const value = Utils.decodeHtmlEntities(m[1])
+  assert.ok(value.length > 0 && body.startsWith(value), `属性值必须是正文前缀（实际 ${value.length} 字符）`)
+})
+
+check('默认模板 + 2800 字正文：按钮要么完整要么整段省略，绝不出现半截 data-clipboard-text="', () => {
+  const { full, desp } = renderDefault('B'.repeat(2800))
+  assert.ok(!desp.includes('</copy>'), '前置：2800 字正文在 3000 截断下必须切进 copy 标签')
+  const fixed = formatter.fitTrailingCopyTag(full, desp, 3000)
+  assert.ok(fixed.length <= 3000, `修复后长度必须 ≤ 3000，实际 ${fixed.length}`)
+  assert.ok(!/data-clipboard-text="[^"]*$/.test(fixed), `不得留下未闭合属性: ${fixed.slice(-80)}`)
+  if (fixed.includes('<copy')) {
+    // 保留按钮的唯一合法形态：完整开闭标签，属性值可被解析器整段切出
+    assert.ok(fixed.includes('</copy>'), '出现 <copy 就必须有 </copy>')
+    const m = fixed.match(/data-clipboard-text="([^"]*)"/)
+    assert.ok(m, `属性必须可被 data-clipboard-text="([^"]*)" 完整捕获: ${fixed.slice(-80)}`)
+    assert.ok(fixed.endsWith('复制正文</copy>'), `按钮必须完整且闭合在尾部: ${fixed.slice(-60)}`)
+    assert.ok('B'.repeat(2800).startsWith(Utils.decodeHtmlEntities(m[1])), '属性值必须是正文前缀')
+  } else {
+    assert.ok(!fixed.includes('data-clipboard-text'), '省略按钮时不得残留属性碎片')
+  }
+})
+
+check('默认模板 + 短正文（≤contentMax）：fitTrailingCopyTag 逐字原样返回（短正文零变化）', () => {
+  const { full, desp } = renderDefault('短正文'.repeat(10))
+  assert.ok(full.length <= 3000, `前置：短正文不应触发截断，实际 ${full.length}`)
+  assert.strictEqual(desp, full)
+  assert.ok(full.includes('</copy>'), '短正文的按钮本来就完整')
+  assert.strictEqual(formatter.fitTrailingCopyTag(full, desp, 3000), desp, '短正文输出必须逐字不变')
+  // 已含 </copy> 的任意输入直接原样返回（幂等）
+  assert.strictEqual(formatter.fitTrailingCopyTag(full, 'x</copy>y', 3000), 'x</copy>y')
+})
+
+check('截断切在实体中间：重建的属性值去掉尾部残缺实体，标签仍闭合且长度 ≤ max', () => {
+  const head = '<p>正文</p>'
+  const filler = 'x'.repeat(200)
+  const value = filler + '&amp;def'
+  const tag = '<copy data-clipboard-text="' + value + '">复制正文</copy>'
+  const full = head + tag
+  // 模拟 truncateUtf16 把 `x…x&amp;` 切成 `x…x&a`（切点落在实体内部）；预算 202 仍 ≥120
+  const cutAt = filler.length + 2
+  const desp = head + tag.slice(0, tag.indexOf(value) + cutAt)
+  const max = head.length + (tag.length - value.length) + cutAt
+  const fixed = formatter.fitTrailingCopyTag(full, desp, max)
+  const m = fixed.match(/data-clipboard-text="([^"]*)"/)
+  assert.ok(m, `属性必须可完整捕获: ${fixed}`)
+  assert.strictEqual(m[1], filler, `残缺实体必须整体去掉（不得留下 &、&a、&amp 半截）: ${m[1].slice(-10)}`)
+  assert.ok(fixed.endsWith('复制正文</copy>'), '按钮必须完整闭合')
+  assert.ok(fixed.length <= max, `长度必须 ≤ max，实际 ${fixed.length}`)
+})
+
 check('formatTemplate: 多个占位符同时替换', () => {
   const text = '{标题} - {日期} - {楼主}'
   const r = formatter.tuisong_replace(text, { title: '标题', datetime: '2026-09-08', louzhu: '楼主' })

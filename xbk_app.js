@@ -3704,6 +3704,12 @@ function createApp ({
           const rawDesp = Formatter.tuisong_replace(contentTpl, renderItem)
           const rawClean = Utils.sanitizeSurrogates(rawDesp)
           desp = Utils.truncateUtf16(rawClean, contentMax)
+          // v3.539：默认模板把正文同时放进 {Html内容} 与 data-clipboard-text="{纯文本内容}"，desp
+          // 长度约翻倍，contentMax 切点会落进 <copy data-clipboard-text="…"> 属性内部——按钮与
+          // </copy> 一起消失，还留下未闭合属性。截断后按剩余预算重建完整标签，预算不足则整段省略。
+          if (typeof Formatter.fitTrailingCopyTag === 'function') {
+            desp = Formatter.fitTrailingCopyTag(rawClean, desp, contentMax)
+          }
           // v3.152：长内容截断曾把尾部"原文链接"截掉（用户看不到链接）——检测并保留
           const safePushUrl = Utils.safeUrl(pushItem.url)
           if (rawClean.includes('原文链接') && !desp.includes('原文链接') && safePushUrl) {
@@ -3714,7 +3720,13 @@ function createApp ({
             // 才补」+ keep≥1 保证总长 ≤ contentMax（link+2 == contentMax 时 keep=0 会触发上述缺陷）
             if (link.length + 2 < contentMax) {
               const keep = contentMax - link.length - 2
-              desp = Utils.truncateUtf16(desp, keep) + '\n\n' + link
+              let body = Utils.truncateUtf16(desp, keep)
+              // v3.539：链接补回前的二次截断同样可能切进 copy 标签（自定义模板把链接排在按钮之后时
+              // 才会走到这里）；先在 keep 预算内把按钮复原/省略，再拼链接，标签与链接都不残缺。
+              if (typeof Formatter.fitTrailingCopyTag === 'function') {
+                body = Formatter.fitTrailingCopyTag(desp, body, keep)
+              }
+              desp = body + '\n\n' + link
             }
           }
           if (preview(text, desp)) return { item, ok: false, preview: true }
