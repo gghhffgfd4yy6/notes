@@ -13,6 +13,16 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
   // 它们改为调用 RuleEngine.splitRuleLines 即可与这里同源。
   const RULE_LINE_SPLIT_RE = /<br\s*\/?>|\r\n|\r|\n/
 
+  // v3.540：分类屏蔽（pingbifenlei）的行级限定词——源站 2026-12-03 分类换代后，catename 变成
+  // 「频道-顶层-商城」的新串（顶层是「食品饮料」「美妆个护」这类合并大类），旧三段串挪到
+  // catename_legacy，另有 cate_names（大类）与 subcate_names（细类）。默认判定只吃旧串（见
+  // xbk_filter._categoryMatchText），这两个前缀是**显式**让某一行改吃大类/细类的唯一入口：
+  //   「大类:食品饮料」→ 命中 cate_names；「细类:乳品乳饮」→ 命中 subcate_names。
+  // 不带前缀的行行为逐字不变（仍匹配旧串）；只有出现前缀行时该字段才编译成 multi 规则，
+  // 因此已有配置（含把「细类:」当字面正则用的极端写法）之外的判定面零变化。
+  const CATE_LINE_PREFIX = '大类:'
+  const SUBCATE_LINE_PREFIX = '细类:'
+
   // v3.390：**简单模式（整串一条正则、不含 ###）下换行等价于「或」**。
   // 控制台里「一行一条」是这批字段最自然的写法（分类名/标题/正文/楼主都是单行文本，换行在里面
   // 没有任何正则语义），而旧实现把换行原样编进正则：「美妆\n宠物」只能匹配「美妆+换行+宠物」，
@@ -345,6 +355,31 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
       return s.split(RULE_LINE_SPLIT_RE)
     },
 
+    /** 分类屏蔽的行级限定词拆分（v3.540）：返回 [{ line, scope }] 或 null（无前缀行 ⇒ 走原简单模式）。
+     *  scope: 'category'（默认，匹配旧三次串）| 'cate'（大类:）| 'subcate'（细类:）。
+     *  只被 compileRules 的 pingbifenlei 分支调用；其它字段一律不认这两个前缀。 */
+    splitCategoryScopedLines (configStr) {
+      const lines = this.splitRuleLines(configStr)
+      const out = []
+      let scoped = false
+      for (const raw of lines) {
+        const text = String(raw).trim()
+        if (!text) continue
+        let scope = 'category'
+        let line = text
+        if (text.indexOf(SUBCATE_LINE_PREFIX) === 0) {
+          scope = 'subcate'
+          line = text.slice(SUBCATE_LINE_PREFIX.length).trim()
+        } else if (text.indexOf(CATE_LINE_PREFIX) === 0) {
+          scope = 'cate'
+          line = text.slice(CATE_LINE_PREFIX.length).trim()
+        }
+        if (scope !== 'category') scoped = true
+        if (line) out.push({ line, scope })
+      }
+      return scoped ? out : null
+    },
+
     /** 解析多行配置（<br> / \n\n 分割），返回行数组 */
     _splitLines (configStr) {
     // v3.108 fuzz：/###/.test(Symbol) 隐式 String() 抛 TypeError——Symbol 视为无配置
@@ -394,6 +429,27 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
         // pingbifenlei 不支持 ### 多行，跳过
           compiled[field] = null
           continue
+        }
+        // v3.540：分类屏蔽的「大类:」「细类:」前缀行——出现即整字段按行编译成 multi，
+        // scope 决定该行匹配哪份文本（大类/细类由 xbk_filter 从 cate_names/subcate_names 取）。
+        // 无前缀行 ⇒ splitCategoryScopedLines 返回 null，走下面的原路径（简单模式/切块逐字不变）。
+        if (field === 'pingbifenlei') {
+          const scoped = this.splitCategoryScopedLines(val)
+          if (scoped) {
+            const rules = []
+            for (const { line, scope } of scoped) {
+              if (this.hasNestedQuantifier(line)) continue // ReDoS 防护，与简单模式同口径
+              const valRe = compileUserRegex(line, 'i')
+              if (!valRe) {
+                if (isRe2Available()) console.warn(`⚠️ 配置「pingbifenlei」包含非法正则「${String(line)}」，已跳过`)
+                continue
+              }
+              const prefix = scope === 'cate' ? CATE_LINE_PREFIX : scope === 'subcate' ? SUBCATE_LINE_PREFIX : ''
+              rules.push({ cat: null, val: valRe, source: prefix + line, scope })
+            }
+            compiled[field] = rules.length > 0 ? { _type: 'multi', rules } : null
+            continue
+          }
         }
         if (/###/.test(val)) {
         // 多行多分类模式：预分割并编译每行
@@ -646,8 +702,10 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
       return null
     },
 
-    /** 使用编译后的规则进行匹配（单条） */
-    matchesCompiled (compiled, fieldValue, catename) {
+    /** 使用编译后的规则进行匹配（单条）
+     *  altTexts（v3.540，可选）：{ cate, subcate }，仅 pingbifenlei 的「大类:」「细类:」行消费；
+     *  不传时这些行一律不命中（默认判定面不变）。 */
+    matchesCompiled (compiled, fieldValue, catename, altTexts) {
       if (!compiled || fieldValue === undefined || fieldValue === null || fieldValue === '') return false
       let value
       try { value = typeof fieldValue === 'string' ? fieldValue : String(fieldValue) } catch (e) { return false } // 脏字段 toString/Symbol 失败时保守放行，不让整批 run 崩溃
@@ -673,14 +731,29 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
       if (compiled._type === 'multi') {
       // 多行多分类：任意一行匹配即匹配（分类名与正文都已在本次匹配里归一化过一次）
         if (!Array.isArray(compiled.rules) || compiled.rules.length === 0) return false
-        return this._anyRule(compiled.rules, catename, r => this._safeTestText(r.val, text))
+        // v3.540：限定了 scope 的行改吃大类/细类文本；未限定行仍吃本次匹配的正文/旧串。
+        // 两个 alt 文本只归一化一次（与 C9-007 同一理由：逐条谓词里重跑是规则数 × 文本长度白扫）。
+        const cateText = altTexts && typeof altTexts === 'object' ? this._normalizeMatchText(altTexts.cate) : null
+        const subText = altTexts && typeof altTexts === 'object' ? this._normalizeMatchText(altTexts.subcate) : null
+        // v3.541：缺字段归一成 null ⇒ 该行不命中（与 _catMatchesText 同口径）。null 直接交给
+        // RegExp.test 会被 String 化成字面量 'null'，`大类:.*` / `细类:.+` 这类模式就会把所有
+        // 缺 cate_names / subcate_names 的条目全挡（多挡 = 少推，本项目最忌的方向）。
+        return this._anyRule(compiled.rules, catename, r => {
+          if (r && r.scope === 'cate') return cateText !== null && this._safeTestText(r.val, cateText)
+          if (r && r.scope === 'subcate') return subText !== null && this._safeTestText(r.val, subText)
+          return this._safeTestText(r.val, text)
+        })
       }
 
       return false
     },
 
-    /** 编译后的天数规则检查 */
-    checkTimeCompiled (compiled, group) {
+    /** 编译后的天数规则检查
+     *  categoryText（v3.541，可选）：`分类###天数` 行的分类限定文本。不传 ⇒ 旧口径取 `catename`；
+     *  生产两条调用路径（`checkRegisterTime` 与 `explainFilter` 的判定）都显式传
+     *  `FilterEngine._categoryMatchText(group)`（catename_legacy 优先），保证**判定与诊断同源**
+     *  ——diagnose 侧 `timeMatchedRule` 用的正是同一个方法。 */
+    checkTimeCompiled (compiled, group, categoryText) {
       const regTime = Utils.safeGet(group, 'louzhuregtime')
       if (!compiled || !group || regTime === undefined || regTime === null || regTime === '') return null // null = 不拦截；0 时间戳视为有效
       // 脏/无效注册时间（非空但 parseTime 失败，如非法格式）与"缺失"口径一致放行（return null）——
@@ -694,7 +767,9 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
       }
 
       if (compiled._type === 'timeMulti') {
-        return this._anyRule(compiled.rules, Utils.safeGet(group, 'catename'), r => r.value > days)
+        // v3.541：分类限定与 pingbifenlei 同口径（调用方传 legacy 优先文本）；未传时维持旧口径。
+        const catText = categoryText === undefined ? Utils.safeGet(group, 'catename') : categoryText
+        return this._anyRule(compiled.rules, catText, r => r.value > days)
       }
 
       return false

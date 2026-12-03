@@ -548,6 +548,121 @@ console.log('========================================\n');
     assertEqual(listfilter(makeItem({ catename: '好单线报' }), { pingbifenlei: '微博|赚客吧' }), true, 'listfilter(makeItem({ catename: \'好单线报\' }), { pingbifenlei: \'微博|赚客吧\' }) 应等于 true')
   })
 
+  // v3.540：源站 2026-12-03 分类换代——分类判定优先 catename_legacy（旧三段串），缺失回落 catename。
+  await test('分类换代：legacy=食品 时「饮料」规则放行（不再误挡食品）', () => {
+    const item = makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-食品-京东' })
+    assertEqual(listfilter(item, { pingbifenlei: '饮料' }), true, 'legacy=食品 时「饮料」规则应放行')
+  })
+
+  await test('分类换代：legacy=饮料 时「饮料」规则拦截', () => {
+    const item = makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-饮料-京东' })
+    assertEqual(listfilter(item, { pingbifenlei: '饮料' }), false, 'legacy=饮料 时「饮料」规则应拦截')
+  })
+
+  await test('分类换代：旧词只出现在 legacy（新串已改名）时仍按 legacy 拦截', () => {
+    const item = makeItem({ catename: '好单线报-图书办公-京东', catename_legacy: '好单线报-文教-京东' })
+    assertEqual(listfilter(item, { pingbifenlei: '文教' }), false, 'legacy 含文教时「文教」规则应拦截（新串不含）')
+  })
+
+  await test('分类换代：无 catename_legacy 回落 catename，行为与旧版一致', () => {
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品-京东' }), { pingbifenlei: '饮料' }), true, '旧源无 legacy 且新串不含饮料时应放行')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-饮料-京东' }), { pingbifenlei: '饮料' }), false, '旧源无 legacy 且新串含饮料时应拦截')
+  })
+
+  await test('分类换代：catename_legacy 为空串/非字符串时回落 catename', () => {
+    assertEqual(listfilter(makeItem({ catename: '好单线报-饮料-京东', catename_legacy: '' }), { pingbifenlei: '饮料' }), false, 'legacy 空串应回落 catename 并拦截')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-饮料-京东', catename_legacy: 123 }), { pingbifenlei: '饮料' }), false, 'legacy 非字符串应回落 catename 并拦截')
+  })
+
+  await test('分类换代：过滤解释给出 legacy 命中（reason.rule 为配置原文）', () => {
+    const item = makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-饮料-京东' })
+    const result = explainFilter(item, compileRules({ pingbifenlei: '饮料' }))
+    assertEqual(result.passed, false, 'legacy 命中时 result.passed 应等于 false')
+    assertEqual(result.reason.configKey, 'pingbifenlei', 'reason.configKey 应等于 pingbifenlei')
+    assertEqual(result.reason.rule, '饮料', 'reason.rule 应等于 饮料')
+  })
+
+  await test('细类规则：「细类:乳品乳饮」只吃 subcate_names，默认规则不吃', () => {
+    const item = makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-饮料-京东', catename_v2: '好单线报-食品饮料-乳品乳饮-京东', cate_names: ['食品饮料'], subcate_names: ['乳品乳饮'] })
+    assertEqual(listfilter(item, compileRules({ pingbifenlei: '细类:乳品乳饮' })), false, '细类命中应拦截')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-食品-京东', subcate_names: ['水果蔬菜'] }), compileRules({ pingbifenlei: '细类:乳品乳饮' })), true, '细类不命中应放行')
+    assertEqual(listfilter(item, compileRules({ pingbifenlei: '乳品乳饮' })), true, '无前缀规则不得吃细类文本（默认判定不变）')
+  })
+
+  await test('细类规则：缺 subcate_names / 元素非字符串时不命中且不抛错', () => {
+    const cfg = compileRules({ pingbifenlei: '细类:乳品乳饮' })
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东' }), cfg), true, '缺 subcate_names 应放行')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东', subcate_names: [null, 1, ''] }), cfg), true, '细类元素非字符串应放行')
+  })
+
+  await test('大类规则：「大类:食品饮料」吃 cate_names，普通行仍吃 legacy', () => {
+    const cfg = compileRules({ pingbifenlei: '饮料\n大类:食品饮料' })
+    const food = makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-食品-京东', cate_names: ['食品饮料'] })
+    assertEqual(listfilter(food, cfg), false, '大类命中应拦截')
+    const other = makeItem({ catename: '好单线报-美妆个护-京东', catename_legacy: '好单线报-美妆-京东', cate_names: ['美妆个护'] })
+    assertEqual(listfilter(other, cfg), true, '大类不命中且 legacy 不含饮料时应放行')
+  })
+
+  await test('细类/大类前缀行与普通行混排：普通行行为不变', () => {
+    const cfg = compileRules({ pingbifenlei: '饮料\n细类:乳品乳饮' })
+    assertEqual(listfilter(makeItem({ catename: '好单线报-服装-京东', catename_legacy: '好单线报-服饰-京东' }), cfg), true, '普通行不命中时应放行')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-饮料-京东' }), cfg), false, '普通行命中 legacy 时应拦截')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-食品-京东', subcate_names: ['乳品乳饮'] }), cfg), false, '细类行命中时应拦截')
+  })
+
+  await test('限定了 scope 的规则在没有 altTexts 时一律不命中（默认关闭）', () => {
+    const compiled = compileRules({ pingbifenlei: '细类:乳品乳饮' })
+    assertEqual(matchesCompiled(compiled.pingbifenlei, '乳品乳饮', '乳品乳饮'), false, '不传 altTexts 时细类规则不应命中')
+  })
+
+  // v3.541（审查 CT1-1）：scope 行缺字段时归一成 null，**不得**交给 RegExp.test（会被当成字面量
+  // 'null' 匹配）——`细类:.*` / `大类:.+` 这类模式否则会把所有缺 cate_names/subcate_names 的条目全挡。
+  await test('大类/细类规则：字段缺失时必须放行（null 不得被当字面量匹配）', () => {
+    const subCfg = compileRules({ pingbifenlei: '细类:.*' })
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东' }), subCfg), true, '缺 subcate_names 时「细类:.*」必须放行')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东', subcate_names: ['乳品乳饮'] }), subCfg), false, '有 subcate_names 时「细类:.*」应拦截')
+    const cateCfg = compileRules({ pingbifenlei: '大类:.+' })
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品-京东' }), cateCfg), true, '缺 cate_names 时「大类:.+」必须放行')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东', cate_names: ['食品饮料'] }), cateCfg), false, '有 cate_names 时「大类:.+」应拦截')
+  })
+
+  await test('大类/细类规则缺字段：matchesCompiled / checkCategory 直测同样不命中', () => {
+    const compiled = compileRules({ pingbifenlei: '细类:.+' })
+    assertEqual(matchesCompiled(compiled.pingbifenlei, '好单线报-食品饮料-京东', '好单线报-食品饮料-京东', { cate: '食品饮料', subcate: '' }), false, 'subcate 为空串（归一成 null）时细类行必须不命中')
+    assertEqual(matchesCompiled(compiled.pingbifenlei, '好单线报-食品饮料-京东', '好单线报-食品饮料-京东', { cate: '食品饮料', subcate: '乳品乳饮' }), true, 'subcate 有值时应命中')
+    assertEqual(checkCategory(makeItem({ catename: '好单线报-食品饮料-京东' }), compiled.pingbifenlei), true, 'checkCategory 缺 subcate_names 时必须放行')
+    assertEqual(checkCategory(makeItem({ catename: '好单线报-食品饮料-京东', subcate_names: ['乳品乳饮'] }), compiled.pingbifenlei), false, 'checkCategory 有 subcate_names 时应拦截')
+    const cateCompiled = compileRules({ pingbifenlei: '大类:.*' })
+    assertEqual(matchesCompiled(cateCompiled.pingbifenlei, '好单线报-食品-京东', '好单线报-食品-京东', { cate: '', subcate: '' }), false, 'cate 为空串（归一成 null）时大类行必须不命中')
+    assertEqual(checkCategory(makeItem({ catename: '好单线报-食品-京东' }), cateCompiled.pingbifenlei), true, 'checkCategory 缺 cate_names 时必须放行')
+    assertEqual(checkCategory(makeItem({ catename: '好单线报-食品饮料-京东', cate_names: ['食品饮料'] }), cateCompiled.pingbifenlei), false, 'checkCategory 有 cate_names 时应拦截')
+  })
+
+  // v3.541（审查 CT1-2）：pingbitime 的「分类###天数」分类限定与 pingbifenlei 同口径走 legacy，
+  // 且判定（checkTimeCompiled）与诊断（timeMatchedRule）同源——否则 reason.rule 退化为空串。
+  await test('分类换代：pingbitime 的「分类###天数」分类限定走 legacy（判定与诊断同源）', () => {
+    const cfg = compileRules({ pingbitime: '果蔬###30' })
+    const item = makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-果蔬-京东', louzhuregtime: daysAgo(3) })
+    assertEqual(listfilter(item, cfg), false, 'legacy=果蔬 时「果蔬###30」应拦截（3 天 < 30）')
+    const explained = explainFilter(item, cfg)
+    assertEqual(explained.passed, false, '解释结果应同样拦截')
+    assertEqual(explained.reason.stage, 'time', 'reason.stage 应等于 time')
+    assertEqual(explained.reason.rule, '果蔬###30', 'reason.rule 应回落到配置原文，不得因诊断走新串而退化为空串')
+  })
+
+  await test('分类换代：pingbitime 分类限定按 legacy 判定，不再按新串误挡', () => {
+    const cfg = compileRules({ pingbitime: '食品饮料###30' })
+    const item = makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-食品-京东', louzhuregtime: daysAgo(3) })
+    assertEqual(listfilter(item, cfg), true, 'legacy=食品 时「食品饮料###30」不得按新串挡住')
+    assertEqual(checkRegisterTime(item, cfg.pingbitime), true, 'checkRegisterTime 与 listfilter 同口径放行')
+  })
+
+  await test('分类换代：pingbitime 无 catename_legacy 时分类限定回落 catename', () => {
+    const cfg = compileRules({ pingbitime: '饮料###7' })
+    assertEqual(listfilter(makeItem({ catename: '好单线报-饮料-京东', louzhuregtime: daysAgo(3) }), cfg), false, '旧源无 legacy 时按 catename 拦截')
+    assertEqual(listfilter(makeItem({ catename: '好单线报-饮料-京东', catename_legacy: '', louzhuregtime: daysAgo(3) }), cfg), false, 'legacy 空串应回落 catename 并拦截')
+  })
+
   // ==================== 3. 楼主过滤 ====================
   console.log('\n📂 3. 楼主过滤')
 
@@ -7024,6 +7139,57 @@ console.log('========================================\n');
     assertEqual(v3.simpleSourceCompiles(lines.join('\n'), 'pingbibiaoti'), true, '可切块的多行规则必须判可编译')
     const delta = v3.userRegexCacheSize() - before
     assertEqual(delta, 2, `>600 分支必须只编 2 块（整段 0 次），实际新增缓存 ${delta} 条`)
+  })
+
+  // CT1-3：生产控制台（scripts/console.js 的 runtimeFilterDeps）与 qinglong facade 只按名注入
+  // hasNestedQuantifier / compileRules / _normalizeReInput / simpleSourceCompiles 四个成员，**没有**
+  // splitCategoryScopedLines。v3.540 用 `typeof engine.splitCategoryScopedLines === 'function'` 判前缀行，
+  // 在该形状下恒假 ⇒ 前缀行按简单正则计数、闸门 4 期望 re 而 compileRules 实际产出 multi ⇒ 保存 400
+  // compile_mismatch，读面同一函数把合法覆盖文件判 corrupt。既有用例注入的是全量引擎（带该方法），
+  // 这条路径被掩盖。本用例按生产注入形状锁定「随引擎能力解耦的本地同义识别」。
+  await test('CT1-3: console 同形 deps（无 splitCategoryScopedLines）下 大类:/细类: 配置可保存且读回不判 corrupt', () => {
+    const fs = require('fs')
+    const os = require('os')
+    const FilterStore = require('./xbk_filter_store.js')
+    const v3 = require('./xbk_function_v3.js')
+    // 与 scripts/console.js:2273-2286、qinglong/xbk_push.js:101-108 逐成员同形。
+    const consoleShapedDeps = {
+      RuleEngine: {
+        hasNestedQuantifier,
+        compileRules,
+        _normalizeReInput,
+        simpleSourceCompiles: v3.simpleSourceCompiles
+      },
+      compileUserRegex,
+      re2Available: true,
+      isRe2Available: () => true
+    }
+    assertEqual(typeof consoleShapedDeps.RuleEngine.splitCategoryScopedLines, 'undefined',
+      '本用例必须走「引擎无 splitCategoryScopedLines」的回落分支（否则测的仍是全量引擎的旧路径）')
+    const filter = { pingbifenlei: '饮料\n细类:乳品乳饮\n大类:食品饮料', pingbitime: '3' }
+    const result = FilterStore.validateFilterRules({ schema: FilterStore.FILTER_RULES_SCHEMA, revision: 1, filter }, consoleShapedDeps)
+    assertEqual(result.ok, true, `前缀行配置必须通过保存校验（实际 ${JSON.stringify(result.errors)}）`)
+    // 无前缀行仍按简单正则（期望 re）：回落实现不得把普通配置误判成 multi。
+    const plainFilter = { pingbifenlei: '饮料|咖啡', pingbitime: '3' }
+    const plain = FilterStore.validateFilterRules({ schema: FilterStore.FILTER_RULES_SCHEMA, revision: 1, filter: plainFilter }, consoleShapedDeps)
+    assertEqual(plain.ok, true, `无前缀行配置必须仍按简单正则通过（实际 ${JSON.stringify(plain.errors)}）`)
+    // 读面：与 console loadCurrentFilter 同形（loadFilterRules + 同 deps + persistLastGood:false）——
+    // 读的是落盘文件，必须不被 deepValidationError 判 corrupt。
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-ct1-3-'))
+    try {
+      const file = path.join(dir, 'filter-rules.json')
+      fs.writeFileSync(file, JSON.stringify({ schema: FilterStore.FILTER_RULES_SCHEMA, revision: 2, filter }))
+      fs.chmodSync(file, 0o600)
+      const loaded = FilterStore.loadFilterRules({ cacheDir: dir, defaults: {}, keyword: {}, persistLastGood: false, deps: consoleShapedDeps })
+      assertEqual(loaded.source, 'override', `合法前缀文件不得判 corrupt（实际 source=${loaded.source}${loaded.warning ? '，' + loaded.warning : ''}）`)
+      assertEqual(loaded.degraded, false, '合法前缀文件读回不得降级')
+      assertEqual(loaded.filter.pingbifenlei, filter.pingbifenlei, '读回的 pingbifenlei 必须与写入逐字一致')
+    } finally {
+      // 非递归清理：本文件有「递归删除只允许收敛到 removeDirInRoot」的源码门禁，新增 recursive:true
+      // 会让那条断言变红；临时目录里只有本用例写的一个文件。
+      for (const name of fs.readdirSync(dir)) fs.rmSync(path.join(dir, name), { force: true })
+      fs.rmdirSync(dir)
+    }
   })
 
   // ==================== 94. 死代码检测(可达性) ====================
