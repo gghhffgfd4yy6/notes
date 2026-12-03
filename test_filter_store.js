@@ -517,6 +517,15 @@ test('pingbifenlei 不允许 ### 多行语法', () => {
   expectError(validateFilterRules({ revision: 0, filter: { pingbifenlei: 'a###b' } }, deps), 'pingbifenlei', 'multiline_not_supported', 'pingbifenlei ###')
 })
 
+test('pingbifenlei 的 大类:/细类: 前缀行按 multi 编译并通过闸门 4（v3.540）', () => {
+  const value = '饮料\n细类:乳品乳饮\n大类:食品饮料'
+  const result = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, deps)
+  assert.strictEqual(result.ok, true, `前缀行配置应通过校验，实际 ${JSON.stringify(result.errors)}`)
+  const compiled = deps.RuleEngine.compileRules({ pingbifenlei: value })
+  assert.strictEqual(compiled.pingbifenlei._type, 'multi', '前缀行应编译为 multi')
+  assert.deepStrictEqual(compiled.pingbifenlei.rules.map(rule => rule.scope), ['category', 'subcate', 'cate'], '规则 scope 应与行顺序对应')
+})
+
 test('pingbitime 天数必须是合法有限数', () => {
   expectError(validateFilterRules({ revision: 0, filter: { pingbitime: 'abc' } }, deps), 'pingbitime', 'invalid_number', 'abc')
   expectError(validateFilterRules({ revision: 0, filter: { pingbitime: '-1' } }, deps), 'pingbitime', 'invalid_number', '负数')

@@ -87,14 +87,36 @@ function createFilterEngine ({ Utils, RuleEngine, FILTER_FIELDS, compileUserRege
     return this._passIfMissing(group, 'louzhuregtime', compiled, (c, g) => RuleEngine.checkTimeCompiled(c, g), ['time', 'timeMulti'])
   },
 
+  /** 分类匹配文本（v3.540）：优先 catename_legacy（源站 2026-12-03 换代前的旧三段串，
+   *  官方脚本口径），字段缺失/空串/非字符串时回落 catename（新串）。旧源（无该字段）行为不变。
+   *  展示与推送标题仍用 catename —— 本函数只服务于规则判定。 */
+  _categoryMatchText (group) {
+    const legacy = Utils.safeGet(group, 'catename_legacy')
+    if (typeof legacy === 'string' && legacy !== '') return legacy
+    return Utils.safeGet(group, 'catename')
+  },
+
+  /** 分类判定用的大类/细类文本（v3.540）：只给「大类:」「细类:」前缀行用；
+   *  缺字段/非数组/元素非字符串一律归一为空串（对应行不命中），默认配置不受影响。 */
+  _categoryAltTexts (group) {
+    const joinNames = (value) => {
+      if (!Array.isArray(value)) return ''
+      const parts = []
+      for (const name of value) if (typeof name === 'string' && name !== '') parts.push(name)
+      return parts.join(' ')
+    }
+    return { cate: joinNames(Utils.safeGet(group, 'cate_names')), subcate: joinNames(Utils.safeGet(group, 'subcate_names')) }
+  },
+
   /** 分类屏蔽（使用编译后的规则）
    *  参数形状：compiled = compileRules().pingbifenlei（_type 're'/'multi'），null/缺失 → 放行 */
   checkCategory (group, compiled) {
     return this._passIfMissing(group, 'catename', compiled, (c, g) => {
-      const catename = Utils.safeGet(g, 'catename')
-      // multi 型规则按行内「分类###值」匹配：分类判定与值判定都基于本条 catename，
+      const catename = this._categoryMatchText(g)
+      // multi 型规则按行内「分类###值」匹配：分类判定与值判定都基于同一条分类文本，
       // 传入 null 会导致带分类限制的多行规则永不命中，分类屏蔽失效（P3 修复）。
-      return RuleEngine.matchesCompiled(c, catename, catename)
+      // v3.540：旧串优先；「大类:」「细类:」行由 altTexts 提供各自的文本。
+      return RuleEngine.matchesCompiled(c, catename, catename, this._categoryAltTexts(g))
     }, ['re', 'multi'])
   },
 
@@ -172,12 +194,12 @@ function createFilterEngine ({ Utils, RuleEngine, FILTER_FIELDS, compileUserRege
      *  null（sourceOf 会回落到配置原文，与重构前逐字一致）。
      *  字段缺失（undefined/null/空串）与 matchesCompiled 同口径：不参与匹配、直接不命中
      *  （空串即使规则是 .* 也不命中）。 */
-    const matchOnce = (compiled, value, catename) => {
+    const matchOnce = (compiled, value, catename, altTexts) => {
       if (!compiled || value === undefined || value === null || value === '') return { hit: false, rule: null }
       // v3.535（W4）：简单模式（_type 're'）直接交给 matchesCompiled —— 它 blocks 优先、命中即短路，
       // 所以诊断**不需要**单条整段正则，也**不做懒编译**（切块产物的 compiled.re 恒为 null；为诊断再
       // new 一条 4k 分支的整段 RE2 只会白占原生内存，且 explainFilter 是每轮热路径）。
-      if (compiled._type !== 'multi') return { hit: RuleEngine.matchesCompiled(compiled, value, catename), rule: null }
+      if (compiled._type !== 'multi') return { hit: RuleEngine.matchesCompiled(compiled, value, catename, altTexts), rule: null }
       // C9-007：正文整次扫描只归一化一次——逐条谓词里再归一化等于「规则数 × 文本长度」的白扫
       // （归一化是纯函数，同一输入结果恒定）；分类名的归一化由 _firstMatchingRule 做一次。
       const text = RuleEngine._normalizeMatchText(value)
@@ -185,7 +207,14 @@ function createFilterEngine ({ Utils, RuleEngine, FILTER_FIELDS, compileUserRege
       // 直接交给 .test 会把 null 当字面量 'null' 去匹配（值侧模式 /null/、/.*/ 一命中，
       // 判定就从「放行」翻成「拦截」，方向是本项目最忌的少推）。
       if (text === null) return { hit: false, rule: null }
-      const rule = RuleEngine._firstMatchingRule(compiled.rules, catename, r => RuleEngine._safeTestText(r.val, text))
+      // v3.540：限定了 scope 的行改吃大类/细类文本（只 pingbifenlei 会传 altTexts）。
+      const cateText = altTexts && typeof altTexts === 'object' ? RuleEngine._normalizeMatchText(altTexts.cate) : null
+      const subText = altTexts && typeof altTexts === 'object' ? RuleEngine._normalizeMatchText(altTexts.subcate) : null
+      const rule = RuleEngine._firstMatchingRule(compiled.rules, catename, r => {
+        if (r && r.scope === 'cate') return RuleEngine._safeTestText(r.val, cateText)
+        if (r && r.scope === 'subcate') return RuleEngine._safeTestText(r.val, subText)
+        return RuleEngine._safeTestText(r.val, text)
+      })
       return { hit: rule !== null, rule }
     }
     const timeMatchedRule = (compiled, group) => {
@@ -193,7 +222,7 @@ function createFilterEngine ({ Utils, RuleEngine, FILTER_FIELDS, compileUserRege
       const ms = Utils.parseTime(Utils.safeGet(group, 'louzhuregtime'))
       if (ms === null) return null
       const days = Utils.daysFrom(ms)
-      return RuleEngine._firstMatchingRule(compiled.rules, Utils.safeGet(group, 'catename'), rule => days < rule.value)
+      return RuleEngine._firstMatchingRule(compiled.rules, this._categoryMatchText(group), rule => days < rule.value)
     }
 
     const regTime = Utils.safeGet(group, 'louzhuregtime')
@@ -202,8 +231,9 @@ function createFilterEngine ({ Utils, RuleEngine, FILTER_FIELDS, compileUserRege
       return blocked(reason('time', 'block', 'pingbitime', { matchedRule: timeMatchedRule(timeRule, group) }))
     }
 
-    const category = Utils.safeGet(group, 'catename')
-    const categoryMatch = matchOnce(cfg.pingbifenlei, category, category)
+    const category = this._categoryMatchText(group)
+    const categoryAlts = this._categoryAltTexts(group)
+    const categoryMatch = matchOnce(cfg.pingbifenlei, category, category, categoryAlts)
     if (categoryMatch.hit) {
       return blocked(reason('category', 'block', 'pingbifenlei', { matchedRule: categoryMatch.rule }))
     }

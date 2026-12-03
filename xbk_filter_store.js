@@ -1278,6 +1278,21 @@ function validateFilterRules (input, deps, options) {
         addError(errors, field, 'invalid_number', `pingbitime 的天数必须是 0..${PINGBITIME_MAX_DAYS} 的整数`)
         continue
       }
+      // v3.540：分类屏蔽的行级限定词（`大类:` / `细类:`）会让 compileRules 产出 multi 规则，
+      // 这里必须同源计数（前缀解析复用 RuleEngine.splitCategoryScopedLines，避免两份前缀定义漂移），
+      // 否则闸门 4 会把合法配置判成「应为 re，实际 multi」而拒绝保存。
+      const scoped = field === 'pingbifenlei' && typeof engine.splitCategoryScopedLines === 'function'
+        ? engine.splitCategoryScopedLines(value)
+        : null
+      if (scoped) {
+        let count = 0
+        for (const { line } of scoped) {
+          ruleLines.push({ field, cat: null, val: line })
+          count++
+        }
+        multilineCount.set(field, count)
+        continue
+      }
       simpleRules.push({ field, val })
     }
   }
@@ -1363,7 +1378,9 @@ function validateFilterRules (input, deps, options) {
   }
   for (const field of FILTER_RULE_FIELDS) {
     if (!hasOwn(filter, field) || filter[field] === '') continue
-    const multi = filter[field].includes('###')
+    // v3.540：多行形态以闸门 2 的计数结果为准——`###` 与分类屏蔽的 `大类:`/`细类:` 前缀行
+    // 都编译成 multi，其余字段仍是简单正则。用值里有没有 ### 判断会把前缀行误判成 re。
+    const multi = multilineCount.has(field)
     const expectedType = field === 'pingbitime'
       ? (multi ? 'timeMulti' : 'time')
       : (multi ? 'multi' : 're')
@@ -1387,7 +1404,7 @@ function validateFilterRules (input, deps, options) {
   const wideMatch = []
   for (const field of FILTER_RULE_FIELDS) {
     if (field === 'pingbitime' || !hasOwn(filter, field) || filter[field] === '') continue
-    if (!filter[field].includes('###')) {
+    if (!multilineCount.has(field)) {
       if (WIDE_MATCH_VALUES.has(filter[field].trim())) wideMatch.push(field)
       continue
     }
