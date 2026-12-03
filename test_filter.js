@@ -7141,6 +7141,57 @@ console.log('========================================\n');
     assertEqual(delta, 2, `>600 分支必须只编 2 块（整段 0 次），实际新增缓存 ${delta} 条`)
   })
 
+  // CT1-3：生产控制台（scripts/console.js 的 runtimeFilterDeps）与 qinglong facade 只按名注入
+  // hasNestedQuantifier / compileRules / _normalizeReInput / simpleSourceCompiles 四个成员，**没有**
+  // splitCategoryScopedLines。v3.540 用 `typeof engine.splitCategoryScopedLines === 'function'` 判前缀行，
+  // 在该形状下恒假 ⇒ 前缀行按简单正则计数、闸门 4 期望 re 而 compileRules 实际产出 multi ⇒ 保存 400
+  // compile_mismatch，读面同一函数把合法覆盖文件判 corrupt。既有用例注入的是全量引擎（带该方法），
+  // 这条路径被掩盖。本用例按生产注入形状锁定「随引擎能力解耦的本地同义识别」。
+  await test('CT1-3: console 同形 deps（无 splitCategoryScopedLines）下 大类:/细类: 配置可保存且读回不判 corrupt', () => {
+    const fs = require('fs')
+    const os = require('os')
+    const FilterStore = require('./xbk_filter_store.js')
+    const v3 = require('./xbk_function_v3.js')
+    // 与 scripts/console.js:2273-2286、qinglong/xbk_push.js:101-108 逐成员同形。
+    const consoleShapedDeps = {
+      RuleEngine: {
+        hasNestedQuantifier,
+        compileRules,
+        _normalizeReInput,
+        simpleSourceCompiles: v3.simpleSourceCompiles
+      },
+      compileUserRegex,
+      re2Available: true,
+      isRe2Available: () => true
+    }
+    assertEqual(typeof consoleShapedDeps.RuleEngine.splitCategoryScopedLines, 'undefined',
+      '本用例必须走「引擎无 splitCategoryScopedLines」的回落分支（否则测的仍是全量引擎的旧路径）')
+    const filter = { pingbifenlei: '饮料\n细类:乳品乳饮\n大类:食品饮料', pingbitime: '3' }
+    const result = FilterStore.validateFilterRules({ schema: FilterStore.FILTER_RULES_SCHEMA, revision: 1, filter }, consoleShapedDeps)
+    assertEqual(result.ok, true, `前缀行配置必须通过保存校验（实际 ${JSON.stringify(result.errors)}）`)
+    // 无前缀行仍按简单正则（期望 re）：回落实现不得把普通配置误判成 multi。
+    const plainFilter = { pingbifenlei: '饮料|咖啡', pingbitime: '3' }
+    const plain = FilterStore.validateFilterRules({ schema: FilterStore.FILTER_RULES_SCHEMA, revision: 1, filter: plainFilter }, consoleShapedDeps)
+    assertEqual(plain.ok, true, `无前缀行配置必须仍按简单正则通过（实际 ${JSON.stringify(plain.errors)}）`)
+    // 读面：与 console loadCurrentFilter 同形（loadFilterRules + 同 deps + persistLastGood:false）——
+    // 读的是落盘文件，必须不被 deepValidationError 判 corrupt。
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-ct1-3-'))
+    try {
+      const file = path.join(dir, 'filter-rules.json')
+      fs.writeFileSync(file, JSON.stringify({ schema: FilterStore.FILTER_RULES_SCHEMA, revision: 2, filter }))
+      fs.chmodSync(file, 0o600)
+      const loaded = FilterStore.loadFilterRules({ cacheDir: dir, defaults: {}, keyword: {}, persistLastGood: false, deps: consoleShapedDeps })
+      assertEqual(loaded.source, 'override', `合法前缀文件不得判 corrupt（实际 source=${loaded.source}${loaded.warning ? '，' + loaded.warning : ''}）`)
+      assertEqual(loaded.degraded, false, '合法前缀文件读回不得降级')
+      assertEqual(loaded.filter.pingbifenlei, filter.pingbifenlei, '读回的 pingbifenlei 必须与写入逐字一致')
+    } finally {
+      // 非递归清理：本文件有「递归删除只允许收敛到 removeDirInRoot」的源码门禁，新增 recursive:true
+      // 会让那条断言变红；临时目录里只有本用例写的一个文件。
+      for (const name of fs.readdirSync(dir)) fs.rmSync(path.join(dir, name), { force: true })
+      fs.rmdirSync(dir)
+    }
+  })
+
   // ==================== 94. 死代码检测(可达性) ====================
   console.log('\n📂 94. 死代码检测')
 

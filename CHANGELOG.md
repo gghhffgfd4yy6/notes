@@ -2923,3 +2923,14 @@ push.json 拉取改条件请求（g1）：内容未修改（304）的轮次整�
 - **反向验证**：逐处去掉 null 守卫——只去 `xbk_filter.matchOnce` 的两处 ⇒ ①变红（963/964，期望 true 实际 false）；只去 `xbk_rules.matchesCompiled` 的 `cate` 分支、或只去 `subcate` 分支 ⇒ ②变红（各 963/964，期望 false 实际 true）；四处同时去掉 ⇒ ①②变红（962/964）。判定/诊断侧：只把判定改回 `catename`（去掉第 3 参）⇒ ③④变红（962/964）；只把诊断 `timeMatchedRule` 改回 `catename` ⇒ ③ 的 `reason.rule` 变红（期望 `果蔬###30` 实际 `""`，963/964）；全部还原后 964/964。
 - **门禁**：`npx standard` 0 错误；`node check-version.js` 绿（v3.541 文件头 / CHANGELOG / `package.json` / `package-lock.json` 两处一致）；`test_rules`、`test_rules_extended`、`test_filter_store`、`test_utils_pure` 全绿。
 - **回退方法**：`checkTimeCompiled` 去掉第 3 参与 `_categoryMatchText` 传参即回「时间规则按 catename」；null 守卫删掉即回 v3.540 行为（不建议——那正是本次修的缺陷）。
+
+## v3.542
+
+修 r1 审查的唯一 must_fix（CT1-3，承接 v3.540/v3.541 分类换代）：`大类:` / `细类:` 前缀行的**保存与读回**不再依赖注入引擎是否带 `splitCategoryScopedLines`，控制台不再 400、合法覆盖文件不再判 corrupt。核心判定口径（catename_legacy 优先回落 catename）未动；生产配置 rev445 无前缀行，上线零判定变化。
+
+- **问题与取证**：生产控制台 `runtimeFilterDeps`（`scripts/console.js`）与 qinglong facade（`qinglong/xbk_push.js`）只按名注入 `hasNestedQuantifier` / `compileRules` / `_normalizeReInput` / `simpleSourceCompiles` 四个成员，没有 `splitCategoryScopedLines`。v3.540 闸门 2 用 `typeof engine.splitCategoryScopedLines === 'function'` 判前缀行，该形状下恒假 ⇒ 前缀行落进 `simpleRules`、`multilineCount` 不记 ⇒ 闸门 4 期望 `re`，而 `compileRules`（真引擎绑定，已支持前缀）实际产出 `multi` ⇒ 保存返回 400 `compile_mismatch`「编译结果应为 re，实际 multi」；读面 `deepValidationError` 走同一函数，把合法前缀文件判 `corrupt`。两条独立复现（审查员 A 用 console 同形 deps、审查员 C 的脚本）一致。
+- **修法（`xbk_filter_store.js`，未改 `scripts/console*.js`）**：新增本地同义实现 `splitCategoryScopedLinesLocal`，引擎带该方法时仍复用引擎（前缀定义单一来源），缺该方法时回落本地实现——按 `LINE_SPLIT_RE` 切行 → trim → 剥 `细类:`/`大类:` 前缀 → 剥后再 trim，空行与「只剩前缀」的行同样丢弃，只有出现过前缀行才返回数组，计数与 `RuleEngine.splitCategoryScopedLines` 逐条一致。闸门 4 的期望形态仍以闸门 2 的计数为准（有前缀行 ⇒ `multi`；无前缀行 ⇒ `re` / `time`，保持原行为），读面与写面因此同源。
+- **测试（`TZ=UTC`）**：`test_filter.js` 964 → 965（+1）。新用例按 console 同形 deps（只含上述四个成员，并断言 `typeof RuleEngine.splitCategoryScopedLines === 'undefined'` 以确保真的走回落分支）验证：含 `大类:`/`细类:` 的配置 `validateFilterRules` 返回 `ok:true`；无前缀配置仍按简单正则通过；落盘后 `loadFilterRules`（与 `loadCurrentFilter` 同形：同 deps + `persistLastGood:false`）读回 `source:'override'`、`degraded:false`、正文逐字一致。既有用例注入全量引擎，掩盖的正是这条路径。
+- **反向验证（真实跑出）**：把闸门 2 的前缀识别改回 v3.540 的 `typeof engine.splitCategoryScopedLines === 'function'` 探测 ⇒ `test_filter.js` 964/965，唯一变红的是新用例「CT1-3: console 同形 deps…」，首条断言报 `compile_mismatch`（应为 re，实际 multi）；用同形 deps 的独立复现脚本同时得到 `validate ok:false` 与 `load source:'corrupt'`。还原后 965/965。`test_filter_store.js` 128/128 不受影响（它注入的是带该方法的全量引擎，故一直掩盖此缺陷）。
+- **门禁**：`npx standard` 0 错误；`node check-version.js` 绿（v3.542 文件头 / 本文件 / `package.json` / `package-lock.json` 顶层与 `packages[""]`）；`test_filter` 965/965、`test_filter_store` 128/128。
+- **回退方法**：`splitCategoryScopedLines(engine, value)` 改回只用 `engine.splitCategoryScopedLines` 即回到 v3.541 行为（不建议——那正是本次修的缺陷）。

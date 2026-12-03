@@ -957,6 +957,43 @@ const CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
 // 行分隔口径必须与运行期 RuleEngine._splitLines / validateConfig 完全一致（含 <br> 与单独 \r）。
 const LINE_SPLIT_RE = /<br\s*\/?>|\r\n|\r|\n/
 
+// v3.542（CT1-3）：分类屏蔽 `大类:` / `细类:` 前缀行的识别必须与**引擎能力解耦**。
+// 生产控制台（scripts/console.js 的 runtimeFilterDeps）与 qinglong facade 只按名注入
+// hasNestedQuantifier / compileRules / _normalizeReInput / simpleSourceCompiles 四个成员，
+// 没有 splitCategoryScopedLines ⇒ v3.540 的 `typeof engine.splitCategoryScopedLines === 'function'`
+// 探测在生产恒假：前缀行被当简单正则计入 simpleRules、multilineCount 不记 ⇒ 闸门 4 期望 re、
+// compileRules（真引擎，已支持前缀）实际产出 multi ⇒ 保存 400 compile_mismatch；读面
+// deepValidationError 走同一函数，合法覆盖文件被判 corrupt。故引擎带该方法时仍复用它
+// （前缀定义单一来源），缺该方法时用下面这份同义实现，绝不要求注入方多传成员。
+// 语义逐条对齐 RuleEngine.splitCategoryScopedLines：按 LINE_SPLIT_RE 切行 → trim → 剥前缀
+// （`细类:` 优先，与引擎的 if/else 顺序一致）→ 剥后再 trim，空行与「只剩前缀」的行都丢弃；
+// 只有出现过前缀行才返回数组，否则返回 null（无前缀 ⇒ 走原简单/切块路径，行为逐字不变）。
+const CATEGORY_SCOPE_PREFIX_RE = /^(大类|细类):/
+function splitCategoryScopedLinesLocal (value) {
+  const lines = String(value).split(LINE_SPLIT_RE)
+  const out = []
+  let scoped = false
+  for (const raw of lines) {
+    const text = raw.trim()
+    if (!text) continue
+    let line = text
+    let scope = 'category'
+    const m = CATEGORY_SCOPE_PREFIX_RE.exec(text)
+    if (m) {
+      scope = m[1] === '细类' ? 'subcate' : 'cate'
+      scoped = true
+      line = text.slice(m[0].length).trim()
+    }
+    if (line) out.push({ line, scope })
+  }
+  return scoped ? out : null
+}
+
+function splitCategoryScopedLines (engine, value) {
+  if (engine && typeof engine.splitCategoryScopedLines === 'function') return engine.splitCategoryScopedLines(value)
+  return splitCategoryScopedLinesLocal(value)
+}
+
 // v3.391：保存时按行去重（大小写不敏感，保留首次出现的写法与顺序）。
 // 用户习惯整段粘贴关键词列表——重复项不改变判定结果，却会让规则文件膨胀、编译与 ReDoS 扫描
 // 白扫一遍，也让人看不出到底有多少条在真正生效。空行一并丢弃（运行期本来就忽略空行）。
@@ -1279,11 +1316,10 @@ function validateFilterRules (input, deps, options) {
         continue
       }
       // v3.540：分类屏蔽的行级限定词（`大类:` / `细类:`）会让 compileRules 产出 multi 规则，
-      // 这里必须同源计数（前缀解析复用 RuleEngine.splitCategoryScopedLines，避免两份前缀定义漂移），
+      // 这里必须同源计数；v3.542 起引擎缺 splitCategoryScopedLines（生产控制台/qinglong 的注入形状）
+      // 时由 splitCategoryScopedLines 内部回落到本地同义实现，不再依赖注入方是否带该方法——
       // 否则闸门 4 会把合法配置判成「应为 re，实际 multi」而拒绝保存。
-      const scoped = field === 'pingbifenlei' && typeof engine.splitCategoryScopedLines === 'function'
-        ? engine.splitCategoryScopedLines(value)
-        : null
+      const scoped = field === 'pingbifenlei' ? splitCategoryScopedLines(engine, value) : null
       if (scoped) {
         let count = 0
         for (const { line } of scoped) {
