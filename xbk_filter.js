@@ -84,7 +84,9 @@ function createFilterEngine ({ Utils, RuleEngine, FILTER_FIELDS, compileUserRege
    *  参数形状：compiled = compileRules().pingbitime（_type 'time'/'timeMulti'），null/缺失 → 放行 */
   checkRegisterTime (group, compiled) {
     // 显式判断缺失：0 时间戳(1970)视为有效，走 checkTimeCompiled 解析（口径统一）
-    return this._passIfMissing(group, 'louzhuregtime', compiled, (c, g) => RuleEngine.checkTimeCompiled(c, g), ['time', 'timeMulti'])
+    // v3.541：分类限定文本与 explainFilter 同源（legacy 优先），否则 `分类###天数` 会判定按新串、
+    // 诊断按旧串，reason.rule 退化为空串。
+    return this._passIfMissing(group, 'louzhuregtime', compiled, (c, g) => RuleEngine.checkTimeCompiled(c, g, this._categoryMatchText(g)), ['time', 'timeMulti'])
   },
 
   /** 分类匹配文本（v3.540）：优先 catename_legacy（源站 2026-12-03 换代前的旧三段串，
@@ -210,9 +212,11 @@ function createFilterEngine ({ Utils, RuleEngine, FILTER_FIELDS, compileUserRege
       // v3.540：限定了 scope 的行改吃大类/细类文本（只 pingbifenlei 会传 altTexts）。
       const cateText = altTexts && typeof altTexts === 'object' ? RuleEngine._normalizeMatchText(altTexts.cate) : null
       const subText = altTexts && typeof altTexts === 'object' ? RuleEngine._normalizeMatchText(altTexts.subcate) : null
+      // v3.541：与 matchesCompiled 同口径——缺字段归一成 null ⇒ 该行不命中。直接交给 .test 会
+      // 把 null 当字面量 'null' 匹配（`大类:.*` / `细类:.+` 会把无该字段的条目全挡）。
       const rule = RuleEngine._firstMatchingRule(compiled.rules, catename, r => {
-        if (r && r.scope === 'cate') return RuleEngine._safeTestText(r.val, cateText)
-        if (r && r.scope === 'subcate') return RuleEngine._safeTestText(r.val, subText)
+        if (r && r.scope === 'cate') return cateText !== null && RuleEngine._safeTestText(r.val, cateText)
+        if (r && r.scope === 'subcate') return subText !== null && RuleEngine._safeTestText(r.val, subText)
         return RuleEngine._safeTestText(r.val, text)
       })
       return { hit: rule !== null, rule }
@@ -227,11 +231,13 @@ function createFilterEngine ({ Utils, RuleEngine, FILTER_FIELDS, compileUserRege
 
     const regTime = Utils.safeGet(group, 'louzhuregtime')
     const timeRule = cfg.pingbitime
-    if (timeRule && regTime !== undefined && regTime !== null && regTime !== '' && RuleEngine.checkTimeCompiled(timeRule, group)) {
+    // v3.541：分类匹配文本只取一次——时间规则的判定（checkTimeCompiled）、时间规则的诊断
+    // （timeMatchedRule）与下面的分类阶段吃同一份（legacy 优先），不再「判定按新串、诊断按旧串」。
+    const category = this._categoryMatchText(group)
+    if (timeRule && regTime !== undefined && regTime !== null && regTime !== '' && RuleEngine.checkTimeCompiled(timeRule, group, category)) {
       return blocked(reason('time', 'block', 'pingbitime', { matchedRule: timeMatchedRule(timeRule, group) }))
     }
 
-    const category = this._categoryMatchText(group)
     const categoryAlts = this._categoryAltTexts(group)
     const categoryMatch = matchOnce(cfg.pingbifenlei, category, category, categoryAlts)
     if (categoryMatch.hit) {

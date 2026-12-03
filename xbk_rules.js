@@ -735,9 +735,12 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
         // 两个 alt 文本只归一化一次（与 C9-007 同一理由：逐条谓词里重跑是规则数 × 文本长度白扫）。
         const cateText = altTexts && typeof altTexts === 'object' ? this._normalizeMatchText(altTexts.cate) : null
         const subText = altTexts && typeof altTexts === 'object' ? this._normalizeMatchText(altTexts.subcate) : null
+        // v3.541：缺字段归一成 null ⇒ 该行不命中（与 _catMatchesText 同口径）。null 直接交给
+        // RegExp.test 会被 String 化成字面量 'null'，`大类:.*` / `细类:.+` 这类模式就会把所有
+        // 缺 cate_names / subcate_names 的条目全挡（多挡 = 少推，本项目最忌的方向）。
         return this._anyRule(compiled.rules, catename, r => {
-          if (r && r.scope === 'cate') return this._safeTestText(r.val, cateText)
-          if (r && r.scope === 'subcate') return this._safeTestText(r.val, subText)
+          if (r && r.scope === 'cate') return cateText !== null && this._safeTestText(r.val, cateText)
+          if (r && r.scope === 'subcate') return subText !== null && this._safeTestText(r.val, subText)
           return this._safeTestText(r.val, text)
         })
       }
@@ -745,8 +748,12 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
       return false
     },
 
-    /** 编译后的天数规则检查 */
-    checkTimeCompiled (compiled, group) {
+    /** 编译后的天数规则检查
+     *  categoryText（v3.541，可选）：`分类###天数` 行的分类限定文本。不传 ⇒ 旧口径取 `catename`；
+     *  生产两条调用路径（`checkRegisterTime` 与 `explainFilter` 的判定）都显式传
+     *  `FilterEngine._categoryMatchText(group)`（catename_legacy 优先），保证**判定与诊断同源**
+     *  ——diagnose 侧 `timeMatchedRule` 用的正是同一个方法。 */
+    checkTimeCompiled (compiled, group, categoryText) {
       const regTime = Utils.safeGet(group, 'louzhuregtime')
       if (!compiled || !group || regTime === undefined || regTime === null || regTime === '') return null // null = 不拦截；0 时间戳视为有效
       // 脏/无效注册时间（非空但 parseTime 失败，如非法格式）与"缺失"口径一致放行（return null）——
@@ -760,7 +767,9 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
       }
 
       if (compiled._type === 'timeMulti') {
-        return this._anyRule(compiled.rules, Utils.safeGet(group, 'catename'), r => r.value > days)
+        // v3.541：分类限定与 pingbifenlei 同口径（调用方传 legacy 优先文本）；未传时维持旧口径。
+        const catText = categoryText === undefined ? Utils.safeGet(group, 'catename') : categoryText
+        return this._anyRule(compiled.rules, catText, r => r.value > days)
       }
 
       return false
