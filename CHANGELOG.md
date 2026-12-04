@@ -2934,3 +2934,14 @@ push.json 拉取改条件请求（g1）：内容未修改（304）的轮次整�
 - **反向验证（真实跑出）**：把闸门 2 的前缀识别改回 v3.540 的 `typeof engine.splitCategoryScopedLines === 'function'` 探测 ⇒ `test_filter.js` 964/965，唯一变红的是新用例「CT1-3: console 同形 deps…」，首条断言报 `compile_mismatch`（应为 re，实际 multi）；用同形 deps 的独立复现脚本同时得到 `validate ok:false` 与 `load source:'corrupt'`。还原后 965/965。`test_filter_store.js` 128/128 不受影响（它注入的是带该方法的全量引擎，故一直掩盖此缺陷）。
 - **门禁**：`npx standard` 0 错误；`node check-version.js` 绿（v3.542 文件头 / 本文件 / `package.json` / `package-lock.json` 顶层与 `packages[""]`）；`test_filter` 965/965、`test_filter_store` 128/128。
 - **回退方法**：`splitCategoryScopedLines(engine, value)` 改回只用 `engine.splitCategoryScopedLines` 即回到 v3.541 行为（不建议——那正是本次修的缺陷）。
+
+## v3.543
+
+修分类限定词前缀的全角冒号兼容（承接 v3.540-v3.542 行级 `大类:`/`细类:` 能力）：中文输入法默认全角冒号（U+FF1A），用户写 `大类：食品饮料` 保存成功、运行期永不命中，分类屏蔽静默失效（多推）。
+
+- **问题与取证**：`xbk_rules.js` 的 `splitCategoryScopedLines` 只用 `indexOf('大类:')/indexOf('细类:') === 0`（半角）判前缀，`xbk_filter_store.js` 的 `CATEGORY_SCOPE_PREFIX_RE` 也只认半角；全角冒号不匹配 ⇒ 该字段回落简单正则，整行连「大类：」一起编成字面串，永远不可能命中分类文本，且保存与读回均无告警（上游分诊 r3 实测 save ok:true）。中文 IME 默认标点即全角，触发概率非理论。
+- **修法（引擎侧 `xbk_rules.js`）**：新增 `normalizeCategoryScopePrefixColon`——仅当 trim 后行以 `大类：`/`细类：` 开头时，把前缀后的那**一个** U+FF1A 换成半角 `:`，其余文本逐字不变；`splitCategoryScopedLines` 在剥前缀前调用。`细类` 优先顺序、剥后再 trim、空行/只剩前缀行丢弃、无前缀返回 `null` 全部未动；`compileRules` 的 `source` 仍拼半角常量前缀。
+- **修法（store 侧 `xbk_filter_store.js`）**：`CATEGORY_SCOPE_PREFIX_RE` 改为 `/^(大类|细类)[:：]/`，本地回落实现（生产 console/qinglong 同形 deps 走这条）与引擎同一判定面，避免「计数按简单正则、compileRules 产出 multi」的 `compile_mismatch`。
+- **明确不修**：`xbk_filter.js` legacy 判空 trim、`checkCategory` 按 catename 的存在性闸门、重复前缀告警——上游分诊在 9,571 条 legacy 上 0 例，判不修，本次不扩范围。
+- **测试（`TZ=UTC`）**：`test_filter_store.js` 128 → 132（+4）——①全角前缀行保存 ok 且按 `multi` 编译、规则值只剩分类名；②半角+全角混用逐行 scope 正确并真实命中；③行内全角冒号（`饮料：可乐`）不算前缀、仍简单正则且文本逐字保留；④console 同形 deps（引擎无 `splitCategoryScopedLines`）下全角前缀行同样放行、普通行不误判 multi。`test_app_unit.js` +1——引擎直测（全角/半角/trim/无前缀/只剩前缀）+ `compileRules` 产出 multi 且 `matchesCompiled` 真实命中 subcate、不传 altTexts 不命中。
+- **门禁**：`npx standard` 0 错误；`node check-version.js` 绿（v3.543 文件头 / 本文件 / `package.json` / `package-lock.json` 顶层与 `packages[""]`）；`test_filter_store` 132/132、`test_app_unit` 401 通过 / 1 跳过。

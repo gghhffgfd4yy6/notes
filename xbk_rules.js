@@ -22,6 +22,16 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
   // 因此已有配置（含把「细类:」当字面正则用的极端写法）之外的判定面零变化。
   const CATE_LINE_PREFIX = '大类:'
   const SUBCATE_LINE_PREFIX = '细类:'
+  // 中文输入法默认打全角冒号（U+FF1A）：「大类：食品饮料」在下面的半角前缀比较里永不命中，
+  // 整行会被当简单正则编译（含「大类：」字面串 ⇒ 永不命中），分类屏蔽静默失效。
+  // 只归一**行首**前缀后的那一个冒号字符，行内其余冒号与文本逐字不变。
+  const CATEGORY_SCOPE_FULLWIDTH_CATE = '大类：'
+  const CATEGORY_SCOPE_FULLWIDTH_SUBCATE = '细类：'
+  const normalizeCategoryScopePrefixColon = (text) => {
+    if (text.indexOf(CATEGORY_SCOPE_FULLWIDTH_CATE) === 0) return CATE_LINE_PREFIX + text.slice(CATEGORY_SCOPE_FULLWIDTH_CATE.length)
+    if (text.indexOf(CATEGORY_SCOPE_FULLWIDTH_SUBCATE) === 0) return SUBCATE_LINE_PREFIX + text.slice(CATEGORY_SCOPE_FULLWIDTH_SUBCATE.length)
+    return text
+  }
 
   // v3.390：**简单模式（整串一条正则、不含 ###）下换行等价于「或」**。
   // 控制台里「一行一条」是这批字段最自然的写法（分类名/标题/正文/楼主都是单行文本，换行在里面
@@ -363,8 +373,10 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
       const out = []
       let scoped = false
       for (const raw of lines) {
-        const text = String(raw).trim()
+        let text = String(raw).trim()
         if (!text) continue
+        // 全角冒号归一（中文输入法默认）：只改行首前缀后的那一个字符，见常量处的说明。
+        text = normalizeCategoryScopePrefixColon(text)
         let scope = 'category'
         let line = text
         if (text.indexOf(SUBCATE_LINE_PREFIX) === 0) {

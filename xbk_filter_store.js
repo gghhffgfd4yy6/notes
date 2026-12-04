@@ -968,7 +968,9 @@ const LINE_SPLIT_RE = /<br\s*\/?>|\r\n|\r|\n/
 // 语义逐条对齐 RuleEngine.splitCategoryScopedLines：按 LINE_SPLIT_RE 切行 → trim → 剥前缀
 // （`细类:` 优先，与引擎的 if/else 顺序一致）→ 剥后再 trim，空行与「只剩前缀」的行都丢弃；
 // 只有出现过前缀行才返回数组，否则返回 null（无前缀 ⇒ 走原简单/切块路径，行为逐字不变）。
-const CATEGORY_SCOPE_PREFIX_RE = /^(大类|细类):/
+// v3.543：冒号同时接受半角 `:` 与全角 `：`（U+FF1A，中文输入法默认）——与引擎的行首归一同一判定面；
+// 全角行在引擎侧先被归一成半角，这里不认会让「有前缀行」的计数与 compileRules 产出漂移。
+const CATEGORY_SCOPE_PREFIX_RE = /^(大类|细类)[:：]/
 function splitCategoryScopedLinesLocal (value) {
   const lines = String(value).split(LINE_SPLIT_RE)
   const out = []
