@@ -526,6 +526,111 @@ test('pingbifenlei 的 大类:/细类: 前缀行按 multi 编译并通过闸门 
   assert.deepStrictEqual(compiled.pingbifenlei.rules.map(rule => rule.scope), ['category', 'subcate', 'cate'], '规则 scope 应与行顺序对应')
 })
 
+test('pingbifenlei 全角冒号前缀（大类：/细类：）与半角同义：保存通过且按 multi 编译（v3.543）', () => {
+  // 中文输入法默认全角冒号：此前整行被当简单正则（含「大类：」字面串，永不命中），
+  // 保存也「成功」——分类屏蔽静默失效。这里锁定保存闸门 4 与编译形态都按前缀行处理。
+  const value = '饮料\n细类：乳品乳饮\n大类：食品饮料'
+  const result = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, deps)
+  assert.strictEqual(result.ok, true, `全角前缀行配置应通过校验，实际 ${JSON.stringify(result.errors)}`)
+  assert.strictEqual((result.errors || []).some(e => e.code === 'compile_mismatch'), false, '不得出现 compile_mismatch')
+  const compiled = deps.RuleEngine.compileRules({ pingbifenlei: value })
+  assert.strictEqual(compiled.pingbifenlei._type, 'multi', '全角前缀行应编译为 multi')
+  assert.deepStrictEqual(compiled.pingbifenlei.rules.map(rule => rule.scope), ['category', 'subcate', 'cate'], '全角前缀行的 scope 应与行顺序对应')
+  assert.deepStrictEqual(compiled.pingbifenlei.rules.map(rule => rule.val.source), ['饮料', '乳品乳饮', '食品饮料'],
+    '剥前缀后的规则值必须只剩分类名（不得把「细类：」等字面串编进正则）')
+})
+
+test('pingbifenlei 半角+全角前缀混用：逐行识别且命中各自 scope（v3.543）', () => {
+  const value = '大类:食品饮料\n细类：乳品乳饮'
+  const result = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, deps)
+  assert.strictEqual(result.ok, true, `混用前缀行配置应通过校验，实际 ${JSON.stringify(result.errors)}`)
+  const compiled = deps.RuleEngine.compileRules({ pingbifenlei: value })
+  assert.deepStrictEqual(compiled.pingbifenlei.rules.map(rule => rule.scope), ['cate', 'subcate'], '混用时各行 scope 必须各自正确')
+  const rule = compiled.pingbifenlei
+  assert.strictEqual(deps.RuleEngine.matchesCompiled(rule, '任意分类', '', { cate: '食品饮料', subcate: '其他' }), true,
+    '半角大类行应命中 cate 文本')
+  assert.strictEqual(deps.RuleEngine.matchesCompiled(rule, '任意分类', '', { cate: '其他', subcate: '乳品乳饮' }), true,
+    '全角细类行应命中 subcate 文本')
+  assert.strictEqual(deps.RuleEngine.matchesCompiled(rule, '任意分类', '', { cate: '其他', subcate: '其他' }), false,
+    '两类文本都不匹配时不得命中')
+})
+
+test('pingbifenlei 行内全角冒号不算前缀：无前缀行仍是简单正则、文本逐字保留（v3.543）', () => {
+  // 归一化只作用于**行首**的「大类/细类 + 冒号」；「饮料：可乐」这类行必须维持原简单正则路径。
+  const value = '饮料：可乐'
+  const result = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, deps)
+  assert.strictEqual(result.ok, true, `含全角冒号的普通行应通过校验，实际 ${JSON.stringify(result.errors)}`)
+  const compiled = deps.RuleEngine.compileRules({ pingbifenlei: value })
+  assert.strictEqual(compiled.pingbifenlei._type, 're', '无前缀行不得被误判成前缀行/multi')
+  assert.strictEqual(compiled.pingbifenlei.source, value, '无前缀行的正则文本必须逐字保留（不得归一化行内冒号）')
+  assert.strictEqual(deps.RuleEngine.matchesCompiled(compiled.pingbifenlei, '饮料：可乐', ''), true, '原文本仍应命中')
+})
+
+test('pingbifenlei 全角前缀行在 console 同形 deps（引擎无 splitCategoryScopedLines）下同样放行（v3.543）', () => {
+  // 生产控制台/qinglong 只按名注入 4 个成员 ⇒ `splitCategoryScopedLines` 走 store 的本地回落实现。
+  // 两份实现必须同义：本地实现不认全角冒号时，闸门 2 会按简单正则计数、闸门 4 的 compileRules 却产出
+  // multi ⇒ 合法配置被判 compile_mismatch（保存 400）。
+  const localDeps = {
+    ...deps,
+    RuleEngine: {
+      hasNestedQuantifier: deps.RuleEngine.hasNestedQuantifier.bind(deps.RuleEngine),
+      compileRules: deps.RuleEngine.compileRules.bind(deps.RuleEngine),
+      _normalizeReInput: deps.RuleEngine._normalizeReInput.bind(deps.RuleEngine),
+      simpleSourceCompiles: deps.RuleEngine.simpleSourceCompiles.bind(deps.RuleEngine)
+    }
+  }
+  assert.strictEqual(typeof localDeps.RuleEngine.splitCategoryScopedLines, 'undefined',
+    '前置：本用例必须走 store 的本地回落实现')
+  const value = '饮料\n细类：乳品乳饮\n大类：食品饮料'
+  const result = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, localDeps)
+  assert.strictEqual(result.ok, true, `回落实现下全角前缀行必须通过校验，实际 ${JSON.stringify(result.errors)}`)
+  const plain = validateFilterRules({ revision: 0, filter: { pingbifenlei: '饮料|咖啡' } }, localDeps)
+  assert.strictEqual(plain.ok, true, '回落实现不得把无前缀行误判成 multi')
+  // 行内全角冒号在回落实现里同样不得触发 multi（与引擎侧同一判定面）
+  const inline = validateFilterRules({ revision: 0, filter: { pingbifenlei: '饮料：可乐' } }, localDeps)
+  assert.strictEqual(inline.ok, true, `无前缀的全角冒号行仍按简单正则放行，实际 ${JSON.stringify(inline.errors)}`)
+  // 编译形态：本用例声称锁的是「store 计数按简单正则、compileRules 产出 multi ⇒ compile_mismatch」，
+  // 但只断言保存 ok 时，引擎与 store 一起退回不认全角（= v3.542 的真实状态）仍然恒绿。这里钉住真
+  // 引擎的产出：3 行 ⇒ multi 的 3 条子规则，与闸门 2 的计数同形。
+  const c = deps.RuleEngine.compileRules({ pingbifenlei: value }).pingbifenlei
+  assert.strictEqual(c._type, 'multi', '全角前缀行必须真的编成 multi（否则保存闸门恒真）')
+  assert.strictEqual(c.rules.length, 3, '三行输入（含两条全角前缀行）必须编成 3 条子规则')
+})
+
+test('pingbifenlei 只写前缀不给值不算限定词行：保存/读回均通过且按简单正则编译（v3.543 修补）', () => {
+  // 旧语义把单独一行「细类：」当限定词行、剥完为空丢弃 ⇒ 引擎返回空数组、compileRules 出 null，
+  // 而闸门 2 仍记 multi ⇒ 保存 400 compile_mismatch、fromDisk 判 corrupt（升级静默回落默认）。
+  // 新语义：冒号后无内容 ⇒ 不是限定词行，整行按普通行逐字保留。半角形态在 v3.542 走的正是
+  // 400/corrupt 路径（全角形态当时只是永不命中的简单正则），故四种写法都要各跑一遍。
+  for (const value of ['细类：', '细类:', '大类:', '大类：']) {
+    const result = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, deps)
+    assert.strictEqual(result.ok, true, `只写前缀的行「${value}」必须通过保存校验，实际 ${JSON.stringify(result.errors)}`)
+    const compiled = deps.RuleEngine.compileRules({ pingbifenlei: value })
+    assert.strictEqual(compiled.pingbifenlei._type, 're', `只写前缀的行「${value}」必须按简单正则编译（不得是 null/multi）`)
+    assert.strictEqual(compiled.pingbifenlei.source, value, `只写前缀的行「${value}」必须逐字保留原文（冒号写法不得被改写）`)
+    const fromDisk = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, deps, { fromDisk: true })
+    assert.strictEqual(fromDisk.ok, true, `读路径同样不得判 corrupt「${value}」：${JSON.stringify(fromDisk.errors)}`)
+  }
+  // 生产 console/qinglong 同形 deps（引擎无 splitCategoryScopedLines ⇒ 走 store 的本地回落实现）同结论。
+  const localDeps = {
+    ...deps,
+    RuleEngine: {
+      hasNestedQuantifier: deps.RuleEngine.hasNestedQuantifier.bind(deps.RuleEngine),
+      compileRules: deps.RuleEngine.compileRules.bind(deps.RuleEngine),
+      _normalizeReInput: deps.RuleEngine._normalizeReInput.bind(deps.RuleEngine),
+      simpleSourceCompiles: deps.RuleEngine.simpleSourceCompiles.bind(deps.RuleEngine)
+    }
+  }
+  assert.strictEqual(typeof localDeps.RuleEngine.splitCategoryScopedLines, 'undefined',
+    '前置：本用例必须走 store 的本地回落实现')
+  for (const value of ['细类：', '细类:', '大类:', '大类：']) {
+    const localSave = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, localDeps)
+    assert.strictEqual(localSave.ok, true, `回落实现下只写前缀的行「${value}」也必须通过保存校验，实际 ${JSON.stringify(localSave.errors)}`)
+    const localDisk = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, localDeps, { fromDisk: true })
+    assert.strictEqual(localDisk.ok, true, `回落实现下读路径同样不得判 corrupt「${value}」：${JSON.stringify(localDisk.errors)}`)
+  }
+})
+
 test('pingbitime 天数必须是合法有限数', () => {
   expectError(validateFilterRules({ revision: 0, filter: { pingbitime: 'abc' } }, deps), 'pingbitime', 'invalid_number', 'abc')
   expectError(validateFilterRules({ revision: 0, filter: { pingbitime: '-1' } }, deps), 'pingbitime', 'invalid_number', '负数')
