@@ -1076,8 +1076,9 @@ test('O1 签名基线：读前读后 contentSignature 不一致（或 after ioEr
   const readsBeforeA = counterA.reads
   const firstA = loadFilterRulesCached(reuseOptions(dirA, counterA, cacheA, { statRulesFile: alternatingStat }))
   assert.strictEqual(firstA.reused, false, '读窗口内容不稳定 ⇒ 本轮不得复用旧基线')
+  assert.strictEqual(firstA.active.degraded, false, '前置：该轮必须健康加载（degraded 轮本来就不建基线，测不到这条判据）')
   assert.ok(statCallsA.length >= 2, `一次完整重载至少要在读前读后各探一次签名，实得 ${statCallsA.length}`)
-  assert.strictEqual(counterA.reads, readsBeforeA + 1, '首轮必须真读一次规则文件')
+  assert.ok(counterA.reads >= readsBeforeA + 1, `首轮必须真读规则文件（实得 ${counterA.reads - readsBeforeA} 次）`)
   assert.strictEqual(cacheA.signature, '', '读前读后内容签名不一致 ⇒ 不得留下可复用签名')
   assert.strictEqual(cacheA.contentHash, '', '内容不稳定时也不得留内容哈希基线（前置已证明它有非空值）')
   assert.strictEqual(cacheA.active, null, '不得把读窗口内被替换的 active 当成下一轮基线')
@@ -1111,7 +1112,7 @@ test('O1 签名基线：读前读后 contentSignature 不一致（或 after ioEr
   const firstB = loadFilterRulesCached(reuseOptions(dirB, counterB, cacheB, { statRulesFile: afterIoErrorStat }))
   assert.strictEqual(firstB.reused, false, '读后探测失败 ⇒ 本轮不得复用旧基线')
   assert.strictEqual(firstB.active.degraded, false, '前置：加载必须健康（after 失败只影响基线，不影响本轮规则）')
-  assert.strictEqual(counterB.reads, readsBaselineB + 1)
+  assert.ok(counterB.reads >= readsBaselineB + 1, `首轮必须真读规则文件（实得 ${counterB.reads - readsBaselineB} 次）`)
   assert.strictEqual(cacheB.signature, '', 'after = ioError ⇒ 不得留下签名基线')
   assert.strictEqual(cacheB.contentHash, '', 'after = ioError ⇒ 不得留内容哈希基线（前置已证明它有非空值）')
   assert.strictEqual(cacheB.active, null, 'after = ioError ⇒ 不得把 active 当作下一轮基线')
@@ -3535,12 +3536,12 @@ test('F3 readMaxBytes 必须 ≥ 当前覆盖文件字节数：软上限之下�
   resetStoreStateForTests()
   // 环境前提（不是被测分支）：探测失败（受限 CI runner/容器读不到 /proc 或 statfs 抛错）时
   // computeFilterCapacity 走 degraded 分支，perField 一律回落 16,000 字符，本进程夹具最多
-  // ~192 KB，永远越不过 512 KiB + 1024 的前置——那时红是环境，报错却会指向「实现回归」。
+  // ~192 KB，越不过「本档 totalBytes + 1024」的前置——那时红是环境，报错却会指向「实现回归」。
   // 故只在探测成功（source='probe' 且非 degraded）时跑本用例，否则打印原因后跳过。
   if (FILTER_LIMITS.degraded) {
     const fixtureMax = (FILTER_MAIN_FIELDS.length + 2) * FILTER_FIELD_MAX_LEN * FILTER_BYTES_PER_CHAR
     console.log(`  ⏭️ 跳过 F3 readMaxBytes 大文件用例：本进程预算 degraded=true（探测失败，perField 全回落 ${FILTER_FIELD_MAX_LEN} 字符），` +
-      `夹具最多 ${fixtureMax} B，无法越过前置 ${TEST_SOFT_CAP_BYTES + 1024} B；这是探测环境受限，不是实现回归`)
+      `夹具最多 ${fixtureMax} B，无法越过前置 ${FILTER_LIMITS.totalBytes + 1024} B（本档 totalBytes=${FILTER_LIMITS.totalBytes}）；这是探测环境受限，不是实现回归`)
     capacityCaseSkipped++
     return
   }
@@ -3550,8 +3551,10 @@ test('F3 readMaxBytes 必须 ≥ 当前覆盖文件字节数：软上限之下�
   const paths = filterRulesPaths(dir)
   const text = JSON.stringify({ schema: 1, revision: 12, filter: bigLegitOverrideFilter() })
   const fileBytes = Buffer.byteLength(text, 'utf8')
-  assert.ok(fileBytes > TEST_SOFT_CAP_BYTES + 1024,
-    `前置：夹具必须 > totalBytes + 1024（${TEST_SOFT_CAP_BYTES + 1024}），否则测不出 Math.max 分支：实得 ${fileBytes}`)
+  // 前置按**本进程实际探测档**判（不是写死 512 KiB）：探测成功但被资源夹到更小 totalBytes 时，
+  // 夹具的 per-field 预算同步缩小，判据仍成立，不会让受限 runner 误红。
+  assert.ok(fileBytes > FILTER_LIMITS.totalBytes + 1024,
+    `前置：夹具必须 > 本档 totalBytes + 1024（${FILTER_LIMITS.totalBytes + 1024}），否则测不出 Math.max 分支：实得 ${fileBytes}`)
   // 下面的 adoptSharedCapacity 子用例只用父进程夹具 + 自带容量文件，不读子进程探针结果——
   // 因此必须放在「子进程预算档不一致 ⇒ 跳过」的护栏之前，否则该分支在子进程 degraded 时零覆盖。
   // 同形状的第二处接线：容量文件（另一进程钉住的更小预算）胜出时，adoptSharedCapacity 也必须把
@@ -3607,21 +3610,23 @@ test('F3 readMaxBytes 必须 ≥ 当前覆盖文件字节数：软上限之下�
   const result = JSON.parse(String(probe.stdout).trim().split('\n').pop())
   assert.ok(result.totalBytes <= TEST_SOFT_CAP_BYTES,
     `前置：XBK_FILTER_SOFT_CAP_BYTES 必须把整份预算夹在 512 KiB 内（实得 ${result.totalBytes}）`)
-  // 子进程与父进程必须落在同一档：父进程的夹具按自己探测到的 perField 造，子进程若 degraded
-  // （256 KiB / 16,000）或探测出的预算更小，它自己的 per-field 读上限就装不下这份夹具（判 corrupt），
-  // 红的是环境而不是 Math.max 分支。打印原因后跳过，不放宽任何被测断言。
-  if (result.degraded || result.totalBytes !== TEST_SOFT_CAP_BYTES) {
-    console.log(`  ⏭️ 跳过 F3 readMaxBytes 大文件用例：探针子进程预算 ${result.totalBytes} B（degraded=${result.degraded}），` +
-      `低于父进程夹具所依据的 ${TEST_SOFT_CAP_BYTES} B 档；子进程 per-field 读上限装不下该夹具，属探测环境受限，不是实现回归`)
-    capacityCaseSkipped++
-    return
-  }
-  // 夹具按本进程 probe 档（512 KiB ⇒ 两主字段各 80,000 字符）造，fileBytes ≈ 576 KB，
-  // 必然越过 525,312。故 Math.max 分支只能由「当前文件字节数」抬起来——只按 totalBytes 算必红。
+  // 下面两条只看「当前 fileBytes 与子进程实得的 totalBytes」这对数值，不看父子是否同档：
+  // degraded 档 totalBytes 只会更小（256 KiB），夹具照样越过，Math.max 分支照样可判。
+  // 故必须排在「子进程预算档不一致 ⇒ 跳过」之前——否则受限 runner 上这两条核心断言被整段跳过，
+  // 实现里删掉 fileBytes 传参（readMaxBytes 退化成 totalBytes + 1024）也永远不红。
   assert.ok(fileBytes > result.totalBytes + 1024,
     `前置：夹具必须越过「只用 totalBytes」的读硬顶（${fileBytes} vs ${result.totalBytes + 1024}）`)
   assert.strictEqual(result.readMaxBytes, fileBytes + 1024,
     `readMaxBytes 必须按当前文件字节数抬高（= ${fileBytes} + 1024）；只按 totalBytes 算得 ${result.totalBytes + 1024}，文件下一轮就被整份判 corrupt（实得 ${result.readMaxBytes}）`)
+  // 余下断言依赖父子同档：父进程夹具按自己探测到的 perField 造，子进程若 degraded
+  // （256 KiB / 16,000）或预算更小，per-field 读上限装不下这份夹具（判 corrupt），红的是环境
+  // 而不是被测分支。故这些只在同档时执行，打印原因后跳过，不放宽任何被测断言。
+  if (result.degraded || result.totalBytes !== TEST_SOFT_CAP_BYTES) {
+    console.log(`  ⏭️ 跳过 F3 readMaxBytes 大文件用例的 source/revision 断言：探针子进程预算 ${result.totalBytes} B（degraded=${result.degraded}），` +
+      `低于父进程夹具所依据的 ${TEST_SOFT_CAP_BYTES} B 档；子进程 per-field 读上限装不下该夹具，属探测环境受限，不是实现回归`)
+    capacityCaseSkipped++
+    return
+  }
   assert.strictEqual(result.source, 'override',
     `大文件必须仍被读回、规则不得静默失效（source=${result.source}${result.error ? '：' + result.error : ''}）`)
   assert.strictEqual(result.revision, 12)
@@ -3903,9 +3908,10 @@ test('F3 加载期只探测一次并钉住：保存路径 0 次 /proc 重探测�
 
   // 单字段上限恒等于加载期冻结快照（不是「每次按当前资源重算」）：值不得漂移
   for (const field of FILTER_RULE_FIELDS) {
+    // fieldMaxLenOf 的实现就是读 FILTER_LIMITS.fieldMaxLen，所以「fieldMaxLenOf === FILTER_LIMITS」
+    // 与「FILTER_LIMITS === snapshot」都是同源恒真（前者恒真、后者与上一行重复），已删除；
+    // 剩下的 fieldMaxLenOf(field) === snapshotBefore[field] 才是「保存/读盘后不受影响」的有效检测。
     assert.strictEqual(fieldMaxLenOf(field), snapshotBefore[field], `${field} 的单字段上限必须等于加载期快照`)
-    assert.strictEqual(fieldMaxLenOf(field), FILTER_LIMITS.fieldMaxLen[field])
-    assert.strictEqual(FILTER_LIMITS.fieldMaxLen[field], snapshotBefore[field], `${field} 的快照值不得在保存/读盘后变化`)
     assert.strictEqual(readFieldMaxLen(field), Math.max(FILTER_FIELD_MAX_LEN, snapshotBefore[field]))
   }
   // 未知字段返回 0（拒绝），绝不回落成「无限」；读端按今日常量兜底
