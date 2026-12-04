@@ -966,10 +966,12 @@ const LINE_SPLIT_RE = /<br\s*\/?>|\r\n|\r|\n/
 // deepValidationError 走同一函数，合法覆盖文件被判 corrupt。故引擎带该方法时仍复用它
 // （前缀定义单一来源），缺该方法时用下面这份同义实现，绝不要求注入方多传成员。
 // 语义逐条对齐 RuleEngine.splitCategoryScopedLines：按 LINE_SPLIT_RE 切行 → trim → 剥前缀
-// （`细类:` 优先，与引擎的 if/else 顺序一致）→ 剥后再 trim；空行跳过。**只写前缀不给值**的行
-// （如单独一行「细类：」）不算限定词行，按普通行逐字保留（v3.543 修补：此前剥完为空被丢弃，
-// 计数记 multi 而 compileRules 出 null ⇒ 保存 400 compile_mismatch、读回判 corrupt；v3.542 时
-// 这类行只是永不命中的简单正则，行为必须保持一致）。只有出现过限定词行才返回数组，否则返回 null。
+// （顺序与 scopePrefixOf 的 variants 一致：细类两式在大类两式之前）→ 剥后再 trim；空行跳过。
+// **只写前缀不给值**的行（如单独一行「细类：」）不算限定词行，按普通行逐字保留（v3.543 修补：
+// 此前剥完为空被丢弃，计数记 multi 而 compileRules 出 null ⇒ 保存 400 compile_mismatch、读回判
+// corrupt）。按冒号形态看 v3.542 的旧行为并不一致：全角空前缀只是永不命中的简单正则，半角空前缀
+// 会被当限定词行丢弃（同样 400/corrupt）；本次两种形态统一按普通行保留，判定面仍是永不命中。
+// 只有出现过限定词行才返回数组，否则返回 null。
 // v3.543：冒号同时接受半角 `:` 与全角 `：`（U+FF1A，中文输入法默认）——与引擎的行首前缀判定同一面；
 // 全角行在引擎侧按 scope 规则编译，这里不认会让「有前缀行」的计数与 compileRules 产出漂移。
 const CATEGORY_SCOPE_PREFIX_RE = /^(大类|细类)[:：]/

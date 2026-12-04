@@ -587,6 +587,11 @@ console.log('========================================\n');
     assertEqual(listfilter(item, compileRules({ pingbifenlei: '细类:乳品乳饮' })), false, '细类命中应拦截')
     assertEqual(listfilter(makeItem({ catename: '好单线报-食品饮料-京东', catename_legacy: '好单线报-食品-京东', subcate_names: ['水果蔬菜'] }), compileRules({ pingbifenlei: '细类:乳品乳饮' })), true, '细类不命中应放行')
     assertEqual(listfilter(item, compileRules({ pingbifenlei: '乳品乳饮' })), true, '无前缀规则不得吃细类文本（默认判定不变）')
+    // v3.543：全角冒号前缀的消费层端到端——编译成 multi 只是第一步，explainFilter 的 altTexts 分支
+    // 必须真的把条目挡在 category 阶段（编译层测对、消费层坏了照样全绿）。
+    const fullWidthCfg = compileRules({ pingbifenlei: '细类：乳品乳饮' })
+    assertEqual(listfilter(item, fullWidthCfg), false, '全角细类行必须真的挡住条目')
+    assertEqual(explainFilter(item, fullWidthCfg).reason.stage, 'category', '全角细类行应按分类阶段拦截')
   })
 
   await test('细类规则：缺 subcate_names / 元素非字符串时不命中且不抛错', () => {

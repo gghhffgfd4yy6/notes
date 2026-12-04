@@ -24,12 +24,13 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
   const SUBCATE_LINE_PREFIX = '细类:'
   // 中文输入法默认打全角冒号（U+FF1A）：「大类：食品饮料」在半角前缀比较里永不命中，整行会被当
   // 简单正则编译（含「大类：」字面串 ⇒ 永不命中），分类屏蔽静默失效。行首前缀的半角/全角冒号等价。
-  // v3.543 修补：前缀行必须**冒号后有值**才算限定词行——只写「细类：」「细类:」的行按普通行逐字保留
-  // （与 v3.542 行为一致）；否则剥完为空被丢弃会让这里返回空数组、compileRules 出 null，而 store 侧
-  // 计数仍记 multi ⇒ 保存 400 compile_mismatch、读回判 corrupt（旧配置升级后静默回落默认）。
+  // v3.543 修补：前缀行必须**冒号后有值**才算限定词行——只写「细类：」「细类:」的行按普通行逐字保留。
+  // 按冒号形态看 v3.542 的旧行为并不一致：全角「细类：」当时只是永不命中的简单正则，半角「细类:」
+  // 会被当限定词行剥空丢弃 ⇒ 这里返回空数组、compileRules 出 null，而 store 侧计数仍记 multi ⇒
+  // 保存 400 compile_mismatch、读回判 corrupt；本次两种形态统一按普通行保留（判定面仍是永不命中）。
   const CATEGORY_SCOPE_FULLWIDTH_CATE = '大类：'
   const CATEGORY_SCOPE_FULLWIDTH_SUBCATE = '细类：'
-  // 行首前缀识别（细类先于大类，与历史 if/else 顺序一致）；冒号后 slice+trim 为空 ⇒ 返回 null，
+  // 行首前缀识别（variants 顺序：细类两式在大类两式之前）；冒号后 slice+trim 为空 ⇒ 返回 null，
   // 整行按普通行保留，**不改写**其中的冒号写法。
   const scopePrefixOf = (text) => {
     const variants = [
