@@ -966,10 +966,12 @@ const LINE_SPLIT_RE = /<br\s*\/?>|\r\n|\r|\n/
 // deepValidationError 走同一函数，合法覆盖文件被判 corrupt。故引擎带该方法时仍复用它
 // （前缀定义单一来源），缺该方法时用下面这份同义实现，绝不要求注入方多传成员。
 // 语义逐条对齐 RuleEngine.splitCategoryScopedLines：按 LINE_SPLIT_RE 切行 → trim → 剥前缀
-// （`细类:` 优先，与引擎的 if/else 顺序一致）→ 剥后再 trim，空行与「只剩前缀」的行都丢弃；
-// 只有出现过前缀行才返回数组，否则返回 null（无前缀 ⇒ 走原简单/切块路径，行为逐字不变）。
-// v3.543：冒号同时接受半角 `:` 与全角 `：`（U+FF1A，中文输入法默认）——与引擎的行首归一同一判定面；
-// 全角行在引擎侧先被归一成半角，这里不认会让「有前缀行」的计数与 compileRules 产出漂移。
+// （`细类:` 优先，与引擎的 if/else 顺序一致）→ 剥后再 trim；空行跳过。**只写前缀不给值**的行
+// （如单独一行「细类：」）不算限定词行，按普通行逐字保留（v3.543 修补：此前剥完为空被丢弃，
+// 计数记 multi 而 compileRules 出 null ⇒ 保存 400 compile_mismatch、读回判 corrupt；v3.542 时
+// 这类行只是永不命中的简单正则，行为必须保持一致）。只有出现过限定词行才返回数组，否则返回 null。
+// v3.543：冒号同时接受半角 `:` 与全角 `：`（U+FF1A，中文输入法默认）——与引擎的行首前缀判定同一面；
+// 全角行在引擎侧按 scope 规则编译，这里不认会让「有前缀行」的计数与 compileRules 产出漂移。
 const CATEGORY_SCOPE_PREFIX_RE = /^(大类|细类)[:：]/
 function splitCategoryScopedLinesLocal (value) {
   const lines = String(value).split(LINE_SPLIT_RE)
@@ -981,10 +983,12 @@ function splitCategoryScopedLinesLocal (value) {
     let line = text
     let scope = 'category'
     const m = CATEGORY_SCOPE_PREFIX_RE.exec(text)
-    if (m) {
+    // 冒号后 slice+trim 必须非空才算限定词行；否则 line 保持原文（含原冒号写法）。
+    const rest = m ? text.slice(m[0].length).trim() : ''
+    if (rest) {
       scope = m[1] === '细类' ? 'subcate' : 'cate'
       scoped = true
-      line = text.slice(m[0].length).trim()
+      line = rest
     }
     if (line) out.push({ line, scope })
   }

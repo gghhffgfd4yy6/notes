@@ -22,15 +22,28 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
   // 因此已有配置（含把「细类:」当字面正则用的极端写法）之外的判定面零变化。
   const CATE_LINE_PREFIX = '大类:'
   const SUBCATE_LINE_PREFIX = '细类:'
-  // 中文输入法默认打全角冒号（U+FF1A）：「大类：食品饮料」在下面的半角前缀比较里永不命中，
-  // 整行会被当简单正则编译（含「大类：」字面串 ⇒ 永不命中），分类屏蔽静默失效。
-  // 只归一**行首**前缀后的那一个冒号字符，行内其余冒号与文本逐字不变。
+  // 中文输入法默认打全角冒号（U+FF1A）：「大类：食品饮料」在半角前缀比较里永不命中，整行会被当
+  // 简单正则编译（含「大类：」字面串 ⇒ 永不命中），分类屏蔽静默失效。行首前缀的半角/全角冒号等价。
+  // v3.543 修补：前缀行必须**冒号后有值**才算限定词行——只写「细类：」「细类:」的行按普通行逐字保留
+  // （与 v3.542 行为一致）；否则剥完为空被丢弃会让这里返回空数组、compileRules 出 null，而 store 侧
+  // 计数仍记 multi ⇒ 保存 400 compile_mismatch、读回判 corrupt（旧配置升级后静默回落默认）。
   const CATEGORY_SCOPE_FULLWIDTH_CATE = '大类：'
   const CATEGORY_SCOPE_FULLWIDTH_SUBCATE = '细类：'
-  const normalizeCategoryScopePrefixColon = (text) => {
-    if (text.indexOf(CATEGORY_SCOPE_FULLWIDTH_CATE) === 0) return CATE_LINE_PREFIX + text.slice(CATEGORY_SCOPE_FULLWIDTH_CATE.length)
-    if (text.indexOf(CATEGORY_SCOPE_FULLWIDTH_SUBCATE) === 0) return SUBCATE_LINE_PREFIX + text.slice(CATEGORY_SCOPE_FULLWIDTH_SUBCATE.length)
-    return text
+  // 行首前缀识别（细类先于大类，与历史 if/else 顺序一致）；冒号后 slice+trim 为空 ⇒ 返回 null，
+  // 整行按普通行保留，**不改写**其中的冒号写法。
+  const scopePrefixOf = (text) => {
+    const variants = [
+      [CATEGORY_SCOPE_FULLWIDTH_SUBCATE, 'subcate'],
+      [SUBCATE_LINE_PREFIX, 'subcate'],
+      [CATEGORY_SCOPE_FULLWIDTH_CATE, 'cate'],
+      [CATE_LINE_PREFIX, 'cate']
+    ]
+    for (const [prefix, scope] of variants) {
+      if (text.indexOf(prefix) !== 0) continue
+      const line = text.slice(prefix.length).trim()
+      if (line) return { line, scope }
+    }
+    return null
   }
 
   // v3.390：**简单模式（整串一条正则、不含 ###）下换行等价于「或」**。
@@ -367,26 +380,21 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
 
     /** 分类屏蔽的行级限定词拆分（v3.540）：返回 [{ line, scope }] 或 null（无前缀行 ⇒ 走原简单模式）。
      *  scope: 'category'（默认，匹配旧三次串）| 'cate'（大类:）| 'subcate'（细类:）。
+     *  v3.543 修补：只写前缀不给值（如单独一行「细类：」）**不算**限定词行，按普通行逐字保留——
+     *  否则计数（store 记 multi）与编译面（这里返回 null/空数组）不一致，保存 400、读回判 corrupt。
      *  只被 compileRules 的 pingbifenlei 分支调用；其它字段一律不认这两个前缀。 */
     splitCategoryScopedLines (configStr) {
       const lines = this.splitRuleLines(configStr)
       const out = []
       let scoped = false
       for (const raw of lines) {
-        let text = String(raw).trim()
+        const text = String(raw).trim()
         if (!text) continue
-        // 全角冒号归一（中文输入法默认）：只改行首前缀后的那一个字符，见常量处的说明。
-        text = normalizeCategoryScopePrefixColon(text)
-        let scope = 'category'
-        let line = text
-        if (text.indexOf(SUBCATE_LINE_PREFIX) === 0) {
-          scope = 'subcate'
-          line = text.slice(SUBCATE_LINE_PREFIX.length).trim()
-        } else if (text.indexOf(CATE_LINE_PREFIX) === 0) {
-          scope = 'cate'
-          line = text.slice(CATE_LINE_PREFIX.length).trim()
-        }
-        if (scope !== 'category') scoped = true
+        // 命中且冒号后有值才算限定词行；否则 scope/line 保持普通行（原文逐字，冒号写法不改）。
+        const hit = scopePrefixOf(text)
+        const scope = hit ? hit.scope : 'category'
+        const line = hit ? hit.line : text
+        if (hit) scoped = true
         if (line) out.push({ line, scope })
       }
       return scoped ? out : null

@@ -591,6 +591,35 @@ test('pingbifenlei 全角前缀行在 console 同形 deps（引擎无 splitCateg
   assert.strictEqual(inline.ok, true, `无前缀的全角冒号行仍按简单正则放行，实际 ${JSON.stringify(inline.errors)}`)
 })
 
+test('pingbifenlei 只写前缀不给值不算限定词行：保存/读回均通过且按简单正则编译（v3.543 修补）', () => {
+  // 旧语义把单独一行「细类：」当限定词行、剥完为空丢弃 ⇒ 引擎返回空数组、compileRules 出 null，
+  // 而闸门 2 仍记 multi ⇒ 保存 400 compile_mismatch、fromDisk 判 corrupt（升级静默回落默认）。
+  // 新语义：冒号后无内容 ⇒ 不是限定词行，整行按普通行逐字保留（与 v3.542 行为一致）。
+  const value = '细类：'
+  const result = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, deps)
+  assert.strictEqual(result.ok, true, `只写前缀的行必须通过保存校验，实际 ${JSON.stringify(result.errors)}`)
+  const compiled = deps.RuleEngine.compileRules({ pingbifenlei: value })
+  assert.strictEqual(compiled.pingbifenlei._type, 're', '只写前缀的行必须按简单正则编译（不得是 null/multi）')
+  const fromDisk = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, deps, { fromDisk: true })
+  assert.strictEqual(fromDisk.ok, true, `读路径同样不得判 corrupt：${JSON.stringify(fromDisk.errors)}`)
+  // 生产 console/qinglong 同形 deps（引擎无 splitCategoryScopedLines ⇒ 走 store 的本地回落实现）同结论。
+  const localDeps = {
+    ...deps,
+    RuleEngine: {
+      hasNestedQuantifier: deps.RuleEngine.hasNestedQuantifier.bind(deps.RuleEngine),
+      compileRules: deps.RuleEngine.compileRules.bind(deps.RuleEngine),
+      _normalizeReInput: deps.RuleEngine._normalizeReInput.bind(deps.RuleEngine),
+      simpleSourceCompiles: deps.RuleEngine.simpleSourceCompiles.bind(deps.RuleEngine)
+    }
+  }
+  assert.strictEqual(typeof localDeps.RuleEngine.splitCategoryScopedLines, 'undefined',
+    '前置：本用例必须走 store 的本地回落实现')
+  const localSave = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, localDeps)
+  assert.strictEqual(localSave.ok, true, `回落实现下只写前缀的行也必须通过保存校验，实际 ${JSON.stringify(localSave.errors)}`)
+  const localDisk = validateFilterRules({ revision: 0, filter: { pingbifenlei: value } }, localDeps, { fromDisk: true })
+  assert.strictEqual(localDisk.ok, true, `回落实现下读路径同样不得判 corrupt：${JSON.stringify(localDisk.errors)}`)
+})
+
 test('pingbitime 天数必须是合法有限数', () => {
   expectError(validateFilterRules({ revision: 0, filter: { pingbitime: 'abc' } }, deps), 'pingbitime', 'invalid_number', 'abc')
   expectError(validateFilterRules({ revision: 0, filter: { pingbitime: '-1' } }, deps), 'pingbitime', 'invalid_number', '负数')

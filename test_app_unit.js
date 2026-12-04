@@ -7674,8 +7674,8 @@ checkAsync('g1 换源（pushUrl 变了）不得复用旧验证码；服务端不
 // ===== 分类屏蔽（pingbifenlei）行级限定词：全角冒号 U+FF1A 兼容（v3.543）=====
 // 中文输入法默认全角冒号：「大类：食品饮料」若不被识别为前缀行，整行会被当简单正则编译
 // （含「大类：」字面串 ⇒ 永不命中），分类屏蔽静默失效且保存成功。这组用例锁定引擎侧的唯一
-// 识别点：只在**行首**把前缀后的那一个全角冒号归一为半角，其余文本（含空行/只剩前缀/无前缀行）
-// 逐字保持原语义；store 侧（test_filter_store.js）另有一组对同一配置的保存闸门断言。
+// 识别点：行首前缀的半角/全角冒号等价，其余文本（空行/无前缀行/只写前缀不给值的行）逐字保持
+// 原语义；store 侧（test_filter_store.js）另有一组对同一配置的保存闸门断言。
 check('pingbifenlei 前缀行：全角冒号与半角同义（splitCategoryScopedLines + compileRules 命中）', () => {
   const { createRuleEngine } = require('./xbk_rules')
   const { createUtils, FILTER_FIELDS } = require('./xbk_utils')
@@ -7700,9 +7700,14 @@ check('pingbifenlei 前缀行：全角冒号与半角同义（splitCategoryScope
   // 无前缀 ⇒ null（走原简单/切块路径）；行内全角冒号不得被当成前缀
   assert.strictEqual(engine.splitCategoryScopedLines('饮料\n咖啡'), null, '无前缀行仍必须返回 null（简单路径不变）')
   assert.strictEqual(engine.splitCategoryScopedLines('饮料：可乐'), null, '行内全角冒号不是前缀，不得触发 multi')
-  // 只剩前缀 / 空行照旧丢弃
-  assert.deepStrictEqual(engine.splitCategoryScopedLines('大类：\n细类：'), [],
-    '只剩前缀的行必须丢弃（返回空数组而不是带空值的规则）')
+  // v3.543 修补：只写前缀不给值不算限定词行 ⇒ 无前缀行 ⇒ 整字段走简单模式（行为同 v3.542）
+  assert.strictEqual(engine.splitCategoryScopedLines('大类：\n细类：'), null,
+    '只写前缀不算限定词行 ⇒ 返回 null（走简单模式，而不是空数组）')
+  const barePrefix = engine.compileRules({ pingbifenlei: '细类：' })
+  assert.strictEqual(barePrefix.pingbifenlei._type, 're',
+    '只写前缀的行必须按普通行编译成简单正则（不得是 null/multi——否则计数与编译面不一致）')
+  assert.ok(barePrefix.pingbifenlei.source.includes('细类：'),
+    '普通行必须逐字保留原全角前缀（不得归一成半角，也不得剥掉）')
 
   // 行为面：编译出的 multi 规则必须真的命中各自的大类/细类文本
   const compiled = engine.compileRules({ pingbifenlei: '细类：乳品乳饮' })
