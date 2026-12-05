@@ -907,6 +907,37 @@ test('隔离：resetRunStateForWorker 的 5 个复位调用点逐项可咬（摘
     'Formatter 单槽缓存必须已丢弃（仍返回上一轮的 view = 复位调用点缺失或没清）')
 })
 
+// 上一用例只逐项咬「5 条复位语句都执行了」，不判断某条语句里**多做了什么**：生产每轮真正的
+// 复位入口是 resetRunStateForWorker()，而 App._resetRunState() 只是其中 app 一步；在
+// `record('app', App._resetRunState())` 前插一行 clearUserRegexCache() 时，上面那个用例与本文件
+// 其它用例全绿——SYSTEM_CONTRACT.md 31(e)「同一 revision 内复用、不得改成每轮清（等于关掉缓存）」
+// 在 worker 路径上此前零覆盖。本用例就是那条防线的钉子（必须在 worker 真实入口上断言）。
+test('worker 复位：resetRunStateForWorker 每轮不得清用户正则编译缓存（SYSTEM_CONTRACT 31(e)）', () => {
+  const { compileUserRegex, userRegexCacheSize, resetRunStateForWorker } = require('./xbk_function_v3')
+  // 源码带 pid 后缀：避免与本进程其它用例预热的条目撞键，size 增量才可精确断言。
+  const sources = ['缓存预热甲-\\d+', '缓存预热乙-\\w+', '缓存预热丙-[a-z]{2}', '缓存预热丁-x+']
+    .map((s) => `${s}-${process.pid}`)
+  const before = userRegexCacheSize()
+  const compiled = sources.map((src) => compileUserRegex(src))
+  // 前置①：本机没装 re2（compileUserRegex 恒 null）或缓存已到上限（新键立刻淘汰旧键）时缓存
+  // 不可观测，跳过而非硬红——本用例守的是「复位链里混进 clearUserRegexCache」这个因果。
+  if (compiled.some((re) => re === null) || userRegexCacheSize() !== before + sources.length) {
+    console.log(`     skip：用户正则缓存不可用（re2 缺失或已达上限；size ${before} → ${userRegexCacheSize()}），本用例不适用`)
+    return
+  }
+  const target = sources[0]
+  const re1 = compileUserRegex(target)
+  // 前置②：同源码必须命中缓存返回同一实例——缓存没生效时「复位后仍是同一实例」无意义。
+  assert.strictEqual(re1, compiled[0],
+    '前置：同一源码必须命中缓存返回同一实例（缓存未生效，后面的断言不成立）')
+  const sizeBeforeReset = userRegexCacheSize()
+  resetRunStateForWorker()
+  assert.strictEqual(userRegexCacheSize(), sizeBeforeReset,
+    `worker 每轮复位不得清用户正则缓存（SYSTEM_CONTRACT 31(e)：每轮清等于关掉缓存）：实测 ${sizeBeforeReset} → ${userRegexCacheSize()}`)
+  assert.strictEqual(compileUserRegex(target), re1,
+    'worker 每轮复位后同一源码必须仍返回同一实例（条目被丢 = 复位链里混进了 clearUserRegexCache）')
+})
+
 test('隔离：内存判重快照对外部改写失效（常驻进程不能拿旧快照判重）', () => {
   const { MessageStore } = require('./xbk_function_v3')
   const dir = dirOf('memo')
