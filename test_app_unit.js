@@ -7204,16 +7204,38 @@ checkAsync('O4-5 规则 revision 变化才清用户正则缓存：首轮 1 次�
   const first = await runPrepareQuiet(h.App, h.ctxOf())
   assert.strictEqual(first.rules.active.revision, 1, '前置：首轮读到覆盖文件 revision 1')
   assert.strictEqual(clears, 1, `首轮基线必须清一次（实测 ${clears} 次）`)
+  // 本用例驱动的只是常驻 worker 每轮复位链中的 **app 一步**（App._resetRunState，复位限频/告警态；
+  // 一次性 spawn 天然是新进程）。这一步**不得**顺手清掉 rulesReuse.revisionKey：清了这里第二轮就会
+  // 再清一次缓存 ⇒ 等于每轮关缓存，SYSTEM_CONTRACT 31(e)「用户正则编译缓存按规则 revision 失效」明禁。
+  // ⚠️ 范围：worker 全量五步复位面（re2/app/filter/formatter/message-store，含「不得每轮清用户正则
+  // 缓存」）由 test_worker_protocol 的 resetRunStateForWorker 用例守——本用例只覆盖 app 这一步，
+  // 不能当作整条契约的证明。
+  assert.strictEqual(h.App._resetRunState(), true, '前置：每轮复位入口必须返回 true')
   const second = await runPrepareQuiet(h.App, h.ctxOf())
   assert.strictEqual(second.timings.rulesReused, 1, '前置：同 revision 第二轮命中 O1 签名短路')
-  assert.strictEqual(clears, 1, `同一 revision 不得再清（否则每次都丢缓存）：实测 ${clears} 次`)
+  assert.strictEqual(clears, 1, `同一 revision 经 _resetRunState 复位后仍不得再清（否则每次都丢缓存）：实测 ${clears} 次`)
+  // 只咬 revisionKey 一个字段不够：把 rulesReuse.compiled 置空（revisionKey 保留）照样会重新编译、
+  // clears 计数也不变，故按 O1 用例同形钉住复用产物本身——app 一步复位后仍必须是同一对象。
+  assert.strictEqual(second.rules.compiled, first.rules.compiled,
+    'app 一步复位后同 revision 必须复用同一 compiled 对象（置空 rulesReuse.compiled 即重新编译、缓存白留）')
+  assert.strictEqual(second.rules.hash, first.rules.hash,
+    'app 一步复位后同 revision 必须复用 filterHash（变了会让 _f 失效）')
   // 控制台保存形态：写临时文件 + rename 覆盖（ino 必变、revision 变 2）
   const tmpFile = h.rulesFile + '.tmp'
   h.realFs.writeFileSync(tmpFile, JSON.stringify({ schema: 1, revision: 2, filter: { ...h.filter, pingbibiaoti: '屏蔽标题丙' } }))
   h.realFs.renameSync(tmpFile, h.rulesFile)
+  // 第三轮同样先复位（模拟常驻 worker 每轮都调），revision 变了仍必须清一次 ⇒ 2 次。
+  assert.strictEqual(h.App._resetRunState(), true, '前置：第三轮前同样复位')
   const third = await runPrepareQuiet(h.App, h.ctxOf())
   assert.strictEqual(third.rules.active.revision, 2, '第三轮必须读到 revision 2')
   assert.strictEqual(clears, 2, `revision 变化必须清一次（实测 ${clears} 次）`)
+  // revision 变了必须换新产物（复用即 = 改完规则仍按旧规则过滤、改宽后漏推）；先断言非空，
+  // 避免「compiled 为 null 时 notStrictEqual 恒真」的假覆盖。
+  assert.ok(third.rules.compiled, '第三轮必须产出编译结果（rules.compiled 非空）')
+  assert.notStrictEqual(third.rules.compiled, first.rules.compiled,
+    'revision 变化后 compiled 必须是新对象（复用旧对象 = 仍按 revision 1 的规则过滤）')
+  assert.notStrictEqual(third.rules.hash, first.rules.hash,
+    'revision 变化后 filterHash 必须变（否则 _f 不失效、改宽后漏推）')
 })
 
 // ===== g1：条件请求（ETag / If-Modified-Since）——304 早退与护栏 =====
