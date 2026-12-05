@@ -184,6 +184,8 @@ const INSTRUMENTED_SOURCES = (() => {
   return hit
 })()
 let sourceShapeSkipped = 0
+// 容量探测环境受限时跳过 F3 用例的计数：跳过必须可见，否则「CI 绿」分不清「跑过且过」与「根本没跑」。
+let capacityCaseSkipped = 0
 function skipIfInstrumented (label, rel = 'scripts/console.js') {
   if (!INSTRUMENTED_SOURCES.has(rel)) return false
   sourceShapeSkipped++
@@ -997,8 +999,10 @@ test('O1 兜底复核：签名被冻结（mtime/ino 未变）但字节被改 ⇒
   const dir = makeDir()
   writeRules(dir, 9, 'AAAA')
   const counter = { reads: 0 }
-  // 签名桩恒返回同一个签名：模拟「mtime/ino 被人为保留、字节却变了」（保留时间戳的保存、备份回填）
-  const frozenSignature = { status: 'ok', signature: 'frozen' }
+  // 签名桩恒返回同一个签名：模拟「mtime/ino 被人为保留、字节却变了」（保留时间戳的保存、备份回填）。
+  // contentSignature 照真实探测给值（别让实现的判据退化成 undefined === undefined）；但本用例测的是
+  // 第 61 轮强制复核，不测「读窗口内被替换」——那条判据由下方「O1 签名基线」用例覆盖。
+  const frozenSignature = { status: 'ok', signature: 'frozen', contentSignature: 'frozen-c1' }
   const cache = createRulesReuseCache()
   const opts = reuseOptions(dir, counter, cache, { statRulesFile: () => frozenSignature })
   const first = loadFilterRulesCached(opts)
@@ -1027,7 +1031,7 @@ test('O1 兜底复核：签名不变且内容一致 ⇒ 第 61 轮复核后仍�
   const dir = makeDir()
   writeRules(dir, 11, '不变的内容')
   const counter = { reads: 0 }
-  const frozenSignature = { status: 'ok', signature: 'frozen-2' }
+  const frozenSignature = { status: 'ok', signature: 'frozen-2', contentSignature: 'frozen-c2' }
   const cache = createRulesReuseCache()
   const opts = reuseOptions(dir, counter, cache, { statRulesFile: () => frozenSignature })
   const first = loadFilterRulesCached(opts)
@@ -1039,6 +1043,86 @@ test('O1 兜底复核：签名不变且内容一致 ⇒ 第 61 轮复核后仍�
   assert.strictEqual(round61.reused, true, '内容与基线一致 ⇒ 复核后仍复用上一轮对象')
   assert.strictEqual(round61.active, first.active, '复用必须是同一个对象')
   assert.strictEqual(round61.counters.reloaded, 1, '复核通过不得触发重载')
+})
+
+test('O1 签名基线：读前读后 contentSignature 不一致（或 after ioError）⇒ 不建基线，下一轮必重载', () => {
+  // 触发 b5-41 的实际缺口：两条 60 轮用例的桩原先只给 signature、不给 contentSignature，
+  // 实现的 before.contentSignature === after.contentSignature 就变成 undefined === undefined，
+  // 「读窗口内文件被替换」这条判据从未被走到。这里用可观测结果（读取次数 / 是否复用 / 基线字段）证明基线确实没建立。
+  resetStoreStateForTests()
+  const dirA = makeDir()
+  writeRules(dirA, 21, '第一版')
+  const counterA = { reads: 0 }
+  const cacheA = createRulesReuseCache()
+
+  // 先建立一份真实基线：健康读入后 cache 必须留下签名与内容哈希。
+  // 这是下面「不一致 ⇒ 清空」断言的对照——否则 contentHash 从创建起就是空串，清不清都相等，断言就是空转。
+  const stableStatA = () => ({ status: 'ok', signature: 'stable-sig', contentSignature: 'c-stable' })
+  const warmA = loadFilterRulesCached(reuseOptions(dirA, counterA, cacheA, { statRulesFile: stableStatA }))
+  assert.strictEqual(warmA.reused, false)
+  assert.strictEqual(warmA.active.degraded, false, '前置：加载必须健康（degraded 轮本来就不建基线，测不到这条判据）')
+  assert.strictEqual(cacheA.signature, 'stable-sig', '前置：健康读必须留下可复用签名')
+  assert.match(cacheA.contentHash, /^[0-9a-f]{64}$/, '前置：健康读必须留下内容哈希基线（否则下面的清空断言空转）')
+  assert.notStrictEqual(cacheA.active, null, '前置：健康读必须留下可复用的 active')
+  const reloadedAfterWarmA = cacheA.counters.reloaded
+
+  // 再让签名恒定、contentSignature 每次调用都不同 ⇒ 任意两次 stat 都不相等，读前读后必然不一致。
+  // 不依赖调用序的奇偶：不管实现多调或少调一次 stat，before/after 都拿不到相同值。
+  const statCallsA = []
+  const alternatingStat = (filePath) => {
+    statCallsA.push(String(filePath))
+    return { status: 'ok', signature: 'frozen-sig', contentSignature: `c-${statCallsA.length}` }
+  }
+  const readsBeforeA = counterA.reads
+  const firstA = loadFilterRulesCached(reuseOptions(dirA, counterA, cacheA, { statRulesFile: alternatingStat }))
+  assert.strictEqual(firstA.reused, false, '读窗口内容不稳定 ⇒ 本轮不得复用旧基线')
+  assert.strictEqual(firstA.active.degraded, false, '前置：该轮必须健康加载（degraded 轮本来就不建基线，测不到这条判据）')
+  assert.ok(statCallsA.length >= 2, `一次完整重载至少要在读前读后各探一次签名，实得 ${statCallsA.length}`)
+  assert.ok(counterA.reads >= readsBeforeA + 1, `首轮必须真读规则文件（实得 ${counterA.reads - readsBeforeA} 次）`)
+  assert.strictEqual(cacheA.signature, '', '读前读后内容签名不一致 ⇒ 不得留下可复用签名')
+  assert.strictEqual(cacheA.contentHash, '', '内容不稳定时也不得留内容哈希基线（前置已证明它有非空值）')
+  assert.strictEqual(cacheA.active, null, '不得把读窗口内被替换的 active 当成下一轮基线')
+  assert.strictEqual(cacheA.counters.reloaded, reloadedAfterWarmA + 1, '不稳定读必须计入重载')
+  const reloadedAfterFirstA = cacheA.counters.reloaded
+  // 下一轮：签名仍恒定、加载健康，若基线被错误建立就会直接复用——必须真的重载并重读
+  const statCallsBeforeSecond = statCallsA.length
+  const readsBeforeSecond = counterA.reads
+  const secondA = loadFilterRulesCached(reuseOptions(dirA, counterA, cacheA, { statRulesFile: alternatingStat }))
+  assert.strictEqual(secondA.reused, false, '基线未建立 ⇒ 下一轮必须重载（签名没变也不得复用）')
+  assert.ok(counterA.reads > readsBeforeSecond, '下一轮必须真的重读规则文件')
+  assert.ok(statCallsA.length > statCallsBeforeSecond, '下一轮必须重新探签名（不得只靠上一轮的结论）')
+  assert.strictEqual(cacheA.counters.reloaded, reloadedAfterFirstA + 1, '两次不稳定读都必须计入重载（不得复用缓存计数）')
+
+  // 另一半：after 是 ioError（读后 stat 失败）同样不得建基线——缓存不能拿「探测不到」当作「没变」
+  const dirB = makeDir()
+  writeRules(dirB, 22, 'IO 版')
+  const counterB = { reads: 0 }
+  const cacheB = createRulesReuseCache()
+  const stableStatB = () => ({ status: 'ok', signature: 'stable-io', contentSignature: 'c-io-stable' })
+  const warmB = loadFilterRulesCached(reuseOptions(dirB, counterB, cacheB, { statRulesFile: stableStatB }))
+  assert.strictEqual(warmB.active.degraded, false, '前置：加载必须健康')
+  assert.match(cacheB.contentHash, /^[0-9a-f]{64}$/, '前置：健康读必须留下内容哈希基线（否则下面的清空断言空转）')
+  const reloadedAfterWarmB = cacheB.counters.reloaded
+  const readsBaselineB = counterB.reads
+  // 「读后」才失败：规则文件读入前（usable 检查 / before 探测）照常返回 ok，读入后的那次 stat 返回 ioError。
+  // 用读取计数判定，而不是写死「第几次调用」——实现调整 stat 次数也不会让这条用例失真。
+  const afterIoErrorStat = () => (counterB.reads > readsBaselineB
+    ? { status: 'ioError', signature: null, contentSignature: null }
+    : { status: 'ok', signature: 'frozen-io', contentSignature: 'c-io' })
+  const firstB = loadFilterRulesCached(reuseOptions(dirB, counterB, cacheB, { statRulesFile: afterIoErrorStat }))
+  assert.strictEqual(firstB.reused, false, '读后探测失败 ⇒ 本轮不得复用旧基线')
+  assert.strictEqual(firstB.active.degraded, false, '前置：加载必须健康（after 失败只影响基线，不影响本轮规则）')
+  assert.ok(counterB.reads >= readsBaselineB + 1, `首轮必须真读规则文件（实得 ${counterB.reads - readsBaselineB} 次）`)
+  assert.strictEqual(cacheB.signature, '', 'after = ioError ⇒ 不得留下签名基线')
+  assert.strictEqual(cacheB.contentHash, '', 'after = ioError ⇒ 不得留内容哈希基线（前置已证明它有非空值）')
+  assert.strictEqual(cacheB.active, null, 'after = ioError ⇒ 不得把 active 当作下一轮基线')
+  assert.strictEqual(cacheB.counters.reloaded, reloadedAfterWarmB + 1, '读后探测失败必须计入重载')
+  const reloadedAfterFirstB = cacheB.counters.reloaded
+  const readsAfterFirstB = counterB.reads
+  const secondB = loadFilterRulesCached(reuseOptions(dirB, counterB, cacheB, { statRulesFile: afterIoErrorStat }))
+  assert.strictEqual(secondB.reused, false, 'after 失败的那一轮不得让下一轮直接复用')
+  assert.ok(counterB.reads > readsAfterFirstB, '下一轮必须真的重读规则文件')
+  assert.strictEqual(cacheB.counters.reloaded, reloadedAfterFirstB + 1, '两次 ioError 读都必须计入重载（不得复用缓存计数）')
 })
 
 test('O1 签名短路：降级（损坏）轮不建基线，下一轮必须重试（不得把 corrupt 结果缓存住）', () => {
@@ -3430,6 +3514,7 @@ process.stdout.write(JSON.stringify({
   totalBytes: Store.FILTER_LIMITS.totalBytes,
   readMaxBytes: Store.FILTER_LIMITS.readMaxBytes,
   source: loaded.source,
+  degraded: Store.FILTER_LIMITS.degraded,
   revision: loaded.revision,
   error: loaded.error ? loaded.error.message : null
 }))
@@ -3449,40 +3534,29 @@ function bigLegitOverrideFilter () {
 
 test('F3 readMaxBytes 必须 ≥ 当前覆盖文件字节数：软上限之下已有大文件仍能读回（子进程实跑，区分 Math.max 分支）', () => {
   resetStoreStateForTests()
+  // 环境前提（不是被测分支）：探测失败（受限 CI runner/容器读不到 /proc 或 statfs 抛错）时
+  // computeFilterCapacity 走 degraded 分支，perField 一律回落 16,000 字符，本进程夹具最多
+  // ~192 KB，越不过「本档 totalBytes + 1024」的前置——那时红是环境，报错却会指向「实现回归」。
+  // 故只在探测成功（source='probe' 且非 degraded）时跑本用例，否则打印原因后跳过。
+  if (FILTER_LIMITS.degraded) {
+    const fixtureMax = (FILTER_MAIN_FIELDS.length + 2) * FILTER_FIELD_MAX_LEN * FILTER_BYTES_PER_CHAR
+    console.log(`  ⏭️ 跳过 F3 readMaxBytes 大文件用例：本进程预算 degraded=true（探测失败，perField 全回落 ${FILTER_FIELD_MAX_LEN} 字符），` +
+      `夹具最多 ${fixtureMax} B，无法越过前置 ${FILTER_LIMITS.totalBytes + 1024} B（本档 totalBytes=${FILTER_LIMITS.totalBytes}）；这是探测环境受限，不是实现回归`)
+    capacityCaseSkipped++
+    return
+  }
+  assert.strictEqual(FILTER_LIMITS.source, 'probe',
+    `前置：非 degraded 时 FILTER_LIMITS 必须来自本次探测（source=${FILTER_LIMITS.source}）`)
   const dir = makeDir()
   const paths = filterRulesPaths(dir)
   const text = JSON.stringify({ schema: 1, revision: 12, filter: bigLegitOverrideFilter() })
   const fileBytes = Buffer.byteLength(text, 'utf8')
-  assert.ok(fileBytes > TEST_SOFT_CAP_BYTES + 1024,
-    `前置：夹具必须 > totalBytes + 1024（${TEST_SOFT_CAP_BYTES + 1024}），否则测不出 Math.max 分支：实得 ${fileBytes}`)
-  writeRaw(paths.file, text)
-  const probe = spawnSync(process.execPath, ['-e', CAPACITY_READ_PROBE], {
-    encoding: 'utf8',
-    cwd: __dirname,
-    maxBuffer: 4 * 1024 * 1024,
-    env: {
-      ...process.env,
-      // 生产口径：容量文件与覆盖文件在同一个缓存目录（systemd/控制台就是这么注入的）。
-      XBK_CACHE_DIR: dir,
-      XBK_FILTER_SOFT_CAP_BYTES: String(TEST_SOFT_CAP_BYTES),
-      XBK_CAPACITY_PROBE_DIR: dir
-    }
-  })
-  const out = `${probe.stdout || ''}${probe.stderr || ''}`
-  assert.strictEqual(probe.status, 0, `预算探针必须正常结束：${out.slice(-600)}`)
-  const result = JSON.parse(String(probe.stdout).trim().split('\n').pop())
-  // 不钉死 totalBytes=524288：探测在极端资源下会回落 256 KiB（仍被 env 夹在 512 KiB 之内），
-  // 而夹具 > 525,312 ⇒ 无论 totalBytes 是 512 KiB 还是回落的 256 KiB，Math.max 分支都必须生效。
-  assert.ok(result.totalBytes <= TEST_SOFT_CAP_BYTES,
-    `前置：XBK_FILTER_SOFT_CAP_BYTES 必须把整份预算夹在 512 KiB 内（实得 ${result.totalBytes}）`)
-  assert.ok(fileBytes > result.totalBytes + 1024,
-    `前置：夹具必须越过「只用 totalBytes」的读硬顶（${fileBytes} vs ${result.totalBytes + 1024}）`)
-  assert.strictEqual(result.readMaxBytes, fileBytes + 1024,
-    `readMaxBytes 必须按当前文件字节数抬高（= ${fileBytes} + 1024）；只按 totalBytes 算得 ${result.totalBytes + 1024}，文件下一轮就被整份判 corrupt（实得 ${result.readMaxBytes}）`)
-  assert.strictEqual(result.source, 'override',
-    `大文件必须仍被读回、规则不得静默失效（source=${result.source}${result.error ? '：' + result.error : ''}）`)
-  assert.strictEqual(result.revision, 12)
-
+  // 前置按**本进程实际探测档**判（不是写死 512 KiB）：探测成功但被资源夹到更小 totalBytes 时，
+  // 夹具的 per-field 预算同步缩小，判据仍成立，不会让受限 runner 误红。
+  assert.ok(fileBytes > FILTER_LIMITS.totalBytes + 1024,
+    `前置：夹具必须 > 本档 totalBytes + 1024（${FILTER_LIMITS.totalBytes + 1024}），否则测不出 Math.max 分支：实得 ${fileBytes}`)
+  // 下面的 adoptSharedCapacity 子用例只用父进程夹具 + 自带容量文件，不读子进程探针结果——
+  // 因此必须放在「子进程预算档不一致 ⇒ 跳过」的护栏之前，否则该分支在子进程 degraded 时零覆盖。
   // 同形状的第二处接线：容量文件（另一进程钉住的更小预算）胜出时，adoptSharedCapacity 也必须把
   // 「当前文件字节数」重新喂给 layoutFilterCapacity。删掉那个 fileBytes 传参同样会退化成 256 KiB + 1024，
   // 盘上的大文件下一轮整份判 corrupt——故这里用同一份夹具直测以文件为准的分支。
@@ -3518,6 +3592,44 @@ test('F3 readMaxBytes 必须 ≥ 当前覆盖文件字节数：软上限之下�
   assert.strictEqual(adopted.totalBytes, FILTER_MIN_TOTAL_BYTES, '前置：容量文件胜出（以文件为准）')
   assert.strictEqual(adopted.readMaxBytes, fileBytes + 1024,
     `容量文件胜出时 readMaxBytes 仍必须按当前文件字节数抬高（实得 ${adopted.readMaxBytes}，期望 ${fileBytes + 1024}）`)
+  writeRaw(paths.file, text)
+  const probe = spawnSync(process.execPath, ['-e', CAPACITY_READ_PROBE], {
+    encoding: 'utf8',
+    cwd: __dirname,
+    maxBuffer: 4 * 1024 * 1024,
+    env: {
+      ...process.env,
+      // 生产口径：容量文件与覆盖文件在同一个缓存目录（systemd/控制台就是这么注入的）。
+      XBK_CACHE_DIR: dir,
+      XBK_FILTER_SOFT_CAP_BYTES: String(TEST_SOFT_CAP_BYTES),
+      XBK_CAPACITY_PROBE_DIR: dir
+    }
+  })
+  const out = `${probe.stdout || ''}${probe.stderr || ''}`
+  assert.strictEqual(probe.status, 0, `预算探针必须正常结束：${out.slice(-600)}`)
+  const result = JSON.parse(String(probe.stdout).trim().split('\n').pop())
+  assert.ok(result.totalBytes <= TEST_SOFT_CAP_BYTES,
+    `前置：XBK_FILTER_SOFT_CAP_BYTES 必须把整份预算夹在 512 KiB 内（实得 ${result.totalBytes}）`)
+  // 下面两条只看「当前 fileBytes 与子进程实得的 totalBytes」这对数值，不看父子是否同档：
+  // degraded 档 totalBytes 只会更小（256 KiB），夹具照样越过，Math.max 分支照样可判。
+  // 故必须排在「子进程预算档不一致 ⇒ 跳过」之前——否则受限 runner 上这两条核心断言被整段跳过，
+  // 实现里删掉 fileBytes 传参（readMaxBytes 退化成 totalBytes + 1024）也永远不红。
+  assert.ok(fileBytes > result.totalBytes + 1024,
+    `前置：夹具必须越过「只用 totalBytes」的读硬顶（${fileBytes} vs ${result.totalBytes + 1024}）`)
+  assert.strictEqual(result.readMaxBytes, fileBytes + 1024,
+    `readMaxBytes 必须按当前文件字节数抬高（= ${fileBytes} + 1024）；只按 totalBytes 算得 ${result.totalBytes + 1024}，文件下一轮就被整份判 corrupt（实得 ${result.readMaxBytes}）`)
+  // 余下断言依赖父子同档：父进程夹具按自己探测到的 perField 造，子进程若 degraded
+  // （256 KiB / 16,000）或预算更小，per-field 读上限装不下这份夹具（判 corrupt），红的是环境
+  // 而不是被测分支。故这些只在同档时执行，打印原因后跳过，不放宽任何被测断言。
+  if (result.degraded || result.totalBytes !== TEST_SOFT_CAP_BYTES) {
+    console.log(`  ⏭️ 跳过 F3 readMaxBytes 大文件用例的 source/revision 断言：探针子进程预算 ${result.totalBytes} B（degraded=${result.degraded}），` +
+      `低于父进程夹具所依据的 ${TEST_SOFT_CAP_BYTES} B 档；子进程 per-field 读上限装不下该夹具，属探测环境受限，不是实现回归`)
+    capacityCaseSkipped++
+    return
+  }
+  assert.strictEqual(result.source, 'override',
+    `大文件必须仍被读回、规则不得静默失效（source=${result.source}${result.error ? '：' + result.error : ''}）`)
+  assert.strictEqual(result.revision, 12)
 })
 
 test('F3 normalizeFilterLimits fail-closed：0/负数/NaN/缺字段/缺 totalBytes 逐项回落，读硬顶不得小于接受阈值', () => {
@@ -3756,6 +3868,81 @@ test('F3 加载期产出的 FILTER_LIMITS 自洽：两主字段、全字段写�
   assert.strictEqual(Object.isFrozen(FILTER_LIMITS.fieldMaxLen), true)
 })
 
+test('F3 加载期只探测一次并钉住：保存路径 0 次 /proc 重探测、fieldMaxLenOf 恒为冻结快照', () => {
+  // 判据：预算在 require 时探测一次后钉住（FILTER_LIMITS）。之后的保存校验与读盘都**不得**
+  // 重新探 /proc —— 实测 MemAvailable 4 分钟内摆动 18%，保存路径若重算，同一份规则会在两次
+  // 请求间被换一套上限。
+  // 桩必须打在真实入口上：xbk_filter_store.js 的探测默认参数是 fs.readFileSync / fs.statfsSync
+  // 的**调用时**属性查找，故替换 fs 上的同名函数即可覆盖真实代码路径（下面用正向对照证明）。
+  const realReadFileSync = fs.readFileSync
+  const realStatfsSync = typeof fs.statfsSync === 'function' ? fs.statfsSync : null
+  const procReads = []
+  let statfsCalls = 0
+  const snapshotBefore = Object.fromEntries(FILTER_RULE_FIELDS.map(field => [field, FILTER_LIMITS.fieldMaxLen[field]]))
+  const limitsBefore = { totalBytes: FILTER_LIMITS.totalBytes, readMaxBytes: FILTER_LIMITS.readMaxBytes }
+  const wanted = { schema: 1, revision: 3, filter: { pingbibiaoti: '保存路径', pingbitime: '5' } }
+  let saveResult
+  let loaded
+  try {
+    fs.readFileSync = function (target, ...rest) {
+      const name = String(target)
+      if (name.startsWith('/proc/') || name.startsWith('/sys/fs/cgroup')) procReads.push(name)
+      return realReadFileSync.call(this, target, ...rest)
+    }
+    fs.statfsSync = function (...args) {
+      statfsCalls += 1
+      return realStatfsSync ? realStatfsSync.apply(this, args) : { bavail: 1, bsize: 4096 }
+    }
+    saveResult = validateFilterRules(wanted, deps)
+    const dir = makeDir()
+    loaded = loadFilterRules({ cacheDir: dir, defaults: DEFAULTS, keyword: {} })
+  } finally {
+    fs.readFileSync = realReadFileSync
+    if (realStatfsSync) fs.statfsSync = realStatfsSync
+    else delete fs.statfsSync
+  }
+  assert.strictEqual(saveResult.ok, true, `前置：保存入参必须合法：${JSON.stringify(saveResult.errors)}`)
+  assert.strictEqual(loaded.source, 'default', '前置：空缓存目录按默认值加载')
+  assert.deepStrictEqual(procReads, [], `保存校验与读盘期间不得再探 /proc|/sys/fs/cgroup，实得 ${JSON.stringify(procReads)}`)
+  assert.strictEqual(statfsCalls, 0, `保存路径不得重探磁盘余量（statfsSync 调用 ${statfsCalls} 次）`)
+
+  // 单字段上限恒等于加载期冻结快照（不是「每次按当前资源重算」）：值不得漂移
+  for (const field of FILTER_RULE_FIELDS) {
+    // fieldMaxLenOf 的实现就是读 FILTER_LIMITS.fieldMaxLen，所以「fieldMaxLenOf === FILTER_LIMITS」
+    // 与「FILTER_LIMITS === snapshot」都是同源恒真（前者恒真、后者与上一行重复），已删除；
+    // 剩下的 fieldMaxLenOf(field) === snapshotBefore[field] 才是「保存/读盘后不受影响」的有效检测。
+    assert.strictEqual(fieldMaxLenOf(field), snapshotBefore[field], `${field} 的单字段上限必须等于加载期快照`)
+    assert.strictEqual(readFieldMaxLen(field), Math.max(FILTER_FIELD_MAX_LEN, snapshotBefore[field]))
+  }
+  // 未知字段返回 0（拒绝），绝不回落成「无限」；读端按今日常量兜底
+  assert.strictEqual(fieldMaxLenOf('__not_a_field__'), 0, '未知字段上限必须是 0（拒绝写入）')
+  assert.strictEqual(readFieldMaxLen('__not_a_field__'), FILTER_FIELD_MAX_LEN)
+  assert.deepStrictEqual(
+    { totalBytes: FILTER_LIMITS.totalBytes, readMaxBytes: FILTER_LIMITS.readMaxBytes },
+    limitsBefore,
+    '整份预算也必须是加载期钉住的值（保存路径不重算）'
+  )
+
+  // 正向对照：同一个桩在真实探测链上必须计数 > 0——否则上面的 0 只是「桩没接上真实入口」。
+  // resolveFilterLimits 只在模块加载跑一次，这里显式再调一次（cacheDir/env 都为空 ⇒ 不写容量文件）。
+  const realWarn = console.warn
+  let procReadsSeenByControl = 0
+  try {
+    fs.readFileSync = function (target, ...rest) {
+      const name = String(target)
+      if (name.startsWith('/proc/') || name.startsWith('/sys/fs/cgroup')) procReadsSeenByControl += 1
+      return realReadFileSync.call(this, target, ...rest)
+    }
+    console.warn = () => {}
+    resolveFilterLimits({ cacheDir: '', env: {} })
+  } finally {
+    fs.readFileSync = realReadFileSync
+    console.warn = realWarn
+  }
+  assert.ok(procReadsSeenByControl > 0,
+    '正向对照：桩必须能截到真实探测链的 /proc 读取（0 次说明桩没覆盖真实入口，上面的 0 次不算数）')
+})
+
 // ===== 路径 helper =====
 
 test('filterRulesPaths 固定文件名与备份名，备份 revision 防路径穿越', () => {
@@ -3813,4 +4000,5 @@ if (process.env.XBK_FILTER_STORE_ASYNC_PROBE === '1') {
 
 console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
 console.log(`源码形状断言跳过 ${sourceShapeSkipped} 条（Stryker 插桩沙箱）`)
+console.log(`容量用例因探测环境跳过 ${capacityCaseSkipped} 条（degraded / 子进程预算档不一致）`)
 if (fail === 0) fs.rmSync(tmp, { recursive: true, force: true })
