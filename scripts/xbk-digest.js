@@ -4,14 +4,16 @@
 // ============================================================
 // 线报时段汇总推送（xbk-digest）
 // ============================================================
-// 用途：把「今天 / 昨天 / 最近 N 条 / 任意起止日期」已经推送过的线报合并成**一条** WxPusher 消息。
+// 用途：把「今天 / 昨天 / 最近 N 条 / 任意起止日期」已经推送过的线报整理成手机可读的汇总消息
+// （整批塞得进 1 条就 1 条；超过 65,535 字节按整条切分多条）发给 WxPusher。
 // 数据只来自控制台消息列表接口（`GET /api/messages`，已剔除被过滤条目），不抓源站、不绕过过滤器。
 //
-// 设计口径（与需求文档一一对应）：
-//   1. 一条消息：不论多少条目都只调用一次 sendNotify。
+// 设计口径（与需求文档一一对应，2026-12-07 改）：
+//   1. 一条优先：整批完整渲染能塞进 1 条就发 1 条；超过 65,535 字节按「整条」切分多条，
+//      标题与页尾写「第 k/n 条消息」，不压缩正文、不隐藏原文入口、不省略分类、不丢条目。
 //   2. 每条完整：HH:MM 时间、可点击标题、价格（有则显示）、分类、正文、可见原文链接。
-//   3. 字节上限内的固定降级阶梯：正文压缩 → 隐藏可见原文链接 → 省略分类 → 截断条目；
-//      每一档都在消息里写明当前级别，不静默丢内容。
+//   3. 唯一截断：只有「单个条目 + 它所在消息的页头/页尾」自身就超限时，才截断这一条的正文
+//      并注明「正文过长已截断」；没有降级档（正文压缩档 / 紧凑档 / 省略分类档都不存在）。
 //   4. 时区：日期与 HH:MM 一律按 UTC+8（上海）计算，与宿主 TZ 无关。
 //   5. 失败显式：配置/令牌错=2，控制台错=3，构造超限=4，推送拒收=5；绝不打印令牌。
 //   6. 默认预览、`--send` 才真发。
@@ -28,9 +30,11 @@ const path = require('node:path')
 const http = require('node:http')
 const https = require('node:https')
 
-// WxPusher 单条 content 的硬上限（UTF-8 字节）。不减余量：上限本身已是硬拒绝线，
-// 留白会让本来能放下的内容被无谓降级；构造完成后仍按同一常量复核。
+// WxPusher 单条 content 的硬上限（UTF-8 字节）。分条时主动留 512B 余量：
+// 上限是硬拒绝线，贴线构造一旦上游清洗/追加字符就会整条被拒（审查 N7）。
 const MAX_CONTENT_BYTES = 65535
+const PACK_MARGIN_BYTES = 512
+const PACK_LIMIT = MAX_CONTENT_BYTES - PACK_MARGIN_BYTES
 const MAX_PAGES = 500 // 控制台列表接口自身的上限（每页 20 条 ⇒ 10,000 条）
 const PAGE_SIZE = 20
 const FETCH_CONCURRENCY = 4
@@ -46,17 +50,22 @@ function byteLength (s) {
   return Buffer.byteLength(String(s), 'utf8')
 }
 
-// 手机微信里的层级（全部走内联样式：推送出口实测原样保留 style 属性）。
-// 刻意不用任何背景色/白色卡片：深色模式下不做死白底块，标题用 color:inherit 跟随主题。
-// 灰阶选 #767f8a：白底对比 ~4.0、深底（#191919）~4.4，两种主题都不会「灰到看不清」。
+// 手机微信里的层级（全部走内联样式：推送出口实测原样保留 style 属性；<style> 会被
+// sanitizeDecodedHtml 的主动标签清洗整段移除，所以不能用媒体查询）。
+// 灰阶一律 color:inherit + opacity：黑字/白字由客户端主题决定，opacity 只是把层级压低，
+// 白底（#fff 上的黑字）与深底（#191919 上的白字）实测复合对比度都 ≥6.1:1（审查 B5）：
+//   meta/link .62 → 深底 7.39:1 / 白底 6.19:1；body .74 → 深底 9.98:1 / 白底 10.05:1。
+// 分隔线用固定 #949494：白底 3.0:1（旧 #e5e7eb 只有 1.24:1，等于看不见），
+// 深底 5.8:1（旧 #e5e7eb 是 14.2:1 的刺眼白线）；单一内联色无法同时满足两套主题，
+// 这是取「白底可见、深底不刺眼」的折中。
 const STYLE = {
-  meta: 'color:#767f8a;font-size:12px',
+  meta: 'color:inherit;opacity:.62;font-size:12px',
   title: 'color:inherit;text-decoration:none',
-  price: 'color:#d9480f;font-weight:600',
-  body: 'color:#6b7280;font-size:14px',
-  link: 'color:#767f8a;font-size:12px;text-decoration:none',
-  notice: 'color:#b35c00',
-  rule: 'border:none;border-top:1px solid #e5e7eb;margin:12px 0'
+  price: 'color:#d9480f;font-weight:600;white-space:nowrap',
+  body: 'color:inherit;opacity:.74;font-size:14px',
+  link: 'color:inherit;opacity:.62;font-size:12px;text-decoration:none',
+  notice: 'color:inherit;font-weight:600;font-size:12px',
+  rule: 'border:none;border-top:1px solid #949494;margin:12px 0'
 }
 
 class DigestError extends Error {
@@ -76,18 +85,35 @@ function shanghaiDate (date = new Date()) {
   return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`
 }
 
+// 解析 YYYY-MM-DD：格式错与「日历上不存在」分开报（审查 N6：2026-02-30 曾报成格式非法）。
+function parseYmd (ymd) {
+  const s = String(ymd === null || ymd === undefined ? '' : ymd)
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s)
+  if (!m) throw new DigestError(`日期格式非法：${s}（应为 YYYY-MM-DD）`, 2)
+  const year = Number(m[1])
+  const month = Number(m[2])
+  const day = Number(m[3])
+  const dt = new Date(Date.UTC(year, month - 1, day))
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) {
+    throw new DigestError(`日期不存在：${s}（该日期不在日历上）`, 2)
+  }
+  return { year, month, day }
+}
+
 // 在 YYYY-MM-DD 上加减天数（纯日历运算，跨月/跨年安全）。
 function addDays (ymd, delta) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd || ''))
-  if (!m) throw new DigestError(`日期格式非法：${ymd}（应为 YYYY-MM-DD）`, 2)
-  const base = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
-  const next = new Date(base + delta * 86400000)
+  const { year, month, day } = parseYmd(ymd)
+  const next = new Date(Date.UTC(year, month - 1, day) + delta * 86400000)
   return `${next.getUTCFullYear()}-${pad2(next.getUTCMonth() + 1)}-${pad2(next.getUTCDate())}`
 }
 
 function isYmd (s) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))) return false
-  return addDays(s, 0) === s
+  try {
+    parseYmd(s)
+    return true
+  } catch (e) {
+    return false
+  }
 }
 
 // 时间戳（秒）→ 上海时区的 HH:MM；非法回退到接口给的 shorttime，再回退 --:--。
@@ -103,6 +129,24 @@ function hmOf (ts, fallback) {
 
 // ---------------- 文本/链接安全化 ----------------
 const FULLWIDTH = new Map([['&', '＆'], ['<', '＜'], ['>', '＞'], ['"', '＂']])
+const NAMED_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
+
+// 只解一轮 HTML 实体：真实正文里出现过「＆gt;」（先全角化再解码就晚了，审查 N1）。
+// 刻意不递归：`&amp;lt;` 解成 `&lt;` 文本，而不是继续变成 `<`。
+function decodeEntitiesOnce (value) {
+  return String(value === null || value === undefined ? '' : value).replace(
+    /&(#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g,
+    (m, code) => {
+      if (code[0] === '#') {
+        const hex = code[1] === 'x' || code[1] === 'X'
+        const num = Number.parseInt(hex ? code.slice(2) : code.slice(1), hex ? 16 : 10)
+        return Number.isFinite(num) && num > 0 && num <= 0x10ffff ? String.fromCodePoint(num) : m
+      }
+      const hit = NAMED_ENTITIES[code.toLowerCase()]
+      return hit === undefined ? m : hit
+    }
+  )
+}
 
 // 文本字段：去掉控制字符、全角化 HTML 元字符（见文件头「安全注意」）。
 function safeText (value, maxLen) {
@@ -123,16 +167,17 @@ function countChars (s) {
   return Array.from(String(s === null || s === undefined ? '' : s)).length
 }
 
-// 比较用的归一：去掉空白与 Unicode 标点/符号，统一小写。标题与正文重复判定用这一份口径，
-// 因此「标点/空格不同但文字相同」也算重复（需求 4.2）。
+// 比较用的归一：去掉空白与 Unicode 标点，统一小写。**不剥符号**：emoji 属于 \p{S}，
+// 剥掉会让「🐟上可以…」这类标题在逐码点比较时错位（审查 N3：去重失效/误隐藏）。
 function normCompare (s) {
   return String(s === null || s === undefined ? '' : s)
     .normalize('NFKC')
     .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]+/gu, '')
+    .replace(/[\s\p{P}]+/gu, '')
 }
 
 // 正文开头若是标题的重复，剥掉重复前缀；剥完为空则整段正文不再显示。
+// 按 Unicode 码点前进（代理对算一个字符），逐码点累积到归一值等于标题为止。
 // 只在标题归一后 ≥6 字时启用：太短的标题（如「好价」）会把正文里正常的开头误当重复。
 function stripDuplicateTitle (title, body) {
   const nt = normCompare(title)
@@ -140,17 +185,18 @@ function stripDuplicateTitle (title, body) {
   if (!nt || !text) return text
   // 完全相等：无论标题多短都整段省略（短标题的正文重复同样刺眼）。
   if (normCompare(text) === nt) return ''
-  if (nt.length < 6) return text
+  if (countChars(nt) < 6) return text
   if (!normCompare(text).startsWith(nt)) return text
-  let acc = ''
-  let i = 0
-  while (i < text.length && acc.length < nt.length) {
-    const ch = text[i]
-    acc += normCompare(ch)
-    i++
+  let consumed = ''
+  for (const ch of Array.from(text)) {
+    consumed += ch
+    const norm = normCompare(consumed)
+    if (norm === nt) {
+      return text.slice(consumed.length).replace(/^[\s，,。.：:；;、!！?？~～…—–-]+/, '').trim()
+    }
+    if (norm.length > nt.length || !nt.startsWith(norm)) return text
   }
-  if (acc !== nt) return text
-  return text.slice(i).replace(/^[\s，,。.：:；;、!！?？~～…—–-]+/, '').trim()
+  return text
 }
 
 // 分类只留末一到两级（「微博线报-线报活动-淘宝」→「线报活动·淘宝」），过长再截到 12 字。
@@ -164,19 +210,46 @@ function shortCat (value) {
   return out
 }
 
-// 正文归一：折叠多余空行、去首尾空白（保留段落内的单换行）。
+// 正文归一：先解一轮实体（否则 `&gt;` 会被全角化成 `＆gt;`），再折叠多余空行、去首尾空白。
 function normalizeBody (value) {
-  let s = value === null || value === undefined ? '' : String(value)
+  let s = decodeEntitiesOnce(value)
   s = s.replace(/\r\n?/g, '\n').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
   return s
 }
 
-// URL 只接受 http(s)；相对路径拼 baseUrl。属性值里的引号/尖括号/空白一律百分号编码
-// （推送出口会把实体解码回裸字符，`&quot;` 挡不住属性截断）。
+// 「不是给人读的正文」：纯 URL、小程序路径、query 参数墙、无空格长串（审查 B4）。
+// 这些内容在 390px 下会折 12 行、把消息撑成参数墙，替换成一句提示 + 保留「打开原文」入口。
+// 判据刻意保守：含中文/日文或正常空格分词的正文一律不碰（3 万字长文必须照常渲染）。
+function isNonProseBody (value) {
+  const s = String(value === null || value === undefined ? '' : value).trim()
+  if (!s) return false
+  if (/^(?:#?小程序:\/\/|https?:\/\/)\S+$/i.test(s)) return true
+  const hasCjk = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(s)
+  // 参数墙：无中文且 =/&/? 密度高（哪怕中间夹了空格或被实体解码出的引号）。
+  const params = (s.match(/[=&?]/g) || []).length
+  if (!hasCjk && s.length >= 60 && params >= 3) return true
+  if (!hasCjk && !/\s/.test(s) && s.length >= 60) {
+    // 单行无空格长串：query/参数、路径、base64 风格 token
+    if (/[=&?%]/.test(s) || (s.match(/\//g) || []).length >= 2 || /^[A-Za-z0-9+/=_-]{60,}$/.test(s)) return true
+  }
+  if (s.includes('\n')) {
+    const lines = s.split('\n').map((line) => line.trim()).filter(Boolean)
+    if (lines.length >= 2 && lines.every((line) => line.length >= 8 && !/[\u3400-\u9fff]/.test(line) && /[=&/?]/.test(line))) {
+      return true
+    }
+  }
+  return false
+}
+
+// URL 只接受 http(s)；相对路径拼 baseUrl。属性值里的引号/尖括号/反引号一律百分号编码，
+// 并且**任何 HTML 实体形态的片段都整条拒绝**：推送出口会 `decodeHtmlEntities` 再
+// `sanitizeDecodedHtml`，`&quot;` 解码成裸引号会截断 href、注入 style/伪造标签（审查 C1）。
+// 只把 `&amp;` 还原成参数分隔符 `&`，其余 `&...;` 一律视为不可信。
 function absoluteUrl (raw, baseUrl) {
   let s = raw === null || raw === undefined ? '' : String(raw).trim()
   if (!s) return ''
-  s = s.replace(/[\u0000-\u0020\u007f]/g, '')
+  s = s.replace(/[\u0000-\u0020\u007f]/g, '').replace(/&amp;/gi, '&')
+  if (/&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/.test(s)) return ''
   if (s.startsWith('//')) return '' // 协议相对 URL 会换域，直接丢弃
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
     if (!/^https?:\/\//i.test(s)) return '' // javascript: / data: 等一律丢弃
@@ -217,11 +290,13 @@ function normalizeItem (raw, baseUrl) {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(dateRaw)
     ? dateRaw
     : (ts > 0 ? shanghaiDate(new Date(ts * 1000)) : '')
+  const body = stripDuplicateTitle(title, normalizeBody(raw.content !== undefined && raw.content !== null ? raw.content : raw.content_html))
   return {
     id,
     key: id || `${url}|${date}|${String(raw.shorttime || '')}|${title}`,
     title,
-    body: stripDuplicateTitle(title, normalizeBody(raw.content !== undefined && raw.content !== null ? raw.content : raw.content_html)),
+    body,
+    nonProse: isNonProseBody(body),
     price: priceText(raw.price),
     cat: shortCat(raw.catename),
     url,
@@ -256,9 +331,9 @@ function sortItems (items) {
 }
 
 // ---------------- 消息渲染与按字节分条 ----------------
-// 内容完整优先：整批能塞进 1 条就 1 条；超过 65,535 字节就按整条切分（第 k/n 条）。
-// 不压缩正文、不隐藏「打开原文 ›」、不省略分类、不丢条目。唯一例外是「单个条目 + 页头」
-// 自身就超限——此时只截断这一条的正文并注明，其他条目一律完整。
+// 内容完整优先：整批能塞进 1 条就 1 条；超过 65,535 字节就按整条切分（第 k/n 条消息）。
+// 不压缩正文、不隐藏「打开原文 ›」、不省略分类、不丢条目。唯一例外是「单个条目 +
+// 它实际所在消息的页头/页尾」就放不下——此时只截断这一条的正文并注明，其他条目一律完整。
 
 // 标题本身是链接/小程序路径时改写成可读短名（需求 4.1：任何位置都不出现裸 URL）。
 function prettyTitle (raw) {
@@ -282,8 +357,21 @@ function titleHtml (item) {
   return `<a href="${item.url}" style="${STYLE.title}"><b>${display}</b></a>`
 }
 
+// 标题里已经有同一个金额（含 16.9 / 16.90 归一）时不再重复显示价格（审查 B1）。
+// 只比数字 token：标题里的「2 件」不会被当成价格 2 元（只有 price 命中才判重）。
+function titleHasPrice (title, price) {
+  if (!price) return false
+  const want = Number(price)
+  if (!Number.isFinite(want)) return false
+  const nums = String(title === null || title === undefined ? '' : title).match(/\d+(?:\.\d+)?/g) || []
+  return nums.some((n) => Number(n) === want)
+}
+
+// 价格固定在标题下一行左侧（390px 下同行右对齐会被标题挤到下一行孤零零一条），
+// white-space:nowrap 保证价格本身绝不拆行；整条最多出现一次（审查 B1）。
 function priceHtml (item) {
-  return item.price ? ` <span style="${STYLE.price}">¥${safeText(item.price)}</span>` : ''
+  if (!item.price || titleHasPrice(item.title, item.price)) return ''
+  return `<br><span style="${STYLE.price}">¥${safeText(item.price)}</span>`
 }
 
 function metaHtml (item) {
@@ -296,24 +384,36 @@ function noteBlock (note) {
   return note ? `<br><span style="${STYLE.notice}">（${safeText(note)}）</span>` : ''
 }
 
-// 完整卡片：时间/分类 → 加粗可点标题 → 价格 → 正文 → 原文入口。任何条数都不降级。
+// 完整卡片：时间/分类 → 加粗可点标题 → 价格（标题下一行）→ 正文 → 原文入口。
+// 任何条数都不降级；正文是参数墙/链接时只换成一句提示，原文入口照旧（审查 B4）。
 function renderItem (item) {
-  const bodyText = item.body ? safeText(item.body).replace(/\n/g, '<br>') : ''
-  const bodyHtml = bodyText ? `<br><span style="${STYLE.body}">${bodyText}</span>` : ''
+  const bodyHtml = item.nonProse
+    ? `<br><span style="${STYLE.notice}">（正文为链接参数，点「打开原文」查看）</span>`
+    : (item.body ? `<br><span style="${STYLE.body}">${safeText(item.body).replace(/\n/g, '<br>')}</span>` : '')
   const linkRow = item.url ? `<br><a href="${item.url}" style="${STYLE.link}">打开原文 ›</a>` : ''
   return `${metaHtml(item)}<br>${titleHtml(item)}${priceHtml(item)}${bodyHtml}${linkRow}${noteBlock(item.note)}`
 }
 
+// 页头：本条条数 + 本条时间范围，再给「第 k/n 条消息」与总量/总范围（审查 B2）。
+// 单条消息不带 k/n（避免把「1/1 条消息」写得像只有 1 条线报）。
 function chunkHeader (meta) {
-  const idx = meta.count > 1 ? ` · 第 ${meta.index}/${meta.count} 条` : ''
+  const multi = meta.count > 1
+  const local = multi
+    ? `本条 ${meta.chunkTotal} 条 · ${safeText(meta.chunkSpan)}`
+    : `共 ${meta.total} 条 · ${safeText(meta.span)}`
+  // 390px 下把「第 k/n 条消息 + 总量」另起一行：一行塞不下会把时间范围从连字符处劈开。
+  const tail = multi
+    ? `<br>（第 ${meta.index}/${meta.count} 条消息，共 ${meta.total} 条线报 · ${safeText(meta.span)}）`
+    : '（北京时间）'
   return `<b>${safeText(meta.title)}</b><br>` +
-    `<span style="${STYLE.meta}">共 ${meta.total} 条 · ${safeText(meta.span)}（北京时间）${idx}</span>`
+    `<span style="${STYLE.meta}">${local}${tail}</span>`
 }
 
+// 页脚：明确「条消息」与「条线报」是两个量，并写清后面还有几条（审查 B3）。
 function chunkFooter (meta) {
   if (meta.count <= 1) return ''
-  const tail = meta.index === meta.count ? ' · 完' : ''
-  return `<span style="${STYLE.meta}">（第 ${meta.index}/${meta.count} 条，共 ${meta.total} 条${tail}）</span>`
+  const tail = meta.index === meta.count ? ' · 完' : `；后面还有 ${meta.count - meta.index} 条`
+  return `<span style="${STYLE.meta}">（第 ${meta.index}/${meta.count} 条消息 · 本条 ${meta.chunkTotal} 条，共 ${meta.total} 条线报${tail}）</span>`
 }
 
 const CHUNK_RULE = `<hr style="${STYLE.rule}">`
@@ -331,15 +431,30 @@ function buildChunkHtml (items, meta) {
   return parts.join('<br>')
 }
 
-// 「单个条目自身 + 页头」就超限时才走的极端分支：先压正文，正文压到 0 仍不行再压标题，
-// 两者都注明原因；除此之外任何情况都不截断。
-function ensureSingleFits (item, meta, limit) {
-  const base = { ...meta, index: 1, count: 1 }
-  const budget = limit - Buffer.byteLength(chunkHeader(base), 'utf8') - JOIN_BYTES
-  if (Buffer.byteLength(renderItem(item), 'utf8') <= budget) return item
+// 页头+页脚占用的字节（含页头与首条、末条与页脚之间的 <br>）：
+// 分条预算必须按「该条实际所在消息」的页头/页脚算，不能按 1/1 页头算（审查 A1）。
+function chunkOverhead (meta, index, count, chunkTotal, chunkSpan) {
+  const m = { ...meta, index, count, chunkTotal, chunkSpan }
+  const footer = chunkFooter(m)
+  return byteLength(chunkHeader(m)) + (footer ? 2 * JOIN_BYTES + byteLength(footer) : JOIN_BYTES)
+}
+
+// 「单个条目自身 + 所在消息页头/页脚」就超限时才走的极端分支：先压正文，正文压到 0
+// 仍不行再压标题，两者都注明原因；除此之外任何情况都不截断。
+// pos 是该条实际会落在的消息位置（index/count/chunkSpan）；不传时按 1/1 估算。
+function ensureSingleFits (item, meta, limit, pos) {
+  const m = {
+    ...meta,
+    index: pos && pos.index ? pos.index : 1,
+    count: pos && pos.count ? pos.count : 1,
+    chunkTotal: pos && pos.chunkTotal !== undefined ? pos.chunkTotal : 1,
+    chunkSpan: pos && pos.chunkSpan !== undefined ? pos.chunkSpan : (meta.span || '—')
+  }
+  const budget = limit - chunkOverhead(m, m.index, m.count, m.chunkTotal, m.chunkSpan)
+  if (byteLength(renderItem(item)) <= budget) return item
   const body = String(item.body || '')
-  const bodyFits = (n) => Buffer.byteLength(
-    renderItem({ ...item, body: truncateChars(body, n), note: '正文过长已截断' }), 'utf8') <= budget
+  const bodyFits = (n) => byteLength(
+    renderItem({ ...item, body: truncateChars(body, n), note: '正文过长已截断' })) <= budget
   if (bodyFits(0)) {
     let lo = 0
     let hi = countChars(body)
@@ -351,8 +466,8 @@ function ensureSingleFits (item, meta, limit) {
     return { ...item, body: truncateChars(body, best), note: '正文过长已截断' }
   }
   const title = String(item.title || '')
-  const titleFits = (n) => Buffer.byteLength(
-    renderItem({ ...item, title: truncateChars(title, n), body: '', note: '标题过长已截断' }), 'utf8') <= budget
+  const titleFits = (n) => byteLength(
+    renderItem({ ...item, title: truncateChars(title, n), body: '', note: '标题过长已截断' })) <= budget
   if (!titleFits(1)) {
     throw new DigestError(`单条内容即使截断标题仍超过上限 ${limit} 字节，无法构造消息`, 4)
   }
@@ -366,69 +481,96 @@ function ensureSingleFits (item, meta, limit) {
   return { ...item, title: truncateChars(title, best), body: '', note: '标题过长已截断' }
 }
 
+// 区间内的首末时间（items 已按时间升序）。只看首尾：多天 ⇔ 首尾日期不同。
+function spanOfRange (first, last) {
+  if (!first || !last) return '—'
+  return first.date !== last.date
+    ? `${first.date} ${first.hm} – ${last.date} ${last.hm}`
+    : `${first.hm} – ${last.hm}`
+}
+
 // 贪心装箱：按顺序把整条塞进当前消息，塞不下就收口开下一条（不重排、不拆条）。
-// countGuess 只影响页头「第 k/n 条」的字符宽度，先用小值试，稳定后按真实条数重排。
+// 每条字节按「当前组真实的条数/时间范围」重算页头页脚，不用固定估计值。
 function packLayout (rendered, meta, limit, countGuess) {
   const layouts = []
   let cur = []
-  let bytes = 0
-  let index = 1
-  const startBytes = (i) => {
-    const m = { ...meta, index: i, count: countGuess }
-    const footer = chunkFooter(m)
-    return Buffer.byteLength(chunkHeader(m), 'utf8') + JOIN_BYTES +
-      (footer ? JOIN_BYTES + Buffer.byteLength(footer, 'utf8') : 0)
-  }
+  let sum = 0
   for (const entry of rendered) {
     if (cur.length === 0) {
       cur = [entry]
-      bytes = startBytes(index) + entry.bytes
+      sum = entry.bytes
       continue
     }
-    const add = 2 * JOIN_BYTES + CHUNK_RULE_BYTES + entry.bytes
-    if (bytes + add > limit) {
+    const index = layouts.length + 1
+    const total = cur.length + 1
+    const span = spanOfRange(cur[0].item, entry.item)
+    const bytes = chunkOverhead(meta, index, countGuess, total, span) + sum + entry.bytes +
+      cur.length * (2 * JOIN_BYTES + CHUNK_RULE_BYTES)
+    if (bytes > limit) {
       layouts.push(cur)
-      index += 1
       cur = [entry]
-      bytes = startBytes(index) + entry.bytes
+      sum = entry.bytes
     } else {
       cur.push(entry)
-      bytes += add
+      sum += entry.bytes
     }
   }
   if (cur.length) layouts.push(cur)
   return layouts
 }
 
-function packChunks (items, meta, limit = MAX_CONTENT_BYTES) {
+function packChunks (items, meta, limit = PACK_LIMIT) {
   if (items.length === 0) {
-    const m = { ...meta, index: 1, count: 1 }
+    const m = { ...meta, index: 1, count: 1, chunkTotal: 0, chunkSpan: '—' }
     const html = buildChunkHtml([], m)
     return { count: 1, chunks: [{ index: 1, count: 1, items: [], html, bytes: byteLength(html) }] }
   }
-  const prepared = items.map((item) => ensureSingleFits(item, meta, limit))
-  const rendered = prepared.map((item) => ({ item, bytes: Buffer.byteLength(renderItem(item), 'utf8') }))
-  let count = 1
-  let layout = []
-  for (let round = 0; round < 8; round++) {
-    layout = packLayout(rendered, meta, limit, count)
-    if (layout.length === count) break
-    count = layout.length
-  }
-  if (layout.length !== count) {
-    throw new DigestError(`分条未收敛（估计 ${count} 条，实际 ${layout.length} 条），拒绝构造不确定的消息`, 4)
-  }
-  const chunks = layout.map((group, i) => {
-    const m = { ...meta, index: i + 1, count }
-    const html = buildChunkHtml(group.map((entry) => entry.item), m)
-    return {
-      index: i + 1,
-      count,
-      items: group.map((entry) => entry.item),
-      html,
-      bytes: byteLength(html)
-    }
+  // 先用「最宽的页头页脚」截断超大条目（999/999 + 区间），保证它落到任何一条都不会超限。
+  const worst = { index: 999, count: 999, chunkTotal: 999, chunkSpan: meta.span }
+  const prepared = items.map((item) => ensureSingleFits(item, meta, limit, worst))
+  const rendered = prepared.map((item) => ({ item, bytes: byteLength(renderItem(item)) }))
+  const buildChunks = (groups, total) => groups.map((group, i) => {
+    const chunkItems = group.map((entry) => entry.item)
+    const m = { ...meta, index: i + 1, count: total, chunkTotal: chunkItems.length, chunkSpan: spanOf(chunkItems) }
+    const html = buildChunkHtml(chunkItems, m)
+    return { index: i + 1, count: total, items: chunkItems, html, bytes: byteLength(html) }
   })
+  const solve = () => {
+    let guess = 1
+    let layout = []
+    for (let round = 0; round < 8; round++) {
+      layout = packLayout(rendered, meta, limit, guess)
+      if (layout.length === guess) return layout
+      guess = layout.length
+    }
+    throw new DigestError(`分条未收敛（估计 ${guess} 条，实际 ${layout.length} 条），拒绝构造不确定的消息`, 4)
+  }
+  let layout = solve()
+  let count = layout.length
+  let chunks = buildChunks(layout, count)
+  // 安全网：极端宽字符/超大页头仍超限时，按这一条实际所在消息的页头页脚精确重截后重排。
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const bad = chunks.find((chunk) => chunk.bytes > limit)
+    if (!bad) break
+    if (bad.items.length !== 1) {
+      throw new DigestError(`第 ${bad.index}/${bad.count} 条为 ${bad.bytes} 字节且含 ${bad.items.length} 条，无法在不拆条的前提下修复`, 4)
+    }
+    const over = bad.items[0]
+    const fixed = ensureSingleFits(over, meta, limit, {
+      index: bad.index,
+      count,
+      chunkTotal: 1,
+      chunkSpan: spanOfRange(over, over)
+    })
+    if (fixed === over) {
+      throw new DigestError(`第 ${bad.index}/${bad.count} 条为 ${bad.bytes} 字节，截断后仍超限`, 4)
+    }
+    const at = rendered.findIndex((entry) => entry.item === over)
+    rendered[at] = { item: fixed, bytes: byteLength(renderItem(fixed)) }
+    layout = solve()
+    count = layout.length
+    chunks = buildChunks(layout, count)
+  }
   // 守恒 + 不超限：任何一条不满足都直接失败，绝不静默丢条目或发出超限消息。
   const total = chunks.reduce((sum, chunk) => sum + chunk.items.length, 0)
   if (total !== items.length) {
@@ -468,10 +610,11 @@ const USAGE = `线报时段汇总推送（xbk-digest）
   XBK_DIGEST_SEND_MODULE   推送模块路径（默认 <仓库根>/xbk_sendNotify_slim.js）
   XBK_DIGEST_TIMEOUT_MS    控制台请求超时（默认 ${DEFAULT_TIMEOUT_MS}）
 
-分条：内容完整优先。整批能塞进 1 条就发 1 条；超过 65,535 字节按整条切分，标题与页尾
-      标注「第 k/n 条」，不压缩正文、不隐藏原文入口、不省略分类、不丢条目（需求 3.1/3.4）。
+分条：内容完整优先。整批能塞进 1 条就发 1 条；超过 65,535 字节按整条切分，页头与页尾
+      标注「第 k/n 条消息」与本条条数，不压缩正文、不隐藏原文入口、不省略分类、不丢条目（需求 3.1/3.4）。
+      分条预算留 512B 余量；唯一截断是单条自身+所在消息页头页尾超限并注明。
 
-退出码：0 成功/预览 · 2 用法或令牌缺失 · 3 控制台不可达 · 4 单条自身超限无法构造 · 5 推送失败
+退出码：0 成功/预览 · 2 用法/令牌/日期不存在 · 3 控制台或抓取不完整 · 4 单条自身超限无法构造 · 5 推送失败
 `
 
 function parseArgs (argv, now = new Date()) {
@@ -506,7 +649,7 @@ function parseArgs (argv, now = new Date()) {
       if (opts.n < 1 || opts.n > 1000) throw new DigestError(`--last 超出范围（1~1000）：${raw}`, 2)
     } else if (arg === '--from' || arg === '--to') {
       const raw = need(++i, arg)
-      if (!isYmd(raw)) throw new DigestError(`日期格式非法：${raw}（应为 YYYY-MM-DD）`, 2)
+      parseYmd(raw) // 格式错=「格式非法」，日历上不存在=「日期不存在」（审查 N6）
       if (arg === '--from') {
         if (opts.mode && opts.mode !== 'range') throw new DigestError('--from 不能与 --today/--yesterday/--last 同用', 2)
         opts.mode = 'range'
@@ -643,12 +786,24 @@ async function mapPool (list, limit, worker) {
   return results
 }
 
-// 按日期区间取全部页。第一页决定页数；其余页并发抓取后按页序拼接，
-// 再统一去重/排序（期间新增的重复项由 id 去重吸收）。
-async function fetchRange (get, from, to) {
+// 原始条目去重键（与 fetchLast 同一口径）。
+function rawKey (item, fallback) {
+  const id = item && (item.id !== undefined && item.id !== null ? item.id : item.rowKey)
+  return id === undefined || id === null || id === '' ? fallback : `id:${id}`
+}
+
+function uniqueRawCount (items) {
+  const seen = new Set()
+  items.forEach((item, i) => seen.add(rawKey(item, `#${i}`)))
+  return seen.size
+}
+
+// 按日期区间取全部页。第一页决定页数；其余页并发抓取后按页序拼接。
+async function fetchRangeOnce (get, from, to) {
   const first = await get(`from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&page=1`)
   if (!first || !Array.isArray(first.items)) throw new DigestError('控制台响应缺少 items 字段', 3)
   const pages = Number(first.pages) > 0 ? Number(first.pages) : 1
+  const total = Number(first.total) > 0 ? Number(first.total) : 0
   if (pages > MAX_PAGES) {
     throw new DigestError(`区间 ${from}~${to} 需要 ${pages} 页，超过接口上限 ${MAX_PAGES} 页（最多 ${MAX_PAGES * PAGE_SIZE} 条）`, 3)
   }
@@ -661,44 +816,94 @@ async function fetchRange (get, from, to) {
     if (!page || !Array.isArray(page.items)) throw new DigestError('控制台分页响应缺少 items 字段', 3)
     raw.push(...page.items)
   }
-  return { items: raw, baseUrl: first.baseUrl || '', pages, fetchedPages: pages }
+  return { items: raw, baseUrl: first.baseUrl || '', pages, total }
+}
+
+// 抓取完整性（审查 A2）：翻页期间有新推送插入会让页面整体后移，最旧几条会静默消失。
+// 抓完用第 1 页 total 与去重后条数核对；不足就整段重抓一次，仍不足则非零退出。
+// 绝不「exit 0 但少了几条」——静默丢条目比失败更糟。
+async function fetchRange (get, from, to) {
+  let res = await fetchRangeOnce(get, from, to)
+  let warning = ''
+  let unique = uniqueRawCount(res.items)
+  if (res.total > 0 && unique < res.total) {
+    const firstUnique = unique
+    const firstTotal = res.total
+    res = await fetchRangeOnce(get, from, to)
+    unique = uniqueRawCount(res.items)
+    warning = `抓取期间可能有新推送插入（首次去重 ${firstUnique}/${firstTotal} 条），已重抓一次`
+    if (res.total > 0 && unique < res.total) {
+      throw new DigestError(
+        `抓取不完整：去重后 ${unique} 条 < 接口 total ${res.total} 条（翻页期间可能有新推送插入）；请重试或缩小时间范围`, 3)
+    }
+  }
+  // 10,000 条硬窗口：命中窗口且请求起点早于抓到的最旧一天 ⇒ 更早的条目已被挤出缓存。
+  if (unique >= MAX_PAGES * PAGE_SIZE) {
+    const oldest = res.items
+      .map((item) => String((item && item.datetime) || ''))
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+      .sort()[0]
+    if (oldest && from < oldest) {
+      throw new DigestError(
+        `区间 ${from}~${to} 命中了控制台 ${MAX_PAGES * PAGE_SIZE} 条缓存窗口（抓到的最早一天是 ${oldest}），更早的条目可能已被挤出；请缩小时间范围`, 3)
+    }
+  }
+  return { items: res.items, baseUrl: res.baseUrl, pages: res.pages, fetchedPages: res.pages, total: res.total, warning }
 }
 
 // 最近 N 条：从第 1 页（最新）向后翻，**按去重后的条数**够了就停（跨页重复时不会提前收工）。
+// 中间页为空但接口说还有后续页 ⇒ 重试一次，仍空就非零退出（审查 N9：旧实现直接 break 少抓）。
 async function fetchLast (get, n) {
   const raw = []
   const seen = new Set()
   let unique = 0
   let baseUrl = ''
   let pages = 1
+  let total = 0
   let fetchedPages = 0
+  let warning = ''
   for (let page = 1; page <= MAX_PAGES; page++) {
     fetchedPages = page
-    const res = await get(`page=${page}`)
+    let res = await get(`page=${page}`)
     if (!res || !Array.isArray(res.items)) throw new DigestError('控制台响应缺少 items 字段', 3)
     if (page === 1) {
       baseUrl = res.baseUrl || ''
       pages = Number(res.pages) > 0 ? Number(res.pages) : 1
+      total = Number(res.total) > 0 ? Number(res.total) : 0
+    }
+    if (res.items.length === 0 && page < pages) {
+      res = await get(`page=${page}`)
+      if (!res || !Array.isArray(res.items)) throw new DigestError('控制台响应缺少 items 字段', 3)
+      if (res.items.length === 0) {
+        throw new DigestError(`第 ${page} 页为空但接口称共 ${pages} 页，抓取不完整（拒绝静默少抓）`, 3)
+      }
+      warning = `第 ${page} 页首次返回为空，已重试一次`
     }
     for (const item of res.items) {
-      const id = item && (item.id !== undefined && item.id !== null ? item.id : item.rowKey)
-      const key = id === undefined || id === null || id === '' ? `#${raw.length + 1}` : `id:${id}`
+      const key = rawKey(item, `#${raw.length + 1}`)
       if (seen.has(key)) continue
       seen.add(key)
       unique += 1
     }
     raw.push(...res.items)
-    if (unique >= n || page >= pages || res.items.length === 0) break
+    if (unique >= n || page >= pages) break
   }
-  return { items: raw, baseUrl, pages, fetchedPages }
+  return { items: raw, baseUrl, pages, fetchedPages, total, unique, warning }
 }
 
 // ---------------- 预览/发送 ----------------
+// 预览行：标题/分类/价格都走 safeText（剥 0x00-0x1f/0x7f），换行压成空格，单行截到 40 字。
+// 审查 C2/N8：旧实现把第三方标题原样写 stdout，ESC 可清屏、换行可伪造日志行，长标题刷屏。
+function oneLine (value, max) {
+  const s = safeText(value).replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim()
+  return countChars(s) > max ? `${truncateChars(s, max)}…` : s
+}
+
 function previewLines (items, limit = 3) {
   return items.slice(0, limit).map((item, i) => {
-    const bits = [`${i + 1}. ${item.hm}`, item.title || '（无标题）']
-    if (item.price) bits.push(`¥${item.price}`)
-    if (item.cat) bits.push(`[${item.cat}]`)
+    const bits = [`${i + 1}. ${item.hm}`, oneLine(item.title, 48) || '（无标题）']
+    if (item.price) bits.push(`¥${oneLine(item.price, 12)}`)
+    if (item.cat) bits.push(`[${oneLine(item.cat, 16)}]`)
     return bits.join(' ')
   })
 }
@@ -715,18 +920,35 @@ function resolveSendInterval (parsed, env, deps) {
 
 function spanOf (items) {
   if (items.length === 0) return '—'
-  const first = items[0]
-  const last = items[items.length - 1]
-  const multiDay = new Set(items.map((item) => item.date)).size > 1
-  return multiDay
-    ? `${first.date} ${first.hm} – ${last.date} ${last.hm}`
-    : `${first.hm} – ${last.hm}`
+  return spanOfRange(items[0], items[items.length - 1])
+}
+
+function wantsJson (opts) {
+  if (opts && opts.json) return true
+  return Array.isArray(opts && opts.argv) && opts.argv.includes('--json')
+}
+
+// 推送模块（xbk_sendNotify_slim.js）会往 stdout 打「WxPusher发送通知消息成功🎉。」。
+// --json 时 stdout 必须只有一行 JSON：发送期间把 stdout.write 临时接到 stderr（审查 N2）。
+async function withStdoutOnStderr (fn) {
+  const hadOwn = Object.prototype.hasOwnProperty.call(process.stdout, 'write')
+  const original = process.stdout.write
+  process.stdout.write = process.stderr.write.bind(process.stderr)
+  try {
+    return await fn()
+  } finally {
+    if (hadOwn) process.stdout.write = original
+    else delete process.stdout.write
+  }
 }
 
 async function run (opts, deps = {}) {
   const env = deps.env || process.env
   const now = deps.now instanceof Date ? deps.now : new Date()
   const log = deps.log || ((line) => process.stdout.write(line + '\n'))
+  // --json 时 stdout 只留一行 JSON：人读日志改走 stderr（审查 N2）。
+  const human = wantsJson(opts) ? (deps.errLog || ((line) => process.stderr.write(line + '\n'))) : log
+  const warn = deps.warn || ((line) => process.stderr.write(`警告：${line}\n`))
   const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   const started = Date.now()
   const parsed = opts.mode ? opts : parseArgs(opts.argv || [], now)
@@ -741,7 +963,6 @@ async function run (opts, deps = {}) {
   let label
   if (parsed.mode === 'last') {
     fetched = await fetchLast(get, parsed.n)
-    label = `最近 ${parsed.n} 条`
   } else {
     fetched = await fetchRange(get, parsed.from, parsed.to)
     label = parsed.from === parsed.to ? parsed.from : `${parsed.from}~${parsed.to}`
@@ -751,6 +972,13 @@ async function run (opts, deps = {}) {
   // 最近 N 条：接口按时间倒序返回，抓到的窗口可能比 N 多（按页取整）——降序取最新 N 条，
   // 再回到升序展示。去重发生在这之前，所以「取到的条数」不会因分页边界而漂移。
   if (parsed.mode === 'last') items = items.slice(Math.max(0, items.length - parsed.n))
+  const warnings = fetched.warning ? [fetched.warning] : []
+  if (parsed.mode === 'last') {
+    // 标题按实际条数写：请求 20 条但只有 3 条时不能谎称「最近 20 条」（审查 N5）。
+    if (items.length < parsed.n) warnings.push(`请求最近 ${parsed.n} 条，实际只有 ${items.length} 条`)
+    label = `最近 ${items.length} 条`
+  }
+  for (const line of warnings) warn(line)
 
   const meta = {
     title: `线报汇总 · ${label}`,
@@ -778,6 +1006,10 @@ async function run (opts, deps = {}) {
     bytesMax: Math.max(...packed.chunks.map((chunk) => chunk.bytes)),
     bytesTotal: packed.chunks.reduce((sum, chunk) => sum + chunk.bytes, 0),
     limit: MAX_CONTENT_BYTES,
+    packLimit: PACK_LIMIT,
+    total: fetched.total || 0,
+    requested: parsed.mode === 'last' ? parsed.n : null,
+    warnings,
     truncated: packed.chunks.reduce((sum, chunk) => sum + chunk.items.filter((item) => item.note).length, 0),
     pages: fetched.pages,
     fetchedPages: fetched.fetchedPages || fetched.pages,
@@ -804,19 +1036,19 @@ async function run (opts, deps = {}) {
     if (parsed.json) {
       log(JSON.stringify(report))
     } else {
-      log(meta.title)
-      log(`条数：${items.length}`)
+      human(meta.title)
+      human(`条数：${items.length}`)
       if (items.length === 0) {
-        log('该时段没有已推送的线报；未发送。')
+        human('该时段没有已推送的线报；未发送。')
       } else {
-        log(`分条：${packed.count} 条（${packed.chunks.map((chunk) => `${chunk.bytes} B / ${chunk.items.length} 条`).join('；')}）`)
-        log(`单条上限：最大 ${report.bytesMax} / ${MAX_CONTENT_BYTES}（${(report.bytesMax / MAX_CONTENT_BYTES * 100).toFixed(1)}%）`)
-        if (report.truncated) log(`异常截断：${report.truncated} 条（单条自身超限，已在该条注明）`)
-        log(`耗时：${(elapsedMs / 1000).toFixed(2)}s`)
-        log('预览（第 1 条前 3 项）：')
-        for (const line of previewLines(packed.chunks[0].items)) log('  ' + line)
-        if (packed.chunks[0].items.length > 3) log(`  …（第 1 条其余 ${packed.chunks[0].items.length - 3} 项见完整消息）`)
-        log(parsed.send ? '' : '未发送：加 --send 才会推送（--preview-out PATH 可导出完整 HTML）。')
+        human(`分条：${packed.count} 条（${packed.chunks.map((chunk) => `${chunk.bytes} B / ${chunk.items.length} 条`).join('；')}）`)
+        human(`单条上限：最大 ${report.bytesMax} / ${MAX_CONTENT_BYTES}（分条预算 ${PACK_LIMIT}，余量 ${PACK_MARGIN_BYTES}B）`)
+        if (report.truncated) human(`异常截断：${report.truncated} 条（单条自身超限，已在该条注明）`)
+        human(`耗时：${(elapsedMs / 1000).toFixed(2)}s`)
+        human('预览（第 1 条前 3 项）：')
+        for (const line of previewLines(packed.chunks[0].items)) human('  ' + line)
+        if (packed.chunks[0].items.length > 3) human(`  …（第 1 条其余 ${packed.chunks[0].items.length - 3} 项见完整消息）`)
+        human(parsed.send ? '' : '未发送：加 --send 才会推送（--preview-out PATH 可导出完整 HTML）。')
       }
     }
     return { exitCode: 0, report }
@@ -830,7 +1062,9 @@ async function run (opts, deps = {}) {
     const title = titleOf(chunk.index)
     let result
     try {
-      result = await sender(title, chunk.html)
+      result = parsed.json
+        ? await withStdoutOnStderr(() => sender(title, chunk.html))
+        : await sender(title, chunk.html)
     } catch (err) {
       const message = err && err.message ? err.message : String(err)
       throw new DigestError(`第 ${chunk.index}/${packed.count} 条推送失败（已成功 ${i} 条）：${message}`, 5)
@@ -851,13 +1085,13 @@ async function run (opts, deps = {}) {
     })
   }
   report.sent = true
-  if (parsed.json) {
-    log(JSON.stringify(report))
-  } else {
-    log(`已发送：${packed.count} 条消息，共 ${items.length} 条线报（间隔 ${interval}ms）`)
+  if (parsed.json) log(JSON.stringify(report))
+  // --json 时人读摘要走 stderr（stdout 只留 JSON）；非 json 时两者同一路。
+  if (!parsed.json || parsed.send) {
+    human(`已发送：${packed.count} 条消息，共 ${items.length} 条线报（间隔 ${interval}ms）`)
     for (const sent of report.sentChunks) {
-      log(` 第 ${sent.index}/${packed.count} 条：${sent.count} 条 ${sent.bytes} B → ${sent.channels.join(', ')}`)
-      if (sent.failures.length) log(`   部分通道失败：${sent.failures.join('; ').slice(0, 200)}`)
+      human(` 第 ${sent.index}/${packed.count} 条：${sent.count} 条 ${sent.bytes} B → ${sent.channels.join(', ')}`)
+      if (sent.failures.length) human(`   部分通道失败：${sent.failures.join('; ').slice(0, 200)}`)
     }
   }
   return { exitCode: 0, report }
@@ -902,12 +1136,17 @@ if (require.main === module) {
 
 module.exports = {
   MAX_CONTENT_BYTES,
+  PACK_LIMIT,
+  PACK_MARGIN_BYTES,
+  STYLE,
   DigestError,
   shanghaiDate,
+  parseYmd,
   addDays,
   isYmd,
   hmOf,
   safeText,
+  decodeEntitiesOnce,
   truncateChars,
   countChars,
   normCompare,
@@ -915,11 +1154,13 @@ module.exports = {
   shortCat,
   prettyTitle,
   normalizeBody,
+  isNonProseBody,
   absoluteUrl,
   normalizeItem,
   dedupeItems,
   sortItems,
   renderItem,
+  titleHasPrice,
   chunkHeader,
   chunkFooter,
   buildChunkHtml,
@@ -927,6 +1168,8 @@ module.exports = {
   packLayout,
   packChunks,
   spanOf,
+  spanOfRange,
+  previewLines,
   resolveSendInterval,
   parseArgs,
   resolveToken,

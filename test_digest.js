@@ -22,6 +22,9 @@ const http = require('node:http')
 const { execFile } = require('node:child_process')
 
 const Digest = require('./scripts/xbk-digest.js')
+const { createUtils } = require('./xbk_utils')
+
+const RealUtils = createUtils({ safeRe: (src, flags) => new RegExp(src, flags) })
 
 const CLI = path.join(__dirname, 'scripts', 'xbk-digest.js')
 const TOKEN = 'test-token-0123456789abcdef'
@@ -123,7 +126,7 @@ check('parseArgs：区间参数（只给 --from 视为单日，颠倒/非法日�
   assert.strictEqual(cross.from, '2026-11-30')
   assert.strictEqual(cross.to, '2026-12-02')
   assert.throws(() => Digest.parseArgs(['--from', '2026-12-02', '--to', '2026-12-01']), /颠倒/)
-  assert.throws(() => Digest.parseArgs(['--from', '2026-02-30']), /日期格式非法/)
+  assert.throws(() => Digest.parseArgs(['--from', '2026-02-30']), /日期不存在/)
   assert.throws(() => Digest.parseArgs(['--from', '2026-1-1']), /日期格式非法/)
 })
 
@@ -208,11 +211,12 @@ check('sortItems：按时间升序，同秒按 id 稳定排序', () => {
 
 // ==================== 3. 完整卡片渲染与外观 ====================
 check('完整卡片：时间/分类灰字 → 加粗可点标题 → 价格强调 → 正文 → 「打开原文 ›」', () => {
-  const html = Digest.renderItem(norm({}))
-  assert.ok(html.includes('color:#767f8a;font-size:12px">23:58 · 酷安'), html)
-  assert.ok(html.includes('<a href="https://new.ixbk.net/kuan/1001.html" style="color:inherit;text-decoration:none"><b>核桃早餐奶 9.9元包邮</b></a>'), html)
-  assert.ok(html.includes('color:#d9480f;font-weight:600">¥9.9'), html)
-  assert.ok(html.includes('color:#6b7280;font-size:14px">核桃早餐奶，小时候的味道'), html)
+  const item = norm({ title: '核桃早餐奶 包邮' })
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes('color:inherit;opacity:.62;font-size:12px">23:58 · 酷安'), html)
+  assert.ok(html.includes('<a href="https://new.ixbk.net/kuan/1001.html" style="color:inherit;text-decoration:none"><b>核桃早餐奶 包邮</b></a>'), html)
+  assert.ok(html.includes('color:#d9480f;font-weight:600;white-space:nowrap">¥9.9'), html)
+  assert.ok(html.includes('color:inherit;opacity:.74;font-size:14px">核桃早餐奶，小时候的味道'), html)
   assert.ok(html.includes('>打开原文 ›</a>'), html)
 })
 
@@ -256,7 +260,7 @@ check('外观：不使用白底块、标题继承主题色（深色模式可读�
   const html = Digest.renderItem(norm({}))
   assert.ok(!/background(-color)?:/i.test(html), '不许出现背景色块')
   assert.ok(html.includes('color:inherit'), '标题颜色必须跟随主题')
-  assert.ok(html.includes('#767f8a'), '灰阶用于弱化层级')
+  assert.ok(html.includes('opacity:.62'), '弱化层级用 opacity，深浅底都保持 ≥4.5:1')
 })
 
 check('统一完整档：200 条也不存在「无正文」渲染，每条都带完整正文', () => {
@@ -290,7 +294,7 @@ check('分条：386 条按整条切分，Σ条目数守恒、无重复无遗漏�
   packed.chunks.forEach((chunk, i) => {
     assert.ok(chunk.bytes <= Digest.MAX_CONTENT_BYTES, `第 ${i + 1} 条 ${chunk.bytes} 字节超限`)
     assert.ok(chunk.html.includes(`第 ${i + 1}/${packed.count} 条`), '页头必须写第 k/n 条')
-    assert.ok(chunk.html.includes(`（第 ${i + 1}/${packed.count} 条，共 386 条`), '页尾必须写第 k/n 条与总数')
+    assert.ok(chunk.html.includes(`（第 ${i + 1}/${packed.count} 条消息 · 本条 ${chunk.items.length} 条，共 386 条线报`), '页尾必须写第 k/n 条消息、本条条数与总数')
     total += chunk.items.length
     for (const item of chunk.items) {
       assert.ok(!ids.has(item.id), `条目 ${item.id} 重复出现`)
@@ -423,7 +427,7 @@ checkAsync('run：超限时按整条切分发送，标题带 (k/n)、每条 ≤6
   sent.forEach((s, i) => {
     assert.ok(s.bytes <= Digest.MAX_CONTENT_BYTES, `第 ${i + 1} 条 ${s.bytes} 字节超限`)
     assert.ok(s.title.endsWith(`（${i + 1}/${sent.length}）`), s.title)
-    assert.ok(s.html.includes(`（第 ${i + 1}/${sent.length} 条，共 300 条`), '页尾必须写第 k/n 条')
+    assert.ok(s.html.includes(`（第 ${i + 1}/${sent.length} 条消息 · 本条 ${res.report.chunks[i].count} 条，共 300 条线报`), '页尾必须写第 k/n 条消息与总数')
     assert.ok(s.html.includes('font-size:14px'), '每条都要有正文（不存在无正文档）')
   })
   assert.strictEqual(res.report.chunks.reduce((sum, c) => sum + c.count, 0), 300, 'Σ条目数必须守恒')
@@ -690,6 +694,7 @@ function makeFixtures () {
     "const fs = require('node:fs')",
     'module.exports = {',
     '  sendNotify: async (title, html) => {',
+    "    process.stdout.write('WxPusher发送通知消息成功🎉。\\n')",
     '    fs.appendFileSync(process.env.DIGEST_TEST_SINK, JSON.stringify({',
     '      title,',
     '      bytes: Buffer.byteLength(html),',
@@ -828,6 +833,342 @@ checkAsync('CLI：单条正文 100,000 字（自身超限）→ 截断并注明�
     await new Promise((resolve) => server.server.close(resolve))
     fs.rmSync(fx.dir, { recursive: true, force: true })
   }
+})
+
+// ==================== 8. 三路审查 must-fix 回归（A/B/C + 高价值 N） ====================
+// 这些用例在修复前必须是红的：断言的是「旧实现会静默/降级/注入」的具体行为，
+// 而不是实现细节。审查口径见 xbk-digest 三路审查记录（2026-12-07）。
+
+// ---- A1：超大条目 + 普通条目同批 ----
+check('A1：超大条目（3 万字）+ 普通条目 → 不 throw 4，按整条分条、截断条注明、Σ守恒', () => {
+  const items = [
+    norm({ id: 9001, content: '超'.repeat(30000) }),
+    norm({ id: 9002, title: '普通条目', content: '普通正文', price: '' })
+  ]
+  const packed = Digest.packChunks(items, metaOf(items))
+  assert.strictEqual(packed.count, 2, `超大条目独占 1 条 + 普通条目 1 条，实际 ${packed.count}`)
+  assert.strictEqual(packed.chunks.reduce((s, c) => s + c.items.length, 0), 2, 'Σ条目数必须守恒')
+  assert.ok(packed.chunks[0].html.includes('正文过长已截断'), '超大条目必须注明截断')
+  assert.ok(packed.chunks.some((c) => c.html.includes('普通正文')), '普通条目必须完整发出')
+  for (const chunk of packed.chunks) {
+    assert.ok(chunk.bytes <= Digest.MAX_CONTENT_BYTES, `第 ${chunk.index} 条 ${chunk.bytes} 字节超限`)
+  }
+})
+
+checkAsync('A1：超大 + 普通条目 --send → 两条都发出、exit 0、原文入口数守恒', async () => {
+  const raw = [
+    mkItem({ id: 1, content: '超'.repeat(30000) }),
+    mkItem({ id: 2, title: '普通条目', content: '普通正文', price: '' })
+  ]
+  const sent = []
+  const res = await Digest.run({ argv: ['--last', '2', '--send', '--send-interval', '0'] }, {
+    env: {},
+    now: NOW_AFTER_MIDNIGHT,
+    client: fakeClient(raw),
+    send: async (title, html) => {
+      sent.push({ title, html, bytes: Buffer.byteLength(html) })
+      return { successfulChannels: ['wxpusher'], failures: [] }
+    },
+    log: () => {}
+  })
+  assert.strictEqual(res.exitCode, 0)
+  assert.strictEqual(sent.length, 2, '两条消息都必须发出')
+  sent.forEach((s, i) => assert.ok(s.bytes <= Digest.MAX_CONTENT_BYTES, `第 ${i + 1} 条超限`))
+  assert.strictEqual(sent.reduce((sum, s) => sum + (s.html.match(/打开原文 ›/g) || []).length, 0), 2)
+})
+
+// ---- A2：区间抓取与 total 核对 ----
+checkAsync('A2：翻页期间插入新推送 → 自动重抓一次补齐，不静默丢已存在条目', async () => {
+  let data = []
+  for (let i = 1; i <= 100; i++) data.push(i) // 新→旧：1 最新
+  let pageOneCalls = 0
+  const get = async (q) => {
+    const page = Number(/page=(\d+)/.exec(q)[1])
+    if (page === 1) {
+      pageOneCalls += 1
+      if (pageOneCalls === 1) {
+        const snapshot = {
+          total: 100,
+          pages: 5,
+          items: data.slice(0, 20).map((id) => mkItem({ id, shijianchuo: 1796572690 - id })),
+          baseUrl: BASE
+        }
+        data = [101, 102, 103, ...data] // 第 1 页返回后插入 3 条新推送
+        return snapshot
+      }
+    }
+    return {
+      total: data.length,
+      pages: Math.ceil(data.length / 20),
+      items: data.slice((page - 1) * 20, page * 20).map((id) => mkItem({ id, shijianchuo: 1796572690 - id })),
+      baseUrl: BASE
+    }
+  }
+  const res = await Digest.fetchRange(get, '2026-12-01', '2026-12-06')
+  const items = Digest.dedupeItems(Digest.sortItems(res.items.map((r) => Digest.normalizeItem(r, res.baseUrl))))
+  assert.strictEqual(pageOneCalls, 2, '检测到不完整必须重抓一次')
+  assert.strictEqual(items.length, 103, `重抓后必须补齐 103 条，实际 ${items.length}`)
+  assert.deepStrictEqual(items.map((i) => Number(i.id)).sort((a, b) => a - b),
+    Array.from({ length: 103 }, (_, i) => i + 1), '1..103 一条都不能少')
+  assert.ok(res.warning, '重抓必须留下可核对的 warning')
+})
+
+checkAsync('A2：重抓后仍不足 → DigestError(3)，绝不静默 exit 0', async () => {
+  const data = []
+  for (let i = 1; i <= 97; i++) data.push(i)
+  const get = async (q) => ({
+    total: 100,
+    pages: 5,
+    items: Number(/page=(\d+)/.exec(q)[1]) === 1 ? data.slice(0, 20).map((id) => mkItem({ id })) : data.slice(20).map((id) => mkItem({ id })),
+    baseUrl: BASE
+  })
+  await assert.rejects(() => Digest.fetchRange(get, '2026-12-01', '2026-12-06'),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 3 && /抓取不完整/.test(e.message))
+})
+
+// ---- B1：价格重复/孤行 ----
+check('B1：标题已含相同金额（含小数归一口径）时不再重复显示价格', () => {
+  for (const item of [
+    norm({ title: '维达抽纸 16.9元 3层', price: '16.9' }),
+    norm({ title: '维达抽纸 ¥16.90 3层', price: '16.9' })
+  ]) {
+    const html = Digest.renderItem(item)
+    assert.ok(!html.includes('¥16.9</span>'), `标题已含金额时不得再显示价格：${html}`)
+  }
+})
+
+check('B1：价格固定在标题下一行、nowrap 不拆行，且整条只出现一次', () => {
+  const html = Digest.renderItem(norm({ title: '维达抽纸 3层', price: '16.9', content: '正文' }))
+  assert.ok(html.includes('</b></a><br><span style="color:#d9480f;font-weight:600;white-space:nowrap">¥16.9</span>'),
+    `价格必须独占标题下一行且 nowrap：${html}`)
+  assert.strictEqual((html.match(/¥16\.9/g) || []).length, 1, '同一金额只许出现一次')
+})
+
+// ---- B2/B3：页头页脚 ----
+check('B2：分条页头写「本条 N 条 · 本条范围」+「第 k/n 条消息 · 总量/总范围」', () => {
+  const items = bigItems(386)
+  const overall = Digest.spanOf(items)
+  const packed = Digest.packChunks(items, metaOf(items))
+  assert.ok(packed.count > 1)
+  packed.chunks.forEach((chunk, i) => {
+    assert.ok(chunk.html.includes(`本条 ${chunk.items.length} 条 · ${Digest.spanOf(chunk.items)}`), '页头必须写本条条数与本条时间范围')
+    assert.ok(chunk.html.includes(`（第 ${i + 1}/${packed.count} 条消息，共 386 条线报 · ${overall}）`), `第 ${i + 1} 条页头缺第 k/n 条消息与总量：${chunk.html.slice(0, 400)}`)
+  })
+})
+
+check('B3：页脚区分「条消息」与「条线报」，后面还有 N 条，末条 · 完', () => {
+  const items = bigItems(386)
+  const packed = Digest.packChunks(items, metaOf(items))
+  packed.chunks.forEach((chunk, i) => {
+    const tail = i === packed.count - 1 ? ' · 完' : `；后面还有 ${packed.count - i - 1} 条`
+    const expect = `（第 ${i + 1}/${packed.count} 条消息 · 本条 ${chunk.items.length} 条，共 386 条线报${tail}）`
+    assert.ok(chunk.html.includes(expect), `第 ${i + 1} 条页脚缺「${expect}」`)
+    assert.ok(!/（第 \d+\/\d+ 条，共 \d+ 条）/.test(chunk.html), '不得再用「第 k/n 条，共 N 条」这种歧义写法')
+  })
+})
+
+// ---- B4：参数墙/长串正文 ----
+check('B4：query 参数长串正文 → 替换为提示，不显示参数、不留 ＆amp;，原文入口保留', () => {
+  const wall = 'appid=wx1234567890abcdef&kid=AKIDexample1234567890&share_key=' + 'a1b2c3d4'.repeat(24) + '&from=singlemessage'
+  const item = norm({ title: '某活动', content: wall, url: '/p/1.html' })
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes('（正文为链接参数，点「打开原文」查看）'), html)
+  assert.ok(!html.includes('appid='), '参数串不得原样铺在正文里')
+  assert.ok(!html.includes('＆amp;'), '不得残留字面 ＆amp;')
+  assert.ok(html.includes('打开原文 ›'), '原文入口必须保留')
+})
+
+check('B4：小程序路径正文同样只给提示，不铺路径', () => {
+  const item = norm({ title: '小程序活动', content: '#小程序://江苏工会/abcDEF123?foo=1&bar=2', url: '/p/2.html' })
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes('（正文为链接参数，点「打开原文」查看）'), html)
+  assert.ok(!html.includes('江苏工会/abcDEF123'))
+})
+
+check('B4：参数墙里夹空格/实体引号也识别（不因空格漏判）', () => {
+  const wall = 'appid=wx1234567890abcdef &kid=AKIDexample1234567890 &share_key=abcdef1234567890 &quot; style=position:fixed'
+  const item = norm({ title: '某活动', content: wall, url: '/p/1.html' })
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes('（正文为链接参数，点「打开原文」查看）'), html)
+  assert.ok(!html.includes('appid='), '参数串不得原样铺在正文里')
+})
+
+check('B4：普通正文（含无空格 3 万字）不被误判为链接参数', () => {
+  const prose = '这是一段正常正文，'.repeat(20)
+  assert.ok(Digest.renderItem(norm({ content: prose, title: '标题' })).includes(prose))
+  const longProse = '超'.repeat(30000)
+  const packed = Digest.packChunks([norm({ id: 9100, content: longProse })], metaOf([norm({ id: 9100, content: longProse })]))
+  assert.ok(packed.chunks[0].html.includes('超'.repeat(1000)), '长文必须照常渲染（该条只截断不替换）')
+  assert.ok(!packed.chunks[0].html.includes('正文为链接参数'))
+})
+
+// ---- B5：深色/浅色对比度 ----
+check('B5：正文/元信息在深底 #191919 与白底都 ≥4.5:1；分隔线白底 ≥3:1 且深底不再 14.2:1', () => {
+  const lum = (hex) => {
+    const h = hex.replace('#', '')
+    const rgb = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255)
+    const lin = rgb.map((c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)))
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+  }
+  const ratio = (a, b) => {
+    const la = lum(a)
+    const lb = lum(b)
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+  }
+  const composite = (fg, bg, alpha) => {
+    const f = fg.replace('#', '')
+    const b = bg.replace('#', '')
+    const out = [0, 2, 4].map((i) => Math.round(alpha * parseInt(f.slice(i, i + 2), 16) + (1 - alpha) * parseInt(b.slice(i, i + 2), 16)))
+    return '#' + out.map((x) => x.toString(16).padStart(2, '0')).join('')
+  }
+  for (const key of ['meta', 'body', 'link']) {
+    const m = /opacity:([\d.]+)/.exec(Digest.STYLE[key])
+    assert.ok(m, `${key} 必须用 color:inherit + opacity 自适应深浅底：${Digest.STYLE[key]}`)
+    const alpha = Number(m[1])
+    const dark = ratio(composite('#ffffff', '#191919', alpha), '#191919')
+    const light = ratio(composite('#000000', '#ffffff', alpha), '#ffffff')
+    assert.ok(dark >= 4.5, `${key} 深底对比 ${dark.toFixed(2)} < 4.5`)
+    assert.ok(light >= 4.5, `${key} 白底对比 ${light.toFixed(2)} < 4.5`)
+  }
+  const rule = /border-top:1px solid (#[0-9a-f]{6})/i.exec(Digest.STYLE.rule)
+  assert.ok(rule, `分隔线必须显式给色：${Digest.STYLE.rule}`)
+  assert.ok(ratio(rule[1], '#ffffff') >= 2.9, `白底分隔线 ${ratio(rule[1], '#ffffff').toFixed(2)} < 3:1`)
+  assert.ok(ratio(rule[1], '#191919') <= 6.0, `深底分隔线 ${ratio(rule[1], '#191919').toFixed(2)} 仍然过亮`)
+})
+
+// ---- C1：URL 实体注入 ----
+check('C1：含实体的 URL 被拒绝，走真实 sanitizeDecodedHtml(decodeHtmlEntities()) 后无注入', () => {
+  const evil = '/go?x=1&amp;quot; style=position:fixed;top:0;left:0;width:100vw;height:100vh;background:red&amp;quot; data-y=&amp;quot;z'
+  const item = norm({ url: evil, title: '点我', content: '' })
+  assert.strictEqual(item.url, '', '含 HTML 实体的 URL 必须整条丢弃')
+  const html = Digest.renderItem(item)
+  const out = RealUtils.sanitizeDecodedHtml(RealUtils.decodeHtmlEntities(html))
+  assert.ok(!/position:\s*fixed/i.test(out), `注入的 style 穿透了出口：${out}`)
+  assert.strictEqual((out.match(/<a\b/gi) || []).length, 0, '不得留下伪造/额外链接')
+})
+
+check('C1：正常 & 参数 URL 经真实解码链后 href 逐字不变（不误伤查询参数）', () => {
+  const item = norm({ url: '/p?a=1&b=2', content: '' })
+  assert.strictEqual(item.url, `${BASE}/p?a=1&b=2`)
+  const out = RealUtils.sanitizeDecodedHtml(RealUtils.decodeHtmlEntities(Digest.renderItem(item)))
+  assert.ok(out.includes(`href="${BASE}/p?a=1&b=2"`), out)
+  assert.strictEqual((out.match(/<a\b/gi) || []).length, 2, '标题链接 + 打开原文入口各一个')
+})
+
+// ---- C2：预览控制字符 ----
+check('C2：previewLines 剥控制字符/换行、压成一行并截断（防 ESC 清屏与伪造日志行）', () => {
+  const item = norm({ title: '标题\u001b[2J伪造日志行\n第二行' + '长'.repeat(120), content: '' })
+  const lines = Digest.previewLines([item])
+  assert.strictEqual(lines.length, 1)
+  const line = lines[0]
+  assert.ok(!/[\u0000-\u001f\u007f]/.test(line), `预览不得含控制字符：${JSON.stringify(line)}`) // eslint-disable-line no-control-regex
+  assert.ok(!line.includes('\n'), '预览必须一行一条')
+  assert.ok(Digest.countChars(line) <= 120, `预览行过长（${Digest.countChars(line)} 字）`)
+  assert.ok(line.includes('…'), '超长标题必须截断并加省略号')
+})
+
+// ---- N1：实体先解码再全角 ----
+check('N1：正文先解码 HTML 实体再全角化，不出现「＆gt;」残留', () => {
+  const html = Digest.renderItem(norm({ title: '实体', content: 'A &gt; B &amp; C &lt;tag&gt;' }))
+  assert.ok(html.includes('A ＞ B ＆ C ＜tag＞'), html)
+  assert.ok(!html.includes('＆gt;'), html)
+  assert.ok(!html.includes('＆lt;'), html)
+})
+
+// ---- N2：--json 与 --send 同用时 stdout 纯 JSON ----
+checkAsync('N2：--json --send 时 stdout 只有 JSON，日志走 stderr', async () => {
+  const fx = makeFixtures()
+  const sample = [mkItem({ id: 1 }), mkItem({ id: 2, shijianchuo: 1796572750 })]
+  const server = await startFakeConsole(() => ({ total: 2, pages: 1, items: sample, baseUrl: BASE }))
+  try {
+    const res = await runCli(['--last', '2', '--send', '--json', '--send-interval', '0'], {
+      XBK_CONSOLE_URL: `http://127.0.0.1:${server.port}`,
+      XBK_CONSOLE_TOKEN: TOKEN,
+      XBK_CONSOLE_ENV: path.join(fx.dir, 'absent.env'),
+      XBK_DIGEST_SEND_MODULE: fx.okSender,
+      DIGEST_TEST_SINK: fx.sink
+    })
+    assert.strictEqual(res.status, 0, res.stderr)
+    assert.strictEqual(res.stdout.trim().split('\n').length, 1, `stdout 必须只有一行 JSON：${res.stdout}`)
+    const parsed = JSON.parse(res.stdout.trim())
+    assert.strictEqual(parsed.sent, true)
+    assert.strictEqual(parsed.count, 2)
+    assert.ok(!res.stdout.includes('已发送'), 'stdout 不得混入人读日志')
+    assert.ok(res.stderr.includes('已发送'), '人读日志必须走 stderr')
+  } finally {
+    await new Promise((resolve) => server.server.close(resolve))
+    fs.rmSync(fx.dir, { recursive: true, force: true })
+  }
+})
+
+// ---- N3：emoji 标题去重 ----
+check('N3：emoji 开头标题能正确去重，且不误删不同正文', () => {
+  assert.strictEqual(Digest.stripDuplicateTitle('🐟上可以藿5元移动话费', '🐟上可以藿5元移动话费，速领'), '速领')
+  assert.strictEqual(Digest.stripDuplicateTitle('🐟上可以藿5元移动话费', '另一个完全不同的正文'), '另一个完全不同的正文')
+  assert.strictEqual(Digest.stripDuplicateTitle('🐟上可以藿5元移动话费', '🐟上可以藿5元移动话费'), '')
+  assert.ok(Digest.normCompare('🐟A').includes('🐟'), 'emoji 不应在归一比较里被抹掉')
+})
+
+// ---- N4：10,000 条缓存窗口 ----
+checkAsync('N4：命中 10,000 条窗口且 from 早于首条 → exit 3（不静默只返回 10000）', async () => {
+  const get = async (q) => {
+    const page = Number(/page=(\d+)/.exec(q)[1])
+    const items = []
+    for (let i = 0; i < 20; i++) {
+      items.push(mkItem({ id: (page - 1) * 20 + i + 1, datetime: '2026-11-20', shorttime: '10:00' }))
+    }
+    return { total: 10000, pages: 500, items, baseUrl: BASE }
+  }
+  await assert.rejects(() => Digest.fetchRange(get, '2026-11-01', '2026-11-30'),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 3 && /10,000|10000/.test(e.message))
+})
+
+// ---- N5：--last 不足 N ----
+checkAsync('N5：--last 20 实际只有 3 条 → 标题按实际条数写，不谎称 20 条', async () => {
+  const raw = [1, 2, 3].map((id) => mkItem({ id }))
+  const res = await Digest.run({ argv: ['--last', '20'] }, {
+    env: {}, now: NOW_AFTER_MIDNIGHT, client: fakeClient(raw), log: () => {}
+  })
+  assert.strictEqual(res.report.count, 3)
+  assert.strictEqual(res.report.label, '最近 3 条')
+  assert.ok(!res.report.chunks.some((c) => c.title.includes('最近 20 条')))
+})
+
+// ---- N6：日期格式 vs 真实日期 ----
+check('N6：日历上不存在的日期报「日期不存在」，格式错仍报「格式非法」', () => {
+  assert.throws(() => Digest.parseArgs(['--from', '2026-02-30']),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 2 && /日期不存在/.test(e.message))
+  assert.throws(() => Digest.parseArgs(['--from', '2026-13-01']),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 2 && /日期不存在/.test(e.message))
+  assert.throws(() => Digest.parseArgs(['--from', '2026-2-3']), /日期格式非法/)
+})
+
+// ---- N7：分条余量 ----
+check('N7：分条上限留 ≥512B 余量（不贴 65535 零余量）', () => {
+  const items = bigItems(386)
+  const packed = Digest.packChunks(items, metaOf(items))
+  for (const chunk of packed.chunks) {
+    assert.ok(chunk.bytes <= Digest.MAX_CONTENT_BYTES - 512,
+      `第 ${chunk.index} 条 ${chunk.bytes} 字节，余量 ${Digest.MAX_CONTENT_BYTES - chunk.bytes}B < 512B`)
+  }
+})
+
+// ---- N9：fetchLast 空页 ----
+checkAsync('N9：fetchLast 中间页为空但还有后续页 → 重试该页，不静默少抓', async () => {
+  let emptied = false
+  const get = async (q) => {
+    const page = Number(/page=(\d+)/.exec(q)[1])
+    if (page === 2 && !emptied) {
+      emptied = true
+      return { total: 60, pages: 3, items: [], baseUrl: BASE }
+    }
+    const items = []
+    for (let i = 0; i < 20; i++) items.push(mkItem({ id: (page - 1) * 20 + i + 1 }))
+    return { total: 60, pages: 3, items, baseUrl: BASE }
+  }
+  const res = await Digest.fetchLast(get, 45)
+  assert.ok(res.items.length >= 45, `空页重试后必须抓够 45 条，实际 ${res.items.length}`)
+  assert.ok(res.fetchedPages >= 3)
 })
 
 // ==================== 汇总 ====================
