@@ -286,6 +286,23 @@ XBK_CONSOLE_TOKEN=请换成至少16位的随机字符串 npm run console
 - 控制台「运行日志」页可选当周/历史周，按页读（默认 200 行/页）：打开只取首页、翻页只解目标页所在成员；上一页/下一页、页码跳转（输入停手 600ms 才预判目标页，打字过程不发请求）。
 - 备份导出只带运行日志**尾部 24MiB**（`BACKUP_RUN_LOG_MAX_BYTES`）；完整历史看周档，不在备份里。
 
+## 线报时段汇总（xbk-digest）
+
+把一个时段里已经推送过的线报整理成手机可读的汇总消息（`scripts/xbk-digest.js`）：
+
+```bash
+node scripts/xbk-digest.js --today          # 今天（上海时区）
+node scripts/xbk-digest.js --yesterday      # 昨天
+node scripts/xbk-digest.js --last 20        # 最近 20 条
+node scripts/xbk-digest.js --from 2026-12-05 --to 2026-12-06
+node scripts/xbk-digest.js --yesterday --send   # 加 --send 才真发
+```
+
+默认只打印统计与预览。数据来自控制台消息列表接口（已剔除被过滤条目），不抓源站；时区固定 UTC+8。
+内容完整优先：整批能塞进 1 条就 1 条，超过 65,535 字节按整条切分多条（标题/页尾标注「第 k/n 条」），
+不压缩正文、不隐藏原文入口、不省略分类、不丢条目；只有单条自身+页头就超限时才截断该条正文并注明。
+多条发送默认间隔 5 秒。用法、分条规则、退出码与已知限制见 [XBK_DIGEST.md](XBK_DIGEST.md)。
+
 ## 自动部署（拉取式）
 
 线上目录 `~/notes-live` 是 git worktree（detached HEAD），由 systemd 服务 `xbk-console`（`127.0.0.1:7777`）跑着。`scripts/auto-deploy.sh` 让这台机器**自己拉取**：定时 `git fetch origin main`，有更新且没有任务在跑时 `checkout -f` 到新提交、重启服务、按 `/api/sys` 的 `version` 与 `package.json` 对账；30 秒内对不上就自动回滚到旧提交再验一次。仓库侧不需要任何私钥，也不需要 GitHub Actions。

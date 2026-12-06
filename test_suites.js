@@ -106,6 +106,10 @@ const SUITES = [
   // C5-083（口径）：desc 此前只列 3 个方法（_isValidReportDate/_loadReportState/_normalizeReportState），
   // 与套件的真实覆盖严重不符 —— 实测 243 例，覆盖报告/状态、日志写入、告警/模板三大簇 + RE2 警告标记
   // 生命周期 + 通道健康降级 + 覆盖文件按轮生效。desc 按簇列出，避免读者把它当成「只测 3 个方法」。
+  // v3.544：线报时段汇总推送（scripts/xbk-digest.js）。纯进程内断言 + 5 个 CLI 子进程端到端
+  // （本机回环假控制台 + 注入的推送夹具，零真实网络）。不设 integration/mutationSkip：
+  // xbk-digest.js 不是 mutation 矩阵的 mutate 目标，本套件买的是行为契约与降级口径的回归保护。
+  { name: '线报汇总推送', file: 'test_digest.js', desc: 'xbk-digest.js：四场景参数/上海时区边界 + 条目归一去重排序 + 完整卡片与外观（无裸 URL/去重/分隔/分类截短）+ 按字节贪心分条与守恒（Σ条目数==总数、无重复、每条≤65535）+ 0条/5000字正文/30000字正文截断/70000字标题 + 多条发送顺序与间隔/中途失败 + 令牌缺失(2)/控制台不可达(3)/推送拒收(5) + CLI 端到端（386 条分多条且 Σ 原文入口数==386）' },
   { name: '应用状态与日报单元', file: 'test_app_unit.js', desc: 'xbk_app.js 进程内 344 例：报告/状态簇（_isValidReportDate/_blankReportState/_safeCounter/_normalizeReportState/_loadReportState/_reportToday/_persistReportState）+ 日志写入簇（_writeRunLog/_warnLowDisk/_writeState/_writeTextAtomic/_isRegularOrMissing/_localStamp）+ 告警/模板簇（_enabledFlag/_validateTplConfig/_accumulateReport/_sendCrossDayReport/_updateReport/_sendAlert）+ 近似去重窗口隔离/读取上限/隔离件回收/写失败留痕 + 拦截明细 similar-blocked.ndjson（追加/轮转/摘要 similarlogged）+ RE2 警告标记生命周期/通道健康降级/PID 复用/覆盖文件按轮生效 FR-1..3/DR-1 dry-run + run 级单飞锁（获取/释放/业务全程持锁/陈旧接管/fail-closed/归属判定/哨兵）' },
   // G11：scripts/audit-gate.js 是 fail-closed 安全门禁（v3.276 续 / PR #194 引入），此前**零测试**
   // ——只在 test.yml:218 被 `node scripts/audit-gate.js` 调用过，仓库里没有任何断言指向它。
