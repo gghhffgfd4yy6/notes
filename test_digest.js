@@ -216,7 +216,7 @@ check('完整卡片：时间/分类/价格同一行灰字 → 加粗可点标题
   assert.ok(html.includes('color:inherit;opacity:.62;font-size:12px">23:58 · 酷安'), html)
   assert.ok(html.includes('<a href="https://new.ixbk.net/kuan/1001.html" style="color:inherit;text-decoration:none"><b>核桃早餐奶 包邮</b></a>'), html)
   // 价格在元信息行内（标题之前），不再用 <br> 顶到标题下一行（审查 B1 复审 3a）。
-  assert.ok(html.includes('color:inherit;font-weight:600;white-space:nowrap"> · ¥9.9'), html)
+  assert.ok(html.includes('color:inherit;font-weight:600;font-size:12px;white-space:nowrap"> · ¥9.9'), html)
   assert.ok(html.indexOf('¥9.9') < html.indexOf('<br>'), `价格必须在元信息行内：${html}`)
   assert.ok(html.includes('color:inherit;opacity:.74;font-size:14px">核桃早餐奶，小时候的味道'), html)
   assert.ok(html.includes('>打开原文 ›</a>'), html)
@@ -1016,7 +1016,11 @@ check('B1-3a：价格并入元信息行，3 行长标题下不出现孤行，且
   assert.ok(priceAt > 0, `价格必须显示：${html}`)
   assert.ok(priceAt < html.indexOf('<br>'), `价格必须并进元信息行，不得单独成行：${html}`)
   assert.ok(!/<br>\s*<span[^>]*>\s*·?\s*¥/.test(html), '价格前不得有 <br> 制造孤行')
-  assert.ok(html.includes('color:inherit;font-weight:600;white-space:nowrap'), `价格用继承色 + 字重：${html}`)
+  assert.ok(html.includes('color:inherit;font-weight:600;font-size:12px;white-space:nowrap'), `价格用继承色 + 字重 + 与元信息一致的 12px：${html}`)
+  // 小项：价格字号必须与元信息同档（文档写 12px；旧样式不写 font-size ⇒ 继承 16px）。
+  assert.ok(/font-size:12px/.test(Digest.STYLE.price), `价格字号必须 12px：${Digest.STYLE.price}`)
+  assert.ok(/font-size:12px/.test(Digest.STYLE.meta), `元信息字号必须 12px：${Digest.STYLE.meta}`)
+  assert.ok(!/font-size:16px/.test(html), '整条卡片不得再出现 16px 价格字号')
   assert.ok(!html.includes('#d9480f'), '不得再用对比度不足的固定橙 #d9480f')
   assert.strictEqual((html.match(/¥16\.9/g) || []).length, 1, '同一金额只许出现一次')
 })
@@ -1037,6 +1041,28 @@ check('B1-3b：只认价格上下文（¥/元/到手价/券后…），件/个/�
   ]) {
     const html = Digest.renderItem(norm({ title, price, content: '' }))
     assert.ok(!html.includes(`· ¥${price}`), `标题已含该价格时不得重复显示：${title} → ${html}`)
+  }
+})
+
+// ---- B1 复审 3c：亓/円 也是价格单位（旧码把已写 15.8亓 的标题再显示「· ¥15.8」） ----
+check('B1-3c：标题含 亓/円 金额时不再重复「· ¥」；件/个/满/减 仍显示真价', () => {
+  // 真实样本（2026-12-06 推送、价格字段与标题金额相同）。
+  for (const [id, title, price] of [
+    [7677249, '天猫先领3/5亓 没有的换号 天猫αpp 部分号有3亓天猫 淘宝-绘员中心-天猫', '5'],
+    [7677603, '农行抽取1 15.8亓微信立减金 农行αpp顶部下拉-＞发送 抽取微信立减金', '15.8'],
+    [7678449, '入会礼0.01亓自辨', '0.01'],
+    [7679652, '家清1亓秒杀', '1'],
+    [8800001, '日版抽纸 9.9円 包邮', '9.9']
+  ]) {
+    const item = norm({ id, title, price, content: '正文' })
+    assert.strictEqual(Digest.titleHasPrice(title, price), true, `${id}「${title}」应识别为标题已含价格`)
+    const html = Digest.renderItem(item)
+    assert.ok(!/ · ¥/.test(html), `${id} 标题已写 ${price} 亓/円，元信息行不得再显示「· ¥${price}」：${html}`)
+  }
+  // 反向：数量/门槛词不是价格单位，真价格仍须显示（上轮三例保持）。
+  for (const [title, price] of [['2件起 售价', '2'], ['500+ 件 到手价', '500'], ['满 99 减 20 再送券', '20']]) {
+    const html = Digest.renderItem(norm({ title, price, content: '' }))
+    assert.ok(html.includes(`¥${price}`), `标题「${title}」的真价格必须显示：${html}`)
   }
 })
 
@@ -1125,6 +1151,31 @@ check('B4-复审：400+ 字中文长文、英文技术说明（含少量 =&?）�
   assert.strictEqual(Digest.isNonProseBody('set a=1 & b=2 then check the output'), false)
   // 对照：无空格纯参数串（>60 字）仍然要拦。
   assert.strictEqual(Digest.isNonProseBody('a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9&j=10&k=11&l=12&m=13&n=14&o=15&p=16&q=17'), true)
+})
+
+// ---- B4 复审 3d：无中文分支不得误杀英文技术句（带 URL/参数的自然语句仍铺正文） ----
+check('B4-3d：英文技术句（含 =&?）按正文渲染；纯参数串/纯 token 堆/小程序路径仍拦', () => {
+  const sentences = [
+    'The endpoint /api/items?page=1&limit=20&sort=desc returns the newest items.',
+    'GET /api/items?page=1&limit=20 returns the first 20 newest items.'
+  ]
+  for (const s of sentences) {
+    assert.strictEqual(Digest.isNonProseBody(s), false, `英文技术说明不得判参数墙：${s}`)
+    const html = Digest.renderItem(norm({ title: 'API', content: s }))
+    assert.ok(html.includes(s.replace(/&/g, '＆')), `自然语句必须铺开渲染：${html}`)
+    assert.ok(!html.includes('正文为链接参数'), `不得换成提示句：${html}`)
+  }
+  // 对照：真参数墙仍拦。
+  assert.strictEqual(Digest.isNonProseBody('a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9&j=10&k=11&l=12&m=13&n=14&o=15&p=16&q=17'), true, '纯 query 仍拦')
+  assert.strictEqual(Digest.isNonProseBody('appid=wx1234567890abcdef&kid=ABCDEF1234567890&share_key=xyzXYZ1234567890&ssid=1&from_id=3&wechat_pkgid=activity__temp'), true, '无空格长参数串仍拦')
+  assert.strictEqual(Digest.isNonProseBody('a=1 b=2 c=3 d=4 e=5 f=6 g=7 h=8 i=9 j=10 k=11 l=12 m=13 n=14 o=15 p=16 q=17'), true, '纯 token 堆仍拦')
+  assert.strictEqual(Digest.isNonProseBody('#小程序://美团/abcDEF123456'), true, '小程序路径仍拦')
+  // 既有保护：30 词英文说明与 400+ 字中文长文不误杀。
+  const en = ('The digest packs messages by byte budget: we compute lengths with a = b checks and a & b refs? ' +
+    'and keep every chunk under the limit. ').repeat(3)
+  assert.strictEqual(Digest.isNonProseBody(en), false, '30 词级英文说明不得误判')
+  const cjk = '这是一段正常的中文长文，讲的是活动规则和领取步骤，请按顺序操作。'.repeat(16)
+  assert.strictEqual(Digest.isNonProseBody(cjk), false, '400+ 字中文长文不得误判')
 })
 
 // ---- B5：深色/浅色对比度 ----

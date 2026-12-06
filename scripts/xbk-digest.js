@@ -64,7 +64,7 @@ function byteLength (s) {
 const STYLE = {
   meta: 'color:inherit;opacity:.62;font-size:12px',
   title: 'color:inherit;text-decoration:none',
-  price: 'color:inherit;font-weight:600;white-space:nowrap',
+  price: 'color:inherit;font-weight:600;font-size:12px;white-space:nowrap',
   body: 'color:inherit;opacity:.74;font-size:14px',
   link: 'color:inherit;opacity:.62;font-size:12px;text-decoration:none',
   notice: 'color:inherit;font-weight:600;font-size:12px',
@@ -241,8 +241,15 @@ function isNonProseBody (value) {
   // 参数墙：参数密度高 + 基本没有自然分词（真实 388 字样本 2 个词；夹空格的参数墙 5 个词）。
   // 英文技术说明即使带少量 `=&?` 也有十几个词，不会被这条误判。
   if (s.length >= 120 && params >= 6 && cjk / s.length < 0.1 && words <= 8) return true
-  // 无中文的纯参数串（60 字起、参数更少也拦），同样要求「不像自然语言」。
-  if (!hasCjk && s.length >= 60 && params >= 3 && words <= 8) return true
+  // 无中文分支：只拦真正的参数串——词数 ≤4，或参数型 token 占多数，或元字符密度高。
+  // 自然语言英文（7~8 个词里只有 1 个带 `=&?` 的 URL token、元字符占比 <8%）不拦；
+  // 反例：`The endpoint /api/... returns the newest items.` 旧判 true（75 字/7 词/6 个 =&?）。
+  if (!hasCjk) {
+    const metaTokens = s.split(/\s+/).filter(Boolean).filter((t) => /[=&?]/.test(t)).length
+    const metaHeavy = metaTokens >= 3 && metaTokens / words >= 0.5
+    if (s.length >= 60 && params >= 3 &&
+      (words <= 4 || metaHeavy || (words <= 8 && params / s.length >= 0.12))) return true
+  }
   if (!hasCjk && !/\s/.test(s) && s.length >= 60) {
     // 单行无空格长串：query/参数、路径、base64 风格 token
     if (/[=&?%]/.test(s) || (s.match(/\//g) || []).length >= 2 || /^[A-Za-z0-9+/=_-]{60,}$/.test(s)) return true
@@ -376,12 +383,12 @@ function titleHtml (item) {
 }
 
 // 标题里的数字只有落在「价格上下文」里才算同一个金额（审查 B1 复审 3b）：
-// 数字前后紧邻 ¥/元/块，或紧跟在价格标签（到手价/券后/包邮价/折后…）之后。
+// 数字前后紧邻 ¥/元/块/圆/亓/円，或紧跟在价格标签（到手价/券后/包邮价/折后…）之后。
 // 「2件起」「500+ 件」「满 99 减 20」里的数字是数量/门槛，不是价格——不能据此把真价格吞掉；
 // 判断口径取「宁可多显一次价格，也不漏价」。
 const PRICE_CONTEXT_RE = new RegExp([
   '(?:[¥￥]\\s*(\\d+(?:\\.\\d+)?))',
-  '(?:(\\d+(?:\\.\\d+)?)\\s*(?:元|块钱|块|圆))',
+  '(?:(\\d+(?:\\.\\d+)?)\\s*(?:元|块钱|块|圆|亓|円))',
   '(?:(?:到手价|券后价?|包邮价|折后价?|秒杀价|活动价|售价|价格|价)\\s*[:：]?\\s*(\\d+(?:\\.\\d+)?))'
 ].join('|'), 'g')
 
