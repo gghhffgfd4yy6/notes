@@ -210,12 +210,14 @@ check('sortItems：按时间升序，同秒按 id 稳定排序', () => {
 })
 
 // ==================== 3. 完整卡片渲染与外观 ====================
-check('完整卡片：时间/分类灰字 → 加粗可点标题 → 价格强调 → 正文 → 「打开原文 ›」', () => {
+check('完整卡片：时间/分类/价格同一行灰字 → 加粗可点标题 → 正文 → 「打开原文 ›」', () => {
   const item = norm({ title: '核桃早餐奶 包邮' })
   const html = Digest.renderItem(item)
   assert.ok(html.includes('color:inherit;opacity:.62;font-size:12px">23:58 · 酷安'), html)
   assert.ok(html.includes('<a href="https://new.ixbk.net/kuan/1001.html" style="color:inherit;text-decoration:none"><b>核桃早餐奶 包邮</b></a>'), html)
-  assert.ok(html.includes('color:#d9480f;font-weight:600;white-space:nowrap">¥9.9'), html)
+  // 价格在元信息行内（标题之前），不再用 <br> 顶到标题下一行（审查 B1 复审 3a）。
+  assert.ok(html.includes('color:inherit;font-weight:600;white-space:nowrap"> · ¥9.9'), html)
+  assert.ok(html.indexOf('¥9.9') < html.indexOf('<br>'), `价格必须在元信息行内：${html}`)
   assert.ok(html.includes('color:inherit;opacity:.74;font-size:14px">核桃早餐奶，小时候的味道'), html)
   assert.ok(html.includes('>打开原文 ›</a>'), html)
 })
@@ -877,6 +879,73 @@ checkAsync('A1：超大 + 普通条目 --send → 两条都发出、exit 0、原
   assert.strictEqual(sent.reduce((sum, s) => sum + (s.html.match(/打开原文 ›/g) || []).length, 0), 2)
 })
 
+check('A1-复审：10 条 21,420 字「贴线」条目同批 → 10 条消息、每条 ≤65,023、Σ=10、无重复', () => {
+  const items = []
+  for (let i = 0; i < 10; i++) {
+    items.push(norm({
+      id: 7700 + i,
+      shijianchuo: 1796572690 + i,
+      title: '条'.repeat(30) + i,
+      content: '文'.repeat(21420),
+      price: '9.9'
+    }))
+  }
+  const packed = Digest.packChunks(items, metaOf(items))
+  assert.strictEqual(packed.count, 10, `10 条各占一条消息，实际 ${packed.count}（旧实现整批 exit 4）`)
+  assert.strictEqual(packed.chunks.reduce((s, c) => s + c.items.length, 0), 10, 'Σ 条目数必须守恒')
+  const ids = new Set()
+  for (const chunk of packed.chunks) {
+    assert.strictEqual(chunk.items.length, 1, '超大条目各占一条')
+    assert.ok(chunk.bytes <= Digest.PACK_LIMIT, `第 ${chunk.index} 条 ${chunk.bytes} B > ${Digest.PACK_LIMIT}`)
+    assert.ok(chunk.bytes > Digest.PACK_LIMIT - 512, `第 ${chunk.index} 条没装满（${chunk.bytes} B），截断过头`)
+    ids.add(chunk.items[0].id)
+  }
+  assert.strictEqual(ids.size, 10, '10 个条目必须各出现一次')
+})
+
+check('A1-复审：40 组随机批次（1~120 条、正文 0~30,000 字）全部构造成功且不变量成立', () => {
+  let seed = 20261207
+  const rnd = () => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0
+    return (seed & 0x7fffffff) / 0x7fffffff
+  }
+  for (let g = 0; g < 40; g++) {
+    const n = 1 + Math.floor(rnd() * 120)
+    const items = []
+    for (let i = 0; i < n; i++) {
+      const len = Math.floor(rnd() * 30000)
+      items.push(norm({
+        id: g * 1000 + i + 1,
+        shijianchuo: 1796500000 + i,
+        title: '第 ' + i + ' 条 ' + '标'.repeat(Math.floor(rnd() * 40)),
+        content: (rnd() < 0.8 ? '文' : 'a').repeat(len),
+        price: rnd() < 0.5 ? '9.9' : ''
+      }))
+    }
+    const packed = Digest.packChunks(items, metaOf(items))
+    assert.strictEqual(packed.chunks.reduce((s, c) => s + c.items.length, 0), n, `第 ${g} 组 Σ 不守恒`)
+    for (const chunk of packed.chunks) {
+      assert.ok(chunk.bytes <= Digest.PACK_LIMIT, `第 ${g} 组第 ${chunk.index} 条 ${chunk.bytes} B 超预算`)
+    }
+    assert.strictEqual(new Set(packed.chunks.flatMap((c) => c.items.map((it) => it.id))).size, n, `第 ${g} 组有条目重复`)
+  }
+})
+
+check('A1-复审：不变量自检（丢条目/重复/超限）一律 exit 4，绝不静默发出去', () => {
+  const items = [norm({ id: 1, content: '' }), norm({ id: 2, content: '' })]
+  const ok = [{ index: 1, count: 1, items: [items[0], items[1]], html: '', bytes: 100 }]
+  assert.doesNotThrow(() => Digest.verifyPack(ok, items, Digest.PACK_LIMIT))
+  const lost = [{ index: 1, count: 1, items: [items[0]], html: '', bytes: 100 }]
+  assert.throws(() => Digest.verifyPack(lost, items, Digest.PACK_LIMIT),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 4 && /守恒校验失败/.test(e.message))
+  const dup = [{ index: 1, count: 1, items: [items[0], items[0]], html: '', bytes: 100 }]
+  assert.throws(() => Digest.verifyPack(dup, items, Digest.PACK_LIMIT),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 4 && /重复出现/.test(e.message))
+  const over = [{ index: 1, count: 1, items: [items[0], items[1]], html: '', bytes: Digest.PACK_LIMIT + 1 }]
+  assert.throws(() => Digest.verifyPack(over, items, Digest.PACK_LIMIT),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 4 && /超过上限/.test(e.message))
+})
+
 // ---- A2：区间抓取与 total 核对 ----
 checkAsync('A2：翻页期间插入新推送 → 自动重抓一次补齐，不静默丢已存在条目', async () => {
   let data = []
@@ -933,15 +1002,42 @@ check('B1：标题已含相同金额（含小数归一口径）时不再重复�
     norm({ title: '维达抽纸 ¥16.90 3层', price: '16.9' })
   ]) {
     const html = Digest.renderItem(item)
-    assert.ok(!html.includes('¥16.9</span>'), `标题已含金额时不得再显示价格：${html}`)
+    assert.ok(!html.includes('· ¥16.9'), `标题已含金额时不得再显示价格：${html}`)
   }
 })
 
-check('B1：价格固定在标题下一行、nowrap 不拆行，且整条只出现一次', () => {
-  const html = Digest.renderItem(norm({ title: '维达抽纸 3层', price: '16.9', content: '正文' }))
-  assert.ok(html.includes('</b></a><br><span style="color:#d9480f;font-weight:600;white-space:nowrap">¥16.9</span>'),
-    `价格必须独占标题下一行且 nowrap：${html}`)
+check('B1-3a：价格并入元信息行，3 行长标题下不出现孤行，且整条只出现一次', () => {
+  const html = Digest.renderItem(norm({
+    title: '维达抽纸 3层 加厚 家庭装 整箱 24 包 便携装 随机发货',
+    price: '16.9',
+    content: '正文'
+  }))
+  const priceAt = html.indexOf('¥16.9')
+  assert.ok(priceAt > 0, `价格必须显示：${html}`)
+  assert.ok(priceAt < html.indexOf('<br>'), `价格必须并进元信息行，不得单独成行：${html}`)
+  assert.ok(!/<br>\s*<span[^>]*>\s*·?\s*¥/.test(html), '价格前不得有 <br> 制造孤行')
+  assert.ok(html.includes('color:inherit;font-weight:600;white-space:nowrap'), `价格用继承色 + 字重：${html}`)
+  assert.ok(!html.includes('#d9480f'), '不得再用对比度不足的固定橙 #d9480f')
   assert.strictEqual((html.match(/¥16\.9/g) || []).length, 1, '同一金额只许出现一次')
+})
+
+check('B1-3b：只认价格上下文（¥/元/到手价/券后…），件/个/满/减 等数量词不吞价格', () => {
+  // 旧实现「标题里任意数字 == price 即隐藏」会把这三种真价格吞掉。
+  for (const [title, price] of [['2件起 售价', '2'], ['500+ 件 到手价', '500'], ['满 99 减 20 再送券', '20']]) {
+    const html = Digest.renderItem(norm({ title, price, content: '' }))
+    assert.ok(html.includes(`¥${price}`), `标题「${title}」里的数字不是价格上下文，真价格必须显示：${html}`)
+  }
+  // 真·价格上下文：仍然不重复显示（16.9 / 16.90 归一）。
+  for (const [title, price] of [
+    ['维达抽纸 16.9元 3层', '16.9'],
+    ['维达抽纸 ¥16.90 3层', '16.9'],
+    ['到手价9.9 包邮', '9.9'],
+    ['券后 9.9 元', '9.9'],
+    ['售价：9.9', '9.9']
+  ]) {
+    const html = Digest.renderItem(norm({ title, price, content: '' }))
+    assert.ok(!html.includes(`· ¥${price}`), `标题已含该价格时不得重复显示：${title} → ${html}`)
+  }
 })
 
 // ---- B2/B3：页头页脚 ----
@@ -1002,6 +1098,35 @@ check('B4：普通正文（含无空格 3 万字）不被误判为链接参数',
   assert.ok(!packed.chunks[0].html.includes('正文为链接参数'))
 })
 
+// ---- B4 复审：参数墙带尾部中文标签（真实样本 id 7681364，388 字/5 个中文/23 个 =&?） ----
+check('B4-复审：388 字参数墙带尾部中文标签 → 判提示句，参数不铺正文', () => {
+  const wall = 'αppid=wxd477edab60670232&aid=660472&bid=game_share&pid=0' +
+    '&kid=UGz_Aqc8mSQDyRtQ7WWNrbUqFjW3KutslfOOoMum0QE-v2' +
+    '&share_key=' + 'eYRtpROsj1aV44Xbt0bTtk'.repeat(8) +
+    '&ssid=1&from_id=3&wechat_pkgid=activity__temp_pc_acs_act_index&share_id=BhN71t0GQaKS5Wvk897Ehw 爱消除新人3'
+  assert.ok(Digest.countChars(wall) > 300)
+  const item = norm({ id: 7681364, title: '爱消除新人3', content: wall, url: '/weibo/7681364.html' })
+  assert.strictEqual(item.nonProse, true, '参数墙（CJK 占比 <10%）必须判为非散文')
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes('（正文为链接参数，点「打开原文」查看）'), html)
+  assert.ok(!html.includes('αppid='), '参数串不得原样铺在正文里')
+  assert.ok(!html.includes('爱消除新人3</span>'), '正文提示里不得再重复标题')
+  assert.ok(html.includes('打开原文 ›'), '原文入口必须保留')
+})
+
+check('B4-复审：400+ 字中文长文、英文技术说明（含少量 =&?）都不得误判', () => {
+  const cjk = '这是一段正常的中文长文，讲的是活动规则和领取步骤，请按顺序操作。'.repeat(16)
+  assert.ok(Digest.countChars(cjk) > 400)
+  assert.strictEqual(Digest.isNonProseBody(cjk), false, '中文长文不得判参数墙')
+  const en = ('The digest packs messages by byte budget: we compute lengths with a = b checks and a & b refs? ' +
+    'and keep every chunk under the limit. ').repeat(3)
+  assert.ok((en.match(/[=&?]/g) || []).length >= 6, '对照样本必须真的含多个 =&?')
+  assert.strictEqual(Digest.isNonProseBody(en), false, '英文技术说明不得误判为参数墙')
+  assert.strictEqual(Digest.isNonProseBody('set a=1 & b=2 then check the output'), false)
+  // 对照：无空格纯参数串（>60 字）仍然要拦。
+  assert.strictEqual(Digest.isNonProseBody('a=1&b=2&c=3&d=4&e=5&f=6&g=7&h=8&i=9&j=10&k=11&l=12&m=13&n=14&o=15&p=16&q=17'), true)
+})
+
 // ---- B5：深色/浅色对比度 ----
 check('B5：正文/元信息在深底 #191919 与白底都 ≥4.5:1；分隔线白底 ≥3:1 且深底不再 14.2:1', () => {
   const lum = (hex) => {
@@ -1034,6 +1159,41 @@ check('B5：正文/元信息在深底 #191919 与白底都 ≥4.5:1；分隔线�
   assert.ok(rule, `分隔线必须显式给色：${Digest.STYLE.rule}`)
   assert.ok(ratio(rule[1], '#ffffff') >= 2.9, `白底分隔线 ${ratio(rule[1], '#ffffff').toFixed(2)} < 3:1`)
   assert.ok(ratio(rule[1], '#191919') <= 6.0, `深底分隔线 ${ratio(rule[1], '#191919').toFixed(2)} 仍然过亮`)
+  // 3c：价格不再是固定橙 #d9480f（白底 4.30:1、深底 4.09:1，都低于 4.5）。
+  assert.ok(/color:inherit/.test(Digest.STYLE.price), `价格必须继承主题色：${Digest.STYLE.price}`)
+  assert.ok(!/#[0-9a-f]{6}/i.test(Digest.STYLE.price), `价格不得用固定色（两套底色无法同时 ≥4.5:1）：${Digest.STYLE.price}`)
+  assert.ok(/font-weight:600/.test(Digest.STYLE.price), '价格靠 600 字重区分层级')
+  assert.ok(ratio('#000000', '#ffffff') >= 4.5, '白底继承色必须 ≥4.5:1')
+  assert.ok(ratio('#ffffff', '#191919') >= 4.5, '深底继承色必须 ≥4.5:1')
+  assert.ok(Digest.renderItem(norm({ title: '维达抽纸 3层' })).includes('¥9.9'), '¥ 符号必须保留（可识别性）')
+})
+
+// ---- 4b：baseUrl 只接受 http/https（预览与真发同一条渲染路径） ----
+checkAsync('4b：XBK_CONSOLE_URL 不是 http/https → exit 2（不发请求、不拼 href）', async () => {
+  for (const bad of ['javascript:alert(1)', 'data:text/html,<b>x</b>', 'ftp://example.com', 'new.ixbk.net']) {
+    await assert.rejects(
+      () => Digest.run({ argv: ['--last', '1'] }, {
+        env: { XBK_CONSOLE_URL: bad, XBK_CONSOLE_TOKEN: 'tok_0123456789' },
+        now: NOW_AFTER_MIDNIGHT,
+        log: () => {}
+      }),
+      (e) => e instanceof Digest.DigestError && e.exitCode === 2 && /http:\/\/ 或 https:\/\//.test(e.message),
+      `XBK_CONSOLE_URL=${bad} 必须被拒绝`
+    )
+  }
+})
+
+checkAsync('4b：控制台返回的 baseUrl 被篡改成 javascript: → exit 3，链接一条都拼不出来', async () => {
+  const raw = [mkItem({ id: 1, url: '/p/1.html' })]
+  await assert.rejects(
+    () => Digest.run({ argv: ['--last', '1'] }, {
+      env: {}, now: NOW_AFTER_MIDNIGHT, client: fakeClient(raw, 'javascript:alert(1)'), log: () => {}
+    }),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 3 && /baseUrl/.test(e.message)
+  )
+  assert.strictEqual(Digest.absoluteUrl('/p/1.html', 'javascript:alert(1)'), '')
+  assert.strictEqual(Digest.absoluteUrl('/p/1.html', 'data:text/html,x'), '')
+  assert.strictEqual(Digest.absoluteUrl('/p/1.html', 'https://new.ixbk.net'), 'https://new.ixbk.net/p/1.html')
 })
 
 // ---- C1：URL 实体注入 ----

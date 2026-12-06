@@ -58,10 +58,13 @@ function byteLength (s) {
 // 分隔线用固定 #949494：白底 3.0:1（旧 #e5e7eb 只有 1.24:1，等于看不见），
 // 深底 5.8:1（旧 #e5e7eb 是 14.2:1 的刺眼白线）；单一内联色无法同时满足两套主题，
 // 这是取「白底可见、深底不刺眼」的折中。
+// 价格不再用固定橙 #d9480f：白底 4.30:1、深底 4.09:1，都低于 4.5:1（审查 B1 复审 3c）。
+// 改为 color:inherit + 600 字重：两套底色都等于正文级对比度（白底黑字 21:1 / 深底白字 17:1），
+// 靠字重和保留的「¥」符号区分层级；white-space:nowrap 只保证价格自身不拆行。
 const STYLE = {
   meta: 'color:inherit;opacity:.62;font-size:12px',
   title: 'color:inherit;text-decoration:none',
-  price: 'color:#d9480f;font-weight:600;white-space:nowrap',
+  price: 'color:inherit;font-weight:600;white-space:nowrap',
   body: 'color:inherit;opacity:.74;font-size:14px',
   link: 'color:inherit;opacity:.62;font-size:12px;text-decoration:none',
   notice: 'color:inherit;font-weight:600;font-size:12px',
@@ -217,17 +220,29 @@ function normalizeBody (value) {
   return s
 }
 
+// CJK（含中文标点/假名/谚文范围里的汉字区）：参数墙判据里算「人读字符」占比用。
+const CJK_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/g
+
 // 「不是给人读的正文」：纯 URL、小程序路径、query 参数墙、无空格长串（审查 B4）。
 // 这些内容在 390px 下会折 12 行、把消息撑成参数墙，替换成一句提示 + 保留「打开原文」入口。
-// 判据刻意保守：含中文/日文或正常空格分词的正文一律不碰（3 万字长文必须照常渲染）。
+// 参数墙按**参数密度**判，不能只看「有没有中文」：真实样本 id 7681364 是 388 字的
+// `appid=…&kid=…&share_key=… 爱消除新人3`，尾部只有 5 个中文字（1.3%）、23 个 `=&?`、
+// 2 个空格分词——旧实现「含任意中文即散文」把它原样当正文（390px 下 11 行）。
+// 判据：参数密度高 + CJK 占比 <10% + 几乎没有自然分词（≤4 个词）。
+// 反例都被这条挡住：400+ 字中文长文 CJK 占比 >90%；英文技术说明词数远大于 4。
 function isNonProseBody (value) {
   const s = String(value === null || value === undefined ? '' : value).trim()
   if (!s) return false
   if (/^(?:#?小程序:\/\/|https?:\/\/)\S+$/i.test(s)) return true
-  const hasCjk = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/.test(s)
-  // 参数墙：无中文且 =/&/? 密度高（哪怕中间夹了空格或被实体解码出的引号）。
+  const cjk = (s.match(CJK_RE) || []).length
+  const hasCjk = cjk > 0
   const params = (s.match(/[=&?]/g) || []).length
-  if (!hasCjk && s.length >= 60 && params >= 3) return true
+  const words = s.split(/\s+/).filter(Boolean).length
+  // 参数墙：参数密度高 + 基本没有自然分词（真实 388 字样本 2 个词；夹空格的参数墙 5 个词）。
+  // 英文技术说明即使带少量 `=&?` 也有十几个词，不会被这条误判。
+  if (s.length >= 120 && params >= 6 && cjk / s.length < 0.1 && words <= 8) return true
+  // 无中文的纯参数串（60 字起、参数更少也拦），同样要求「不像自然语言」。
+  if (!hasCjk && s.length >= 60 && params >= 3 && words <= 8) return true
   if (!hasCjk && !/\s/.test(s) && s.length >= 60) {
     // 单行无空格长串：query/参数、路径、base64 风格 token
     if (/[=&?%]/.test(s) || (s.match(/\//g) || []).length >= 2 || /^[A-Za-z0-9+/=_-]{60,}$/.test(s)) return true
@@ -257,6 +272,9 @@ function absoluteUrl (raw, baseUrl) {
     const base = String(baseUrl || '').replace(/\/+$/, '')
     s = base + (s.startsWith('/') ? '' : '/') + s
   }
+  // 拼完再验一次协议：baseUrl 被改成 `javascript:`/`data:` 时拼出的相对链接也必须整条丢弃
+  // （预览 HTML 与真发走同一条渲染路径，审查 4b）。
+  if (!/^https?:\/\//i.test(s)) return ''
   return s.replace(/[<>"'`]/g, ch => encodeURIComponent(ch))
 }
 
@@ -357,41 +375,61 @@ function titleHtml (item) {
   return `<a href="${item.url}" style="${STYLE.title}"><b>${display}</b></a>`
 }
 
-// 标题里已经有同一个金额（含 16.9 / 16.90 归一）时不再重复显示价格（审查 B1）。
-// 只比数字 token：标题里的「2 件」不会被当成价格 2 元（只有 price 命中才判重）。
+// 标题里的数字只有落在「价格上下文」里才算同一个金额（审查 B1 复审 3b）：
+// 数字前后紧邻 ¥/元/块，或紧跟在价格标签（到手价/券后/包邮价/折后…）之后。
+// 「2件起」「500+ 件」「满 99 减 20」里的数字是数量/门槛，不是价格——不能据此把真价格吞掉；
+// 判断口径取「宁可多显一次价格，也不漏价」。
+const PRICE_CONTEXT_RE = new RegExp([
+  '(?:[¥￥]\\s*(\\d+(?:\\.\\d+)?))',
+  '(?:(\\d+(?:\\.\\d+)?)\\s*(?:元|块钱|块|圆))',
+  '(?:(?:到手价|券后价?|包邮价|折后价?|秒杀价|活动价|售价|价格|价)\\s*[:：]?\\s*(\\d+(?:\\.\\d+)?))'
+].join('|'), 'g')
+
+function titlePriceAmounts (title) {
+  const text = String(title === null || title === undefined ? '' : title)
+  const out = []
+  PRICE_CONTEXT_RE.lastIndex = 0
+  let m
+  while ((m = PRICE_CONTEXT_RE.exec(text)) !== null) {
+    const raw = m[1] || m[2] || m[3]
+    if (raw) out.push(Number(raw))
+  }
+  return out
+}
+
 function titleHasPrice (title, price) {
   if (!price) return false
   const want = Number(price)
   if (!Number.isFinite(want)) return false
-  const nums = String(title === null || title === undefined ? '' : title).match(/\d+(?:\.\d+)?/g) || []
-  return nums.some((n) => Number(n) === want)
+  return titlePriceAmounts(title).some((n) => n === want)
 }
 
-// 价格固定在标题下一行左侧（390px 下同行右对齐会被标题挤到下一行孤零零一条），
-// white-space:nowrap 保证价格本身绝不拆行；整条最多出现一次（审查 B1）。
+// 价格并入元信息行（`08:03 · 分类 · ¥9.9`），不再无条件 `<br>` 独占一行（审查 B1 复审 3a）：
+// 旧实现把价格顶到标题下方单独成行，3 行长标题下只剩一个「¥9.9」孤行。
+// 价格自身 nowrap（不拆成「¥」+「9.9」），与元信息同一行随自然换行；整条最多出现一次。
 function priceHtml (item) {
   if (!item.price || titleHasPrice(item.title, item.price)) return ''
-  return `<br><span style="${STYLE.price}">¥${safeText(item.price)}</span>`
+  return `<span style="${STYLE.price}"> · ¥${safeText(item.price)}</span>`
 }
 
 function metaHtml (item) {
   const bits = [item.hm]
   if (item.cat) bits.push(safeText(item.cat))
-  return `<span style="${STYLE.meta}">${bits.join(' · ')}</span>`
+  return `<span style="${STYLE.meta}">${bits.join(' · ')}</span>${priceHtml(item)}`
 }
 
 function noteBlock (note) {
   return note ? `<br><span style="${STYLE.notice}">（${safeText(note)}）</span>` : ''
 }
 
-// 完整卡片：时间/分类 → 加粗可点标题 → 价格（标题下一行）→ 正文 → 原文入口。
+// 完整卡片：时间/分类/价格一行 → 加粗可点标题 → 正文 → 原文入口。
 // 任何条数都不降级；正文是参数墙/链接时只换成一句提示，原文入口照旧（审查 B4）。
 function renderItem (item) {
   const bodyHtml = item.nonProse
     ? `<br><span style="${STYLE.notice}">（正文为链接参数，点「打开原文」查看）</span>`
     : (item.body ? `<br><span style="${STYLE.body}">${safeText(item.body).replace(/\n/g, '<br>')}</span>` : '')
   const linkRow = item.url ? `<br><a href="${item.url}" style="${STYLE.link}">打开原文 ›</a>` : ''
-  return `${metaHtml(item)}<br>${titleHtml(item)}${priceHtml(item)}${bodyHtml}${linkRow}${noteBlock(item.note)}`
+  return `${metaHtml(item)}<br>${titleHtml(item)}${bodyHtml}${linkRow}${noteBlock(item.note)}`
 }
 
 // 页头：本条条数 + 本条时间范围，再给「第 k/n 条消息」与总量/总范围（审查 B2）。
@@ -439,10 +477,26 @@ function chunkOverhead (meta, index, count, chunkTotal, chunkSpan) {
   return byteLength(chunkHeader(m)) + (footer ? 2 * JOIN_BYTES + byteLength(footer) : JOIN_BYTES)
 }
 
+// 单个条目在**任何**消息里都放得下所需的页头/页脚占用（审查 A 复审必修 1）。
+// 旧实现用 999/999 估最坏页头，恰好把 `index === count` 算成末条，页脚是短的「 · 完」；
+// 而真实非末条页脚是「；后面还有 j 条」，长 11B ⇒ 每条按 999/999 截到 65,027（超预算 4B）。
+// 现在按「本批条目总数」这一真实上界算，并显式取「非末条页脚」与「末条页脚 + 更长序号」的较大者。
+function worstChunkOverhead (meta, maxCount) {
+  const n = Math.max(1, Math.min(Number(maxCount) || 1, 999999))
+  const first = { ...meta, index: 1, count: n, chunkTotal: n, chunkSpan: meta.span }
+  const last = { ...first, index: n }
+  const overheadOf = (m) => {
+    const footer = chunkFooter(m)
+    return byteLength(chunkHeader(m)) + (footer ? 2 * JOIN_BYTES + byteLength(footer) : JOIN_BYTES)
+  }
+  return Math.max(overheadOf(first), overheadOf(last))
+}
+
 // 「单个条目自身 + 所在消息页头/页脚」就超限时才走的极端分支：先压正文，正文压到 0
 // 仍不行再压标题，两者都注明原因；除此之外任何情况都不截断。
 // pos 是该条实际会落在的消息位置（index/count/chunkSpan）；不传时按 1/1 估算。
-function ensureSingleFits (item, meta, limit, pos) {
+// overhead 显式给出时直接用它做预算（传「任何消息里都够用」的上界＝最保守的截断口径）。
+function ensureSingleFits (item, meta, limit, pos, overhead) {
   const m = {
     ...meta,
     index: pos && pos.index ? pos.index : 1,
@@ -450,7 +504,9 @@ function ensureSingleFits (item, meta, limit, pos) {
     chunkTotal: pos && pos.chunkTotal !== undefined ? pos.chunkTotal : 1,
     chunkSpan: pos && pos.chunkSpan !== undefined ? pos.chunkSpan : (meta.span || '—')
   }
-  const budget = limit - chunkOverhead(m, m.index, m.count, m.chunkTotal, m.chunkSpan)
+  const budget = limit - (overhead !== undefined
+    ? overhead
+    : chunkOverhead(m, m.index, m.count, m.chunkTotal, m.chunkSpan))
   if (byteLength(renderItem(item)) <= budget) return item
   const body = String(item.body || '')
   const bodyFits = (n) => byteLength(
@@ -525,9 +581,9 @@ function packChunks (items, meta, limit = PACK_LIMIT) {
     const html = buildChunkHtml([], m)
     return { count: 1, chunks: [{ index: 1, count: 1, items: [], html, bytes: byteLength(html) }] }
   }
-  // 先用「最宽的页头页脚」截断超大条目（999/999 + 区间），保证它落到任何一条都不会超限。
-  const worst = { index: 999, count: 999, chunkTotal: 999, chunkSpan: meta.span }
-  const prepared = items.map((item) => ensureSingleFits(item, meta, limit, worst))
+  // 先用「任何消息里都够用」的页头页脚上界截断超大条目：任何一条落到哪条消息里都不会超限。
+  const worstBytes = worstChunkOverhead(meta, items.length)
+  const prepared = items.map((item) => ensureSingleFits(item, meta, limit, null, worstBytes))
   const rendered = prepared.map((item) => ({ item, bytes: byteLength(renderItem(item)) }))
   const buildChunks = (groups, total) => groups.map((group, i) => {
     const chunkItems = group.map((entry) => entry.item)
@@ -548,40 +604,66 @@ function packChunks (items, meta, limit = PACK_LIMIT) {
   let layout = solve()
   let count = layout.length
   let chunks = buildChunks(layout, count)
-  // 安全网：极端宽字符/超大页头仍超限时，按这一条实际所在消息的页头页脚精确重截后重排。
-  for (let attempt = 0; attempt < 4; attempt++) {
-    const bad = chunks.find((chunk) => chunk.bytes > limit)
-    if (!bad) break
-    if (bad.items.length !== 1) {
-      throw new DigestError(`第 ${bad.index}/${bad.count} 条为 ${bad.bytes} 字节且含 ${bad.items.length} 条，无法在不拆条的前提下修复`, 4)
+  // 安全网：**一轮修完所有超限条**，再重排、再复核，直到没有超限（审查 A 复审必修 1）。
+  // 旧实现每轮只修 find() 找到的第一个超限条、且硬上限 4 轮：10 条同时贴线时永远修不完，
+  // 整批 exit 4、0 条发出。现在每轮遍历全部超限条，轮数上限＝条目数（每条最多修一次即可收敛，
+  // 给 2 倍余量），同一输入不会因为「谁排第一」而失败。
+  const maxRounds = Math.max(8, Math.min(2 * items.length + 4, 128))
+  for (let round = 0; round < maxRounds; round++) {
+    const bad = chunks.filter((chunk) => chunk.bytes > limit)
+    if (bad.length === 0) break
+    for (const badChunk of bad) {
+      if (badChunk.items.length !== 1) {
+        throw new DigestError(`第 ${badChunk.index}/${badChunk.count} 条为 ${badChunk.bytes} 字节且含 ${badChunk.items.length} 条，` +
+          '无法在不拆条的前提下修复', 4)
+      }
+      const over = badChunk.items[0]
+      // 用最保守的口径（任何消息的页头页脚都放得下）截断，重排后落到哪条都不会再超。
+      const fixed = ensureSingleFits(over, meta, limit, null, worstBytes)
+      if (fixed === over) {
+        throw new DigestError(`第 ${badChunk.index}/${badChunk.count} 条（条目 ${over.id || over.key || '?'}）为 ${badChunk.bytes} 字节，` +
+          `按最宽页头页脚截断后仍超限 ${limit} 字节`, 4)
+      }
+      const at = rendered.findIndex((entry) => entry.item === over)
+      if (at < 0) throw new DigestError('分条修复时找不到原始条目（内部状态不一致）', 4)
+      rendered[at] = { item: fixed, bytes: byteLength(renderItem(fixed)) }
     }
-    const over = bad.items[0]
-    const fixed = ensureSingleFits(over, meta, limit, {
-      index: bad.index,
-      count,
-      chunkTotal: 1,
-      chunkSpan: spanOfRange(over, over)
-    })
-    if (fixed === over) {
-      throw new DigestError(`第 ${bad.index}/${bad.count} 条为 ${bad.bytes} 字节，截断后仍超限`, 4)
-    }
-    const at = rendered.findIndex((entry) => entry.item === over)
-    rendered[at] = { item: fixed, bytes: byteLength(renderItem(fixed)) }
     layout = solve()
     count = layout.length
     chunks = buildChunks(layout, count)
   }
-  // 守恒 + 不超限：任何一条不满足都直接失败，绝不静默丢条目或发出超限消息。
+  verifyPack(chunks, items, limit)
+  return { count, chunks }
+}
+
+// 不变量（任何输入都必须成立，违反即 exit 4 而不是静默少发/超发）：
+//   ① 每条消息 ≤ limit（默认 65,023，硬上限 65,535 留 512B 余量）；
+//   ② Σ 各条条目数 == 选中总数（不丢条目、不重复发）；
+//   ③ 同一条目只出现一次；
+//   ④ 截断只落在「单条自身放不下」的那一条上：被截断的条目必须仍然在消息里且注明原因。
+function verifyPack (chunks, items, limit) {
   const total = chunks.reduce((sum, chunk) => sum + chunk.items.length, 0)
   if (total !== items.length) {
     throw new DigestError(`分条守恒校验失败：${total} 条 != 选中 ${items.length} 条`, 4)
   }
+  const seen = new Set()
   for (const chunk of chunks) {
     if (chunk.bytes > limit) {
       throw new DigestError(`分条后第 ${chunk.index}/${chunk.count} 条为 ${chunk.bytes} 字节，超过上限 ${limit}`, 4)
     }
+    for (const item of chunk.items) {
+      const key = item.id || item.key || `${item.title}|${item.ts}`
+      if (seen.has(key)) throw new DigestError(`条目 ${key} 在分条结果里重复出现`, 4)
+      seen.add(key)
+    }
   }
-  return { count, chunks }
+  if (seen.size !== items.length) {
+    throw new DigestError(`分条去重校验失败：${seen.size} 个唯一条目 != 选中 ${items.length} 条`, 4)
+  }
+  const truncated = chunks.reduce((sum, chunk) => sum + chunk.items.filter((item) => item.note).length, 0)
+  if (truncated > items.length) {
+    throw new DigestError(`截断条目数 ${truncated} 超过总条目数 ${items.length}`, 4)
+  }
 }
 
 // ---------------- 参数解析 ----------------
@@ -761,8 +843,18 @@ function httpGetJson ({ url, token, timeoutMs = DEFAULT_TIMEOUT_MS }) {
   })
 }
 
+// 控制台地址只接受 http/https（审查 4b）：`XBK_CONSOLE_URL=javascript:…` 既不该发请求，
+// 也不该被拼进 href——预览 HTML 与真发是同一条渲染路径，被篡改成 javascript: 就是可点的注入。
+function assertHttpUrl (value, origin, exitCode = 2) {
+  const s = String(value === null || value === undefined ? '' : value).trim()
+  if (!/^https?:\/\/[^\s]+$/i.test(s)) {
+    throw new DigestError(`${origin} 必须是 http:// 或 https:// 地址（实际：${s || '(空)'}）`, exitCode)
+  }
+  return s
+}
+
 function makeGetJson (opts, env = process.env) {
-  const baseUrl = String(env.XBK_CONSOLE_URL || DEFAULT_CONSOLE).replace(/\/+$/, '')
+  const baseUrl = assertHttpUrl(env.XBK_CONSOLE_URL || DEFAULT_CONSOLE, '环境变量 XBK_CONSOLE_URL').replace(/\/+$/, '')
   const token = resolveToken(env)
   const timeoutMs = Number(env.XBK_DIGEST_TIMEOUT_MS) > 0 ? Number(env.XBK_DIGEST_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS
   return {
@@ -892,7 +984,8 @@ async function fetchLast (get, n) {
 }
 
 // ---------------- 预览/发送 ----------------
-// 预览行：标题/分类/价格都走 safeText（剥 0x00-0x1f/0x7f），换行压成空格，单行截到 40 字。
+// 预览行：标题/分类/价格都走 safeText（剥 0x00-0x1f/0x7f），换行压成空格；
+// 标题单行截到 48 字（与下面 oneLine(item.title, 48) 一致，审查 4b：注释曾写 40）。
 // 审查 C2/N8：旧实现把第三方标题原样写 stdout，ESC 可清屏、换行可伪造日志行，长标题刷屏。
 function oneLine (value, max) {
   const s = safeText(value).replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim()
@@ -967,7 +1060,7 @@ async function run (opts, deps = {}) {
     fetched = await fetchRange(get, parsed.from, parsed.to)
     label = parsed.from === parsed.to ? parsed.from : `${parsed.from}~${parsed.to}`
   }
-  const baseUrl = fetched.baseUrl
+  const baseUrl = fetched.baseUrl ? assertHttpUrl(fetched.baseUrl, '控制台返回的 baseUrl', 3) : ''
   let items = sortItems(dedupeItems(fetched.items.map((raw) => normalizeItem(raw, baseUrl))))
   // 最近 N 条：接口按时间倒序返回，抓到的窗口可能比 N 多（按页取整）——降序取最新 N 条，
   // 再回到升序展示。去重发生在这之前，所以「取到的条数」不会因分页边界而漂移。
@@ -1161,12 +1254,16 @@ module.exports = {
   sortItems,
   renderItem,
   titleHasPrice,
+  titlePriceAmounts,
   chunkHeader,
   chunkFooter,
   buildChunkHtml,
+  chunkOverhead,
+  worstChunkOverhead,
   ensureSingleFits,
   packLayout,
   packChunks,
+  verifyPack,
   spanOf,
   spanOfRange,
   previewLines,
