@@ -8,6 +8,19 @@ const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { runTests, evaluate, main, DEFAULT_FILES, mutantFingerprint, collectMutants, generateMutants, judgingTestFiles, defaultCheckpointFile } = require('./run_mutation')
 
+// 沙箱红时的可诊断摘要：把「哪个套件红了、红的是哪条用例」抓出来。
+// 只给 output.slice(-400) 时，末尾往往只剩最后一条套件描述（长描述），红在哪条用例被截掉，
+// CI 上只能靠猜（本条曾因此把「沙箱内 test_batch 47/48」误判成剪裁环境问题）。
+// 这里按 run_unit_tests.js 的实际输出形态提取：❌ 行（套件/用例）与「结果: … N 通过, M 失败」。
+function sandboxFailureDetail (output) {
+  const lines = String(output || '').split('\n')
+  const marks = lines.filter((line) => /❌|✗|not ok/.test(line))
+  const summary = lines.filter((line) => /结果[:：].*通过.*失败|通过 \d+ \/ 失败 \d+/.test(line))
+  const picked = [...new Set([...marks, ...summary])].slice(-12)
+  if (picked.length === 0) return `output 末尾：${String(output || '').slice(-400)}`
+  return `失败明细（末 ${picked.length} 行）：${picked.join(' | ')}`
+}
+
 ;(async () => {
   // 防重入：run_mutation.js 的 runTests 在临时目录内运行 run_unit_tests.js 时会设置
   // XBK_MUTATION_CHILD=1。本套件的 evaluate 场景会再次调用 evaluate（→ copyProject → 跑
@@ -413,7 +426,7 @@ const { runTests, evaluate, main, DEFAULT_FILES, mutantFingerprint, collectMutan
     // 沙箱内整套必须真的通过：此前只断言 status ∈ {pass,fail,timeout}，copyProject 漏拷文件导致
     // 沙箱恒红（#120/#122 一类）也无人发现——这里改成硬断言 pass。
     assert.strictEqual(result.status, 'pass',
-      `沙箱内单元测试应整体通过，实际 ${result.status}。output 末尾：${result.output.slice(-400)}`)
+      `沙箱内单元测试应整体通过，实际 ${result.status}。${sandboxFailureDetail(result.output)}`)
     assert.ok(Array.isArray(result.mutants), '应返回 mutants 数组')
     assert.strictEqual(result.mutants.length, 0, '无变异时 mutants 应为空')
     // 行为断言 2：output 中包含单元测试入口的真实输出（证明测试真正运行了，而非 MODULE_NOT_FOUND 立即失败）

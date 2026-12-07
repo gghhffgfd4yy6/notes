@@ -481,3 +481,23 @@ exclude_paths:
   # 目录/文件名/正则源全为测试常量，无外部输入；真实断言仍由 npm test / CI quality-gate 全量执行。
   # 同 test_filter_store.js / test_utils.js / test_worker_protocol.js 的「测试夹具整文件登记」口径。
   - "test_digest.js"
+  # ---- v3.555 线报攒批（xbk-batch）----
+  # scripts/xbk-batch.js 是攒批的 IO 编排层：状态/配置/锁的每个 fs 目标都是**运行期目录**
+  # （XBK_BATCH_DIR / XBK_CACHE_DIR 解析结果）+ 本文件字面量文件名（batch.state.json /
+  # batch.config.json / batch.lock），目录来自部署配置而不是请求或文件内容；路径在
+  # resolveDir 里已做 path.resolve + 绝对路径校验，写盘统一走 xbk_storage 的 O_NOFOLLOW /
+  # 非普通文件拒绝。13 条 pathtraversal-non-literal-fs-filename 是该模块的本职形态
+  # （任何「改成字面量」的写法都只是把动态目录拆回调用点），与 scripts/console-worker.js /
+  # scripts/status-utils.js 同一处理口径；另有 1 条 timing attack 落在进程存活判定的
+  # `starttime` 比较（/proc/<pid>/stat 字段，非秘密、不可用于猜解任何凭据）。
+  # 真实行为仍由 test_batch.js（124 例，含 FIFO/坏文件/锁竞争）与 CI 全量执行。
+  - "scripts/xbk-batch.js"
+  # scripts/xbk-batch-pure.js 是攒批的纯判定层：5 条 Generic Object Injection Sink 全部是
+  # **固定白名单键**的查表（INT_FIELDS[field] / REASON_TEXT[reason] / CONFIG_KEYS.includes
+  # 之后的 out[key] / --set 的显式键白名单 patch[key]），键在进入查表前已经过白名单校验，
+  # 不存在「外部任意键写原型」的路径；该模块无 fs / 无网络，行为由 test_batch.js 直测。
+  - "scripts/xbk-batch-pure.js"
+  # test_support/batch-fake-sender.js 是攒批测试的假发送模块：唯一一条 pathtraversal 落在
+  # fs.appendFileSync(process.env.XBK_BATCH_FAKE_OUT)，该变量由 test_batch.js 显式指向
+  # mkdtemp 私有目录下的字面量文件名，无外部净输入（同 test_digest.js 的 sink 口径）。
+  - "test_support/batch-fake-sender.js"

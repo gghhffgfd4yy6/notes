@@ -24,6 +24,9 @@ cleanup_rootfs_junk.sh
 # 测试自建的临时产物根（test_worker_protocol.js 的 scratch/xbk-worker-<pid>-<ts> 等）：
 # 用例收尾会自己删，但异常退出/被外部 kill 时可能留残——盖住它，别让残留混进提交。
 scratch/
+# test_batch.js 的临时沙箱（mkdtemp 建在仓库根）。v3.551 起用例退出时统一补删，这里再盖一层：
+# 被 SIGKILL 时进程没有收尾机会，没有这条就会在 git status 里留一串未跟踪目录。
+.tmp-batch-*/
 
 # 本机技能包安装脚本（用户在容器外自行下载的产物，不参与仓库构建与门禁）
 install-tech-packs.sh

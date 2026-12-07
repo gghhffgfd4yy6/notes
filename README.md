@@ -307,6 +307,41 @@ node scripts/xbk-digest.js --yesterday --send   # 加 --send 才真发
 多条发送默认间隔 5 秒。
 用法、分条规则、退出码与已知限制见 [XBK_DIGEST.md](XBK_DIGEST.md)。
 
+## 线报攒批（xbk-batch）
+
+把「过滤通过就立刻推一条」改成「先攒着，达到条件再发一条合集」（`scripts/xbk-batch.js`）。默认关闭，
+关闭时行为与改动前逐字一致（逐条立即推送）。
+
+生产环境的目录必须与运行入口（systemd 的 `XBK_CACHE_DIR`）一致，否则 CLI 写的配置运行侧读不到：
+
+```bash
+export XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache
+# 主用法：只按整点——每小时 30 分（v3.552 起默认）把这一小时攒的合成一条发出去。
+# 必须同时把提前释放窗口关掉（A=B），否则默认 A=55 会让 :30 和 :55 各发一次（随后每 2 分钟还会聚合一条）。
+node scripts/xbk-batch.js --set enabled=true,hourlyEnabled=true,hourlyMinute=30,hourlySecond=0,timeEnabled=false,countEnabled=false,earlyStartMinute=30,earlyEndMinute=30
+# 也可以叠加：每 5 分钟 / 攒满 20 条 / 每小时 30 分，谁先到就发
+node scripts/xbk-batch.js --set enabled=true,timeEnabled=true,timeMinutes=5,countEnabled=true,count=20,hourlyEnabled=true,hourlyMinute=30,hourlySecond=0,earlyStartMinute=30,earlyEndMinute=30
+node scripts/xbk-batch.js --status       # 待发多少条/最早一条/上次发送/下次预计
+node scripts/xbk-batch.js --flush-now    # 手动把现在攒的发掉（不受夜间静默限制）
+node scripts/xbk-batch.js --set enabled=false   # 关闭，回到逐条推送
+```
+
+- 触发：间隔 1–120 整数分钟、条数 5–50 整数条、整点定点（分 0–59 / 秒 0–59 整数），各自可单独启用，
+  组合时谁先到就发；只开定点时其它两个条件完全不参与，到点没攒到东西就不发。
+  另有「提前释放窗口」（默认每小时 55 分先发一次、之后每 2 分钟一条聚合（57/59/01/03/05/07/09）、10:10 收尾，
+  A=B 即关闭）：到 A 分不管其它规则立刻发，窗口内压住三条规则，过 B 重新计时计数；静默 02:00–07:00 优先。
+  步长 `earlyStepSeconds` 默认 120 秒（30–600，1–10 分钟）；默认窗口每小时最多 1+7=8 条。
+  只接受纯整数，非法值逐项报错且配置不变（坏配置回落到上一次合法配置，不会静默生效）。
+- 夜间静默 02:00–07:00（北京时间）：一条都不发，07:00 第一次检查补发夜里攒的并清零——补发按「最早一条入队时间
+  早于当天 07:00」判定，服务器整夜没跑、重启后第一轮同样补发。
+- 空批不发；发完计时计数都归零；合集排版与分条完全沿用 `xbk-digest`（内容不降级）。
+- 发送失败条目保留并自动重试（多分条只丢已发出的部分），进程/服务器重启后仍在（`batch.state.json` 原子写）。
+- 到点检查在每轮运行入口执行（含 304 轮），另可加 cron 每分钟 `--tick` 保证准点（cron 同样要带
+  `XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache`）。
+- 入队以「已原子落盘」为准：落盘失败会按失败收尾并下轮重试，不会出现「内存里成功、重启即丢」。
+
+配置项、合法范围、默认值、部署、退出码与已知限制见 [XBK_BATCH.md](XBK_BATCH.md)。
+
 ## 自动部署（拉取式）
 
 线上目录 `~/notes-live` 是 git worktree（detached HEAD），由 systemd 服务 `xbk-console`（`127.0.0.1:7777`）跑着。`scripts/auto-deploy.sh` 让这台机器**自己拉取**：定时 `git fetch origin main`，有更新且没有任务在跑时 `checkout -f` 到新提交、重启服务、按 `/api/sys` 的 `version` 与 `package.json` 对账；30 秒内对不上就自动回滚到旧提交再验一次。仓库侧不需要任何私钥，也不需要 GitHub Actions。
