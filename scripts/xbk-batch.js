@@ -668,7 +668,35 @@ function createRuntime (deps = {}) {
   // JSON 读不出来（截断/坏字符）时，只能从原始文本里找关闭意图。只认 `"enabled"` 这个键，
   // 且值必须是 false/0/off/no/disabled（可带引号）——「文件坏了大半、开关还是想关」比
   // 「文件坏了就当没关」安全：后者会拿 lastGoodConfig 继续发。
-  const DISABLED_IN_TEXT_RE = /"enabled"\s*:\s*"?\s*(?:false|0|off|no|disabled)\b/i
+  // S8786：原实现是一条 `\s*:\s*"?\s*` 的正则，静态分析判为超线性回溯；这里改成
+  // 与正则等价的一次性线性扫描（只认 `"enabled"` 键，值取 false/0/off/no/disabled，
+  // 大小写不敏感，值后必须是边界），语义与旧正则逐条一致。
+  function hasDisabledIntentInText (text) {
+    if (typeof text !== 'string') return false
+    const KEY = '"enabled"'
+    const isSpace = (ch) => ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n' || ch === '\f' || ch === '\v'
+    const isWordChar = (ch) => /[A-Za-z0-9_]/.test(ch)
+    let from = 0
+    for (;;) {
+      const at = text.indexOf(KEY, from)
+      if (at < 0) return false
+      from = at + KEY.length
+      let i = from
+      while (i < text.length && isSpace(text[i])) i += 1
+      if (text[i] !== ':') continue
+      i += 1
+      while (i < text.length && isSpace(text[i])) i += 1
+      if (text[i] === '"') {
+        i += 1
+        while (i < text.length && isSpace(text[i])) i += 1
+      }
+      for (const value of FALSE_INTENTS) {
+        if (text.slice(i, i + value.length).toLowerCase() !== value) continue
+        const after = text[i + value.length]
+        if (after === undefined || !isWordChar(after)) return true
+      }
+    }
+  }
 
   function readConfig () {
     let stat = null
@@ -686,7 +714,7 @@ function createRuntime (deps = {}) {
         ok: false,
         config: null,
         errors: [`配置文件不可读（${read.error || read.status}）`],
-        explicitDisabled: DISABLED_IN_TEXT_RE.test(text)
+        explicitDisabled: hasDisabledIntentInText(text)
       }
     } else {
       const validated = validateConfig(read.value)

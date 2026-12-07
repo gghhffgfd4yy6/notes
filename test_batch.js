@@ -26,7 +26,7 @@ const { createApp } = require('./xbk_app.js')
 const CLI = path.join(__dirname, 'scripts', 'xbk-batch.js')
 const BASE = 'https://new.ixbk.net'
 // 固定时钟：2026-12-07（周一）各时刻，全部为 UTC 毫秒；北京时间 = UTC+8。
-const T = (h, m = 0, s = 0) => Date.UTC(2026, 11, 7, h - 8, m, s)
+const T = (h, m = 0, s = 0, ms = 0) => Date.UTC(2026, 11, 7, h - 8, m, s) + ms
 const T0129 = T(1, 29)
 const T0159 = T(1, 59)
 const T0200 = T(2, 0)
@@ -111,6 +111,18 @@ function readConfigText (dir) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
+// 进程级用例的等待一律走条件轮询（不是赌固定 sleep）：CI 负载高时子进程启动/落盘都可能
+// 超过 1 秒，固定 sleep 会让「已处理」与「入队」赛跑，红得没有信息量。
+async function waitUntil (fn, timeoutMs, label) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = fn()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error(`等待超时 ${timeoutMs}ms：${label}`)
+    await sleep(50)
+  }
+}
+
 function cleanup (dir) {
   tmpDirs.delete(dir)
   try { fs.rmSync(dir, { recursive: true, force: true }) } catch (e) { /* 已删 */ }
@@ -142,7 +154,7 @@ check('① 条数边界：5/50 合法，4/51/0/2.5 非法', () => {
 })
 
 check('① 整数以外的数字一律非法：NaN/Infinity/极大值不算纯正整数', () => {
-  for (const value of [NaN, Infinity, Number.MAX_SAFE_INTEGER, '99999999999999999999']) {
+  for (const value of [Number.NaN, Infinity, Number.MAX_SAFE_INTEGER, '99999999999999999999']) {
     assert.ok(!Batch.parseIntValue(value, 'timeMinutes', Batch.LIMITS.timeMinutes).ok, `${value} 应非法`)
   }
 })
@@ -2300,7 +2312,13 @@ const appDeps = (cacheDir, send) => ({
   prewarmTls: async () => ({}),
   getNotify: async () => ({}),
   PKG_VERSION: 'test',
-  trimTrailingSlashes: (s) => String(s).replace(/\/+$/, ''),
+  // S8786：不用 `/\/+$/`（静态分析判超线性回溯），改从尾部线性回退。
+  trimTrailingSlashes: (s) => {
+    const text = String(s)
+    let end = text.length
+    while (end > 0 && text[end - 1] === '/') end -= 1
+    return text.slice(0, end)
+  },
   compileUserRegex: () => null,
   clearUserRegexCache: () => {}
 })
@@ -2336,7 +2354,7 @@ checkAsync('集成：攒批开启时 xbk_app 入队并写判重缓存，未到�
     const handled = await bound._runBatchPush(ctx)
     assert.strictEqual(handled, true, '开启时必须接管推送阶段')
     assert.strictEqual(ctx.push.success, 2, '已受理的条目按成功计（否则会触发「推送全部失败」告警）')
-    assert.deepStrictEqual([...ctx.push.pushedKeys].sort(), ['101', '102'], '受理的条目必须写进判重缓存')
+    assert.deepStrictEqual([...ctx.push.pushedKeys].sort((a, b) => a.localeCompare(b)), ['101', '102'], '受理的条目必须写进判重缓存')
     assert.deepStrictEqual(ctx.errors, [])
     assert.strictEqual(runtime.status().pending, 2, '未到阈值只攒不发')
   } finally { cleanup(dir) }
@@ -2798,7 +2816,7 @@ check('⑪ 缓存目录口径：XBK_BATCH_DIR > XBK_CACHE_DIR（只认绝对路�
   const dir = tmpDir()
   try {
     assert.strictEqual(Batch.resolveDir({ XBK_CACHE_DIR: dir }), path.resolve(dir))
-    assert.strictEqual(Batch.resolveDir({ XBK_BATCH_DIR: dir, XBK_CACHE_DIR: '/tmp/other' }), path.resolve(dir))
+    assert.strictEqual(Batch.resolveDir({ XBK_BATCH_DIR: dir, XBK_CACHE_DIR: path.join(dir, 'other') }), path.resolve(dir))
     assert.strictEqual(Batch.resolveDir({ XBK_CACHE_DIR: 'relative/cache' }), path.join(__dirname, 'xianbaoku_cache'))
     assert.strictEqual(Batch.resolveDir({ XBK_CACHE_DIR: 'relative/cache', XBK_PARALLEL_ID: '7' }), path.join(__dirname, 'xianbaoku_cache_p7'))
   } finally { cleanup(dir) }
@@ -2854,7 +2872,10 @@ checkAsync('⑬ 状态文件过大：不写空 .corrupt、不覆盖原文件（f
 checkAsync('⑬ 状态路径被换成 FIFO：不阻塞（openNonBlocking），按坏文件处理', async () => {
   const dir = tmpDir()
   try {
-    execFileSync('mkfifo', [path.join(dir, 'batch.state.json')])
+    // S4036：按名调用依赖 PATH，改为在固定目录里解析绝对路径（Linux/macOS 都在 /usr/bin 或 /bin）。
+    const mkfifo = ['/usr/bin/mkfifo', '/bin/mkfifo'].find((p) => fs.existsSync(p))
+    assert.ok(mkfifo, '本套件需要 mkfifo 构造 FIFO 夹具')
+    execFileSync(mkfifo, [path.join(dir, 'batch.state.json')])
     const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
     const started = Date.now()
     const st = runtime.status()
@@ -2970,7 +2991,7 @@ checkAsync('⑭-2 --tick --json 不泄密：sender 的 failures[] 只输出脱�
     assert.ok(!/AT_SECRET_123|TKN_SECRET_456/.test(run.stdout), `--tick --json 的 stdout 不得出现凭据：${run.stdout}`)
     const parsed = JSON.parse(run.stdout)
     assert.strictEqual(parsed.sent, false)
-    assert.deepStrictEqual(Object.keys(parsed.error).sort(), ['code', 'failures', 'message'], '只允许脱敏视图的字段')
+    assert.deepStrictEqual(Object.keys(parsed.error).sort((a, b) => a.localeCompare(b)), ['code', 'failures', 'message'], '只允许脱敏视图的字段')
     assert.strictEqual(parsed.error.code, 'ALL_CHANNELS_FAILED')
     assert.ok(!('channel' in parsed.error.failures[0]), 'failures 只留 message')
     assert.ok(/appToken=\*\*\*/.test(parsed.error.failures[0].message), `子通道消息也要脱敏：${parsed.error.failures[0].message}`)
@@ -3253,11 +3274,16 @@ checkAsync('⑯-2b 进程级：另一个进程入队的条目，独立 --watch �
     const err = []
     child.stdout.on('data', (d) => out.push(String(d)))
     child.stderr.on('data', (d) => err.push(String(d)))
-    await sleep(700)
+    // 等启动横幅，而不是赌 700ms：子进程 require + 首轮 scan 在慢机上可能超过 1s，
+    // 旧写法会让「09:55 已处理」与下面的入队赛跑，段中入队被误判成插播。
+    await waitUntil(() => /调试模式/.test(out.join('') + err.join('')), 15000, '--watch 启动横幅')
 
-    // 09:55 空点：watcher 自己把它标记成已处理。
+    // 09:55 空点：watcher 自己把它标记成已处理（等状态文件真的写上 lastEarlySlotAt）。
     setClock(T(9, 55))
-    await sleep(700)
+    const statePath = path.join(dir, 'batch.state.json')
+    await waitUntil(() => {
+      try { return Number(JSON.parse(fs.readFileSync(statePath, 'utf8')).lastEarlySlotAt) >= T(9, 55) } catch (e) { return false }
+    }, 15000, '09:55 空点被标记为已处理')
 
     // 另一个真实进程入队（09:55:10，落在 09:55 这一段里）。
     setClock(T(9, 55, 10))
@@ -3267,22 +3293,29 @@ checkAsync('⑯-2b 进程级：另一个进程入队的条目，独立 --watch �
     ], { env, encoding: 'utf8' })
     assert.strictEqual(JSON.parse(producer).added, 1, `生产者进程必须把条目入队：${producer}`)
 
-    // watcher 必须看得到（重读镜像），但这一段已处理 ⇒ 不发。
-    await sleep(900)
+    // watcher 必须看得到（重读镜像），但这一段已处理 ⇒ 不发。这里是「不该发生」的判定，
+    // 只能给一个收敛窗（≈9 个 100ms 轮次），窗内 watcher 有充分机会把状态重读一遍。
+    await sleep(1200)
     const early = fs.existsSync(inbox) ? fs.readFileSync(inbox, 'utf8').trim().split('\n').filter(Boolean) : []
     assert.strictEqual(early.length, 0, '段中入队不得插播一条')
 
     // 下一个发送点 09:57：watcher 把这条发出，快照标题是 09:57 这一段。
     setClock(T(9, 57))
-    await sleep(1500)
-    assert.ok(fs.existsSync(inbox), `到点必须发出（stderr: ${err.join('')}）`)
+    await waitUntil(() => fs.existsSync(inbox) && fs.readFileSync(inbox, 'utf8').trim().length > 0, 15000,
+      `09:57 到点发送（stderr: ${err.join('')}）`)
+    // 收敛窗：确认整段只发一条（第二波会在这 300ms 内落盘）。
+    await sleep(300)
     const messages = fs.readFileSync(inbox, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
     assert.strictEqual(messages.length, 1, `整段只发一条：${JSON.stringify(messages.map((m) => m.title))}`)
     assert.strictEqual(messages[0].title, '线报快照 · 09:57–09:59 · 1 条', messages[0].title)
 
     // 真实 CLI --status 对账：进度按实际发送计，和「上次发送」一致。
+    // 发送成功到状态落盘有一个毫秒级窗口，这里轮询到两个口径同时成立（最多 5s）。
     setClock(T(9, 57, 5))
-    const status = execFileSync(process.execPath, ['-r', shim, CLI, '--status'], { env, encoding: 'utf8' })
+    const status = await waitUntil(() => {
+      const text = execFileSync(process.execPath, ['-r', shim, CLI, '--status'], { env, encoding: 'utf8' })
+      return (/本窗口已发 1 条消息 \/ 1 条线报/.test(text) && /上次发送：2026-12-07 09:57 · 1 条/.test(text)) ? text : null
+    }, 5000, '--status 对账（本窗口已发/上次发送）')
     assert.ok(/本窗口已发 1 条消息 \/ 1 条线报/.test(status), status)
     assert.ok(/上次发送：2026-12-07 09:57 · 1 条/.test(status), status)
     // 该进程只作调试口：启动横幅必须自己说清楚（生产的自动发送在 app 进程内）。
