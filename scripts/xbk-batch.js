@@ -91,6 +91,8 @@ const CONFIG_MAX_BYTES = 64 * 1024
 // 发送期间每 30s 刷新一次 mtime（心跳），即使平台读不到 /proc 也不会误判。
 const LOCK_STALE_MS = 120 * 1000
 const LOCK_HEARTBEAT_MS = 30 * 1000
+// v3.553：快轮询失败后的退避。100ms 一轮若不退避，失败通道会被每秒重试 10 次。
+const TICK_RETRY_HOLD_MS = 30 * 1000
 const DEFAULT_SEND_INTERVAL_MS = 3000
 const MAX_PENDING_WARN = 1000
 // 硬上限（v3.550 #13）：状态文件上限 32 MiB，单条 entry 约 1–2 KB ⇒ 5000 条约 5–10 MiB，
@@ -161,8 +163,24 @@ function toEntry (raw, baseUrl, addedAt) {
   return { key, addedAt, digest }
 }
 
+// v3.553：窗口聚合的**快照标题**。整点定点/日汇总仍走「线报汇总 · 日期」，只有窗口内
+// 每个发送点发出的那一条改成「线报快照 · 09:57–09:59 · 4 条」——否则 16 条通知标题一模一样，
+// 用户分不清是哪一段的（审查可见面 #1）。页头同步写「本段 N 条 · 起止」而不是条目自身时间。
+function snapshotOf (win) {
+  if (!win || win.disabled || !(win.slotAt > 0)) return null
+  const clock = (ms) => {
+    const text = formatTimeSec(ms)
+    if (text === '—') return '—'
+    const hms = text.slice(11)
+    return hms.endsWith(':00') ? hms.slice(0, 5) : hms
+  }
+  const start = clock(win.slotAt)
+  const label = win.isOpen ? `${start} 开窗` : `${start}–${clock(win.slotEnd)}`
+  return { label, start, end: win.isOpen ? start : clock(win.slotEnd) }
+}
+
 // ── 需求⑦：合集渲染（复用 xbk-digest，排版/分条逐字一致）───────────────────────
-function renderBatch (entries, { now = Date.now(), baseUrl = '' } = {}) {
+function renderBatch (entries, { now = Date.now(), baseUrl = '', snapshot = null } = {}) {
   // 条目可能来自旧状态（只有原始 item）：一律再规范化一次，幂等。
   const digests = entries.map((entry) => {
     if (entry && entry.digest && typeof entry.digest === 'object') return entry.digest
@@ -171,7 +189,9 @@ function renderBatch (entries, { now = Date.now(), baseUrl = '' } = {}) {
   }).filter(Boolean)
   const items = Digest.sortItems(Digest.dedupeItems(digests))
   const label = Digest.shanghaiDate(new Date(now))
-  const meta = { title: `线报汇总 · ${label}`, label, total: items.length, span: Digest.spanOf(items) }
+  const title = snapshot ? `线报快照 · ${snapshot.label} · ${items.length} 条` : `线报汇总 · ${label}`
+  const meta = { title, label, total: items.length, span: Digest.spanOf(items) }
+  if (snapshot) meta.snapshot = { label: snapshot.label }
   const packed = Digest.packChunks(items, meta, {})
   const titleOf = (index) => packed.count > 1 ? `${meta.title}（${index}/${packed.count}）` : meta.title
   return {
@@ -418,6 +438,99 @@ function createRuntime (deps = {}) {
 
   let configCache = null // { sig, read }
 
+  // v3.553：100ms 快轮询的**内存镜像**。只在「启动 / 入队 / 发送 / 状态查询」时同步一次（这些路径本来
+  // 就要读盘），未到点的 tick 只拿这份镜像做纯内存比较 ⇒ 不读配置、不读状态、不拿文件锁。
+  // 真到点时才走完整的 maybeFlush（读盘 + O_EXCL 锁 + 渲染 + 发送），因此镜像过期的最坏后果是
+  // 「多读一次盘」，不会漏发（入队/发送都经本实例同步镜像）。
+  // 发送失败后 30s 内不再触发：100ms 轮询若不退避，等于每秒打 10 次失败通道。
+  let mirror = null // { state, config, at, fatal? }
+  let ticker = null
+  let tickBusy = false
+  let tickHoldUntil = 0
+
+  function syncMirror (state, config) {
+    if (!state || !config) {
+      mirror = null
+      return null
+    }
+    mirror = { state, config, at: now() }
+    return mirror
+  }
+
+  function ensureMirror () {
+    if (mirror) return mirror
+    const read = readState()
+    if (read.fatal) {
+      // 状态文件不可安全读取：按「关闭」处理并停止读盘（修好/重启后由运行入口恢复）。
+      mirror = { state: emptyState(), config: { ...DEFAULTS, enabled: false }, at: now(), fatal: true }
+      log('⚠️ 攒批快轮询：状态文件不可安全读取，暂停自动发送（修好后重启或等下一轮运行入口）')
+      return mirror
+    }
+    return syncMirror(read.state, effectiveConfig(read.state).config)
+  }
+
+  // 一次快轮询：纯内存判定；只有「到点」才读盘/加锁/发送。
+  async function tickOnce (atMs) {
+    if (tickBusy) return { tick: true, due: false, busy: true, reason: 'busy' }
+    const snap = ensureMirror()
+    const ms = Number.isFinite(atMs) ? atMs : now()
+    const due = evaluateDue({ state: snap.state, config: snap.config, nowMs: ms })
+    if (!due.due) return { tick: true, due: false, reason: due.reason }
+    if (ms < tickHoldUntil) return { tick: true, due: false, reason: 'retry-hold', holdUntil: tickHoldUntil }
+    tickBusy = true
+    try {
+      const result = await maybeFlush()
+      if (result && result.error) tickHoldUntil = ms + TICK_RETRY_HOLD_MS
+      return { tick: true, due: true, reason: due.reason, result }
+    } catch (e) {
+      tickHoldUntil = ms + TICK_RETRY_HOLD_MS
+      return { tick: true, due: true, reason: due.reason, error: errorViewOf(e) }
+    } finally {
+      tickBusy = false
+    }
+  }
+
+  // 独立定时器：周期只做 tickOnce（纯内存比较），与上游抓取轮询完全无关。
+  // options.timers 可注入（测试用假定时器）；options.signal 中止时自动停。
+  function startTicker (options = {}) {
+    if (ticker) return ticker
+    const snap = ensureMirror()
+    const wanted = Number.isInteger(options.intervalMs) ? options.intervalMs : snap.config.tickIntervalMs
+    const intervalMs = Math.min(LIMITS.tickIntervalMs.max, Math.max(LIMITS.tickIntervalMs.min, Number.isInteger(wanted) ? wanted : DEFAULTS.tickIntervalMs))
+    const timers = options.timers || { setInterval, clearInterval }
+    const controller = {
+      intervalMs,
+      running: true,
+      stop () {
+        if (!controller.running) return
+        controller.running = false
+        timers.clearInterval(timer)
+        if (ticker === controller) ticker = null
+      }
+    }
+    const run = () => {
+      if (!controller.running) return Promise.resolve(null)
+      return tickOnce().then((res) => {
+        if (res && res.due && res.result && res.result.sent && typeof options.onSent === 'function') options.onSent(res)
+        else if (res && res.result && res.result.error && typeof options.onError === 'function') options.onError(res.result)
+        else if (res && res.error && typeof options.onError === 'function') options.onError(res.error)
+        return res
+      }).catch((e) => {
+        if (typeof options.onError === 'function') options.onError(errorViewOf(e))
+        return null
+      })
+    }
+    const timer = timers.setInterval(run, intervalMs)
+    // 库内嵌（app 进程本身常驻）时 unref，避免定时器把进程吊住；CLI `--watch` 传 unref:false，
+    // 否则「启动后立刻退出」——只打印一行就没了。
+    if (options.unref !== false && timer && typeof timer.unref === 'function') timer.unref()
+    if (options.signal && typeof options.signal.addEventListener === 'function') {
+      options.signal.addEventListener('abort', () => controller.stop(), { once: true })
+    }
+    ticker = controller
+    return controller
+  }
+
   // 关闭意图（v3.551 #4）：配置是人手写/模板生成的，`"enabled": "false"` 与 `0` 都很常见。
   // 旧实现只认布尔 false ⇒ 字符串形态被 validateConfig 判「类型错」后整份回落 lastGoodConfig
   // （它可能是 enabled:true），关闭意图被静默翻转成「继续发」。
@@ -523,7 +636,8 @@ function createRuntime (deps = {}) {
       current.timeMinutes === config.timeMinutes && current.countEnabled === config.countEnabled &&
       current.count === config.count && current.hourlyEnabled === config.hourlyEnabled &&
       current.hourlyMinute === config.hourlyMinute && current.hourlySecond === config.hourlySecond &&
-      current.earlyStartMinute === config.earlyStartMinute && current.earlyEndMinute === config.earlyEndMinute) return false
+      current.earlyStartMinute === config.earlyStartMinute && current.earlyEndMinute === config.earlyEndMinute &&
+      current.earlyStepSeconds === config.earlyStepSeconds && current.tickIntervalMs === config.tickIntervalMs) return false
     state.lastGoodConfig = {
       enabled: config.enabled,
       timeEnabled: config.timeEnabled,
@@ -534,7 +648,9 @@ function createRuntime (deps = {}) {
       hourlyMinute: config.hourlyMinute,
       hourlySecond: config.hourlySecond,
       earlyStartMinute: config.earlyStartMinute,
-      earlyEndMinute: config.earlyEndMinute
+      earlyEndMinute: config.earlyEndMinute,
+      earlyStepSeconds: config.earlyStepSeconds,
+      tickIntervalMs: config.tickIntervalMs
     }
     return true
   }
@@ -549,6 +665,8 @@ function createRuntime (deps = {}) {
       const read = readState()
       if (read.fatal) return { ok: false, persisted: false, fatal: true, status: read.status, state: read.state }
       const state = read.state
+      // 快轮询镜像同步：入队是本进程唯一的新条目来源，这里同步后 100ms tick 才能看到它。
+      syncMirror(state, effectiveConfig(state).config)
       const outcome = fn(state, now()) || {}
       if (outcome.write === false) return { ok: true, wrote: false, state, status: read.status, result: outcome.result }
       const wrote = writeState(state)
@@ -648,7 +766,12 @@ function createRuntime (deps = {}) {
       }
       return { sent: false, reason: 'quiet' }
     }
-    const rendered = renderBatch(state.items, { now: nowMs })
+    const windowSend = reason === 'early' || reason === 'early-minute' || reason === 'quiet-end'
+    let snapshot = null
+    if (windowSend && earlyEnabled(cfg.config)) {
+      snapshot = snapshotOf(earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute, cfg.config.earlyStepSeconds))
+    }
+    const rendered = renderBatch(state.items, { now: nowMs, snapshot })
     if (rendered.count === 0) return { sent: false, reason: 'empty' }
     const outcome = await sendChunks(rendered)
     const done = new Set()
@@ -696,7 +819,7 @@ function createRuntime (deps = {}) {
     // 只有「整批都发完」才算这一分钟已完成（部分成功留下的条目仍要按失败语义立刻重试）。
     // 任何原因的成功发送（early / early-minute / quiet-end / 手动）落在窗口内都算，避免同一分钟发两条。
     if (state.items.length === 0 && earlyEnabled(cfg.config)) {
-      const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute)
+      const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute, cfg.config.earlyStepSeconds)
       if (!win.disabled && win.slotAt > 0) {
         state.lastEarlySlotAt = win.slotAt
         state.lastEarlyAt = win.slotAt // 兼容 v3.551 及更早的读者：字段含义变为「最近一次窗口释放的分钟边界」
@@ -740,6 +863,8 @@ function createRuntime (deps = {}) {
       const read = readState()
       if (read.fatal) return { sent: false, reason: 'state-unreadable', fatal: true, pending: null }
       const nowMs = now()
+      const cfg = effectiveConfig(read.state)
+      syncMirror(read.state, cfg.config)
       const result = await flushLocked(read.state, nowMs, { manual, reason })
       return { ...result, due: reason }
     })
@@ -752,6 +877,8 @@ function createRuntime (deps = {}) {
       const state = read.state
       const nowMs = now()
       const cfg = effectiveConfig(state)
+      // 发送（含失败）都会原地改 state：先把镜像指向同一个对象，tick 立刻看到 lastEarlySlotAt/queue 变化。
+      syncMirror(state, cfg.config)
       const due = evaluateDue({ state, config: cfg.config, nowMs })
       if (!due.due) {
         // 静默期内「本该发」的批次打上补发标记（07:00 之后第一轮补发）；顺带记住 lastGoodConfig。
@@ -784,6 +911,8 @@ function createRuntime (deps = {}) {
     const read = readState()
     const state = read.state
     const cfg = effectiveConfig(state)
+    // 快轮询镜像同步：状态页/运行入口每轮本来就读盘，顺手把镜像更新到最新（不额外读一次）。
+    if (!read.fatal) syncMirror(state, cfg.config)
     const nowMs = now()
     const quiet = quietInfo(nowMs)
     const next = nextSendAt({ state, config: cfg.config, nowMs })
@@ -801,6 +930,8 @@ function createRuntime (deps = {}) {
         hourlySecond: cfg.config.hourlySecond,
         earlyStartMinute: cfg.config.earlyStartMinute,
         earlyEndMinute: cfg.config.earlyEndMinute,
+        earlyStepSeconds: cfg.config.earlyStepSeconds,
+        tickIntervalMs: cfg.config.tickIntervalMs,
         earlyEnabled: earlyEnabled(cfg.config)
       },
       configSource: cfg.source,
@@ -818,7 +949,7 @@ function createRuntime (deps = {}) {
       lastEarlySlotAt: state.lastEarlySlotAt || null,
       earlyWindow: (() => {
         if (!earlyEnabled(cfg.config)) return { enabled: false, active: false, openAt: null, closeAt: null }
-        const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute)
+        const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute, cfg.config.earlyStepSeconds)
         return {
           enabled: !win.disabled,
           active: win.active,
@@ -828,6 +959,8 @@ function createRuntime (deps = {}) {
           slotAt: win.slotAt || null,
           slotIndex: win.slotIndex,
           slotCount: win.slotCount,
+          pointCount: win.pointCount,
+          stepSeconds: win.stepSeconds,
           nextSlotAt: win.nextSlotAt || null
         }
       })(),
@@ -881,6 +1014,8 @@ function createRuntime (deps = {}) {
     enqueue,
     flush,
     maybeFlush,
+    tickOnce,
+    startTicker,
     writeConfig,
     render: (entries, opts) => renderBatch(entries, opts)
   }
@@ -941,6 +1076,7 @@ const USAGE = `线报攒批推送（xbk-batch）
   node scripts/xbk-batch.js --status [--json]        查看配置、待发条数、最早一条、上次/下次发送
   node scripts/xbk-batch.js --flush-now [--preview]  立刻把攒的发掉（用户主动行为，不受夜间静默限制）
   node scripts/xbk-batch.js --tick [--json]          到点就发（建议 cron 每分钟一次，负责 07:00 补发）
+  node scripts/xbk-batch.js --watch [--interval 100] 前台常驻快轮询：默认每 100ms 只做一次纯内存「到点没有」判定
   node scripts/xbk-batch.js --config [--json]        查看当前生效配置与校验错误
   node scripts/xbk-batch.js --set k=v[,k=v...]       修改配置（全部合法才落盘，非法时逐项报错且保持原配置）
 
@@ -955,7 +1091,9 @@ const USAGE = `线报攒批推送（xbk-batch）
   hourlySecond=0       整点定时的秒：0–59 的整数（0 = 0 秒）
   earlyStartMinute=55  提前释放窗口起点（A）：0–59 的整数（每小时 A 分立刻发一次）
   earlyEndMinute=10    提前释放窗口终点（B）：0–59 的整数（下一小时 B 分恢复；A=B 关闭该功能）
-                       窗口 A→B 内从 A 的下一分钟起每分钟发一条聚合合集（空分钟不发，过 B 恢复三条规则）
+  earlyStepSeconds=120 提前释放步长：30–600 的整数（秒，120 = 每 2 分钟一个发送点）
+                       窗口 A→B 内从 A 分整起每 N 秒一个发送点（空段不发，过 B 恢复三条规则）
+  tickIntervalMs=100   快轮询间隔：100–5000 的整数（毫秒，只影响 --watch 的判定频率）
 
 环境变量：
   XBK_BATCH_DIR                 状态/配置目录（默认读 XBK_CACHE_DIR 的绝对路径，否则 <仓库>/xianbaoku_cache）
@@ -969,6 +1107,33 @@ const USAGE = `线报攒批推送（xbk-batch）
 
 function printJson (value) {
   process.stdout.write(JSON.stringify(value) + '\n')
+}
+
+// v3.553（审查可见面 #4）：--tick「未发送」的一句话。原因本身可能带括号，待发数不能再另起一对，
+// 否则会出现「本段已聚合（等下一个发送点）（待发 1 条）」。带括号就插到括号里，始终只有一对。
+function formatTickNoSend (why, pending) {
+  const text = String(why === undefined || why === null ? '' : why)
+  const n = Number(pending)
+  if (!Number.isFinite(n) || n <= 0 || text.includes('还差 ')) return text
+  if (text.endsWith('）')) return `${text.slice(0, -1)}，待发 ${n} 条）`
+  return `${text}（待发 ${n} 条）`
+}
+
+// v3.553（审查可见面 #5）：--set 改窗口参数后的后果提示。返回空串表示不用提示。
+function windowChangeHint (before, after, patch) {
+  const p = patch || {}
+  const touched = p.earlyStartMinute !== undefined || p.earlyEndMinute !== undefined || p.earlyStepSeconds !== undefined
+  if (!touched) return ''
+  if (!after || !after.earlyEnabled) {
+    const a = after && after.config ? after.config.earlyStartMinute : ''
+    return `提前释放窗口已关闭（A=B=${a}），窗口内不再聚合。`
+  }
+  const wasActive = before && before.pending > 0 && before.earlySlot && before.earlySlot.active
+  const moved = !after.earlySlot || !after.earlySlot.active || !before.earlySlot || after.earlySlot.slotAt !== before.earlySlot.slotAt
+  if (wasActive && moved) {
+    return `已改窗口，当前段不再发送（${before.pending} 条留到下一个发送点或常规规则）。`
+  }
+  return ''
 }
 
 // v3.551 #6：--tick 的「未发送」原因与 --status 同口径。旧输出「等待触发条件 / 等待攒满条数」既不给
@@ -1018,13 +1183,23 @@ async function main (argv = process.argv.slice(2), env = process.env, deps = {})
         process.stderr.write(parsed.errors.join('\n') + '\n')
         return 2
       }
+      const before = runtime.status()
       const written = runtime.writeConfig(parsed.patch)
       if (!written.ok) {
         process.stderr.write('配置未修改（保持原配置）：\n' + written.errors.map((e) => `  ❌ ${e}`).join('\n') + '\n')
         process.stderr.write(USAGE)
         return 2
       }
-      process.stdout.write(`✅ 配置已保存：${runtime.configPath}\n${formatStatus(runtime.status())}\n`)
+      const after = runtime.status()
+      // v3.553（审查可见面 #5）：改窗口参数的后果要说出来，不能让用户以为「改了还在发」。
+      //   · A=B ⇒ 窗口被关掉（这是关窗口的官方开关）；
+      //   · 窗口内改 A/B/N ⇒ 当前段已经不存在，攒的条目要等新的发送点/常规规则。
+      const touchedWindow = parsed.patch.earlyStartMinute !== undefined || parsed.patch.earlyEndMinute !== undefined || parsed.patch.earlyStepSeconds !== undefined
+      if (touchedWindow) {
+        const hint = windowChangeHint(before, after, parsed.patch)
+        if (hint) process.stdout.write(`提示：${hint}\n`)
+      }
+      process.stdout.write(`✅ 配置已保存：${runtime.configPath}\n${formatStatus(after)}\n`)
       return 0
     }
     if (has('--status')) {
@@ -1052,6 +1227,39 @@ async function main (argv = process.argv.slice(2), env = process.env, deps = {})
       process.stdout.write(`已发送：${result.count} 条线报 / ${result.messages} 条消息\n`)
       return 0
     }
+    if (has('--watch')) {
+      // v3.553：前台常驻快轮询。默认每 tickIntervalMs(100) 一轮，只做纯内存「到点没有」判定；
+      // 到点才读状态/加锁/渲染/发送。与上游抓取轮询完全分开（抓取仍按原间隔跑）。
+      let intervalMs
+      const intervalArg = valueOf('--interval')
+      if (intervalArg !== undefined) {
+        const read = parseIntValue(intervalArg, 'tickIntervalMs', LIMITS.tickIntervalMs)
+        if (!read.ok) { process.stderr.write(read.error + '\n'); return 2 }
+        intervalMs = read.value
+      }
+      const withSender = createRuntime({ dir: resolveDir(env), env, now: deps.now, log: (line) => process.stderr.write(line + '\n'), send: loadSender(env) })
+      const st = withSender.status()
+      if (st.stateFatal) {
+        process.stderr.write('攒批状态文件过大/无法安全读取：拒绝写入（请人工检查 batch.state.json）\n')
+        return 1
+      }
+      for (const err of st.configErrors) process.stderr.write(`⚠️ 攒批配置不合法：${err}\n`)
+      const ctl = withSender.startTicker({
+        intervalMs,
+        unref: false,
+        onSent: (res) => process.stdout.write(`已发送：${res.result.count} 条 / ${res.result.messages} 条消息（${reasonText(res.result.reason)}）\n`),
+        onError: (e) => process.stderr.write(`⚠️ 攒批发送失败（条目保留，${Math.round(TICK_RETRY_HOLD_MS / 1000)}s 内不重试）：${(e && e.message) || e}\n`)
+      })
+      process.stdout.write(`攒批快轮询已启动：每 ${ctl.intervalMs} ms 一轮（${st.enabled ? '攒批开启' : '攒批关闭，不会发送'}）\n`)
+      if (!st.enabled) process.stdout.write('提示：先 --set enabled=true 才会真正发送；本进程会一直按当前配置轮询。\n')
+      await new Promise((resolve) => {
+        const done = () => resolve()
+        process.once('SIGINT', done)
+        process.once('SIGTERM', done)
+      })
+      ctl.stop()
+      return 0
+    }
     if (has('--tick')) {
       const st = runtime.status()
       if (st.stateFatal) {
@@ -1069,9 +1277,7 @@ async function main (argv = process.argv.slice(2), env = process.env, deps = {})
       if (result.sent) process.stdout.write(`已发送：${result.count} 条 / ${result.messages} 条消息（${reasonText(result.reason)}）\n`)
       else {
         const why = tickReasonText(result, st)
-        // 「攒满 N 条才发（当前 X 条，还差 Y 条）」已经含待发数，不再追加「（待发 X 条）」。
-        const pendingNote = result.pending !== undefined && !why.includes('还差 ') ? `（待发 ${result.pending} 条）` : ''
-        process.stdout.write(`未发送：${why}${pendingNote}\n`)
+        process.stdout.write(`未发送：${formatTickNoSend(why, result.pending)}\n`)
       }
       return result.error ? 3 : 0
     }
@@ -1133,6 +1339,8 @@ module.exports = {
   reasonText,
   countWaitText,
   tickReasonText,
+  formatTickNoSend,
+  windowChangeHint,
   parseSetArgs,
   safeErrorMessage,
   errorViewOf,

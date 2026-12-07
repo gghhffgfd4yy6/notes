@@ -488,9 +488,18 @@ function renderItem (item) {
 // 单条消息不带 k/n（避免把「1/1 条消息」写得像只有 1 条线报）。
 function chunkHeader (meta) {
   const multi = meta.count > 1
-  const local = multi
-    ? `本条 ${meta.chunkTotal} 条 · ${safeText(meta.chunkSpan)}`
-    : `共 ${meta.total} 条 · ${safeText(meta.span)}`
+  // v3.553：窗口聚合（snapshot）用「本段 N 条 · 起止」，不再拿条目自己的发布时间拼成一个
+  // 看起来像「共 1 条 · 09:03 – 09:03」的假范围（审查可见面 #1）。日汇总/整点保持原样。
+  let local
+  if (meta.snapshot) {
+    local = multi
+      ? `本条 ${meta.chunkTotal} 条 · 本段共 ${meta.total} 条 · ${safeText(meta.snapshot.label)}`
+      : `本段 ${meta.total} 条 · ${safeText(meta.snapshot.label)}`
+  } else {
+    local = multi
+      ? `本条 ${meta.chunkTotal} 条 · ${safeText(meta.chunkSpan)}`
+      : `共 ${meta.total} 条 · ${safeText(meta.span)}`
+  }
   // 390px 下把「第 k/n 条消息 + 总量」另起一行：一行塞不下会把时间范围从连字符处劈开。
   const tail = multi
     ? `<br>（第 ${meta.index}/${meta.count} 条消息，共 ${meta.total} 条线报 · ${safeText(meta.span)}）`

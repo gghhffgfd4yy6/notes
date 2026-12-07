@@ -317,7 +317,7 @@ node scripts/xbk-digest.js --yesterday --send   # 加 --send 才真发
 ```bash
 export XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache
 # 主用法：只按整点——每小时 30 分（v3.552 起默认）把这一小时攒的合成一条发出去。
-# 必须同时把提前释放窗口关掉（A=B），否则默认 A=55 会让 :30 和 :55 各发一次（随后每分钟还会聚合一条）。
+# 必须同时把提前释放窗口关掉（A=B），否则默认 A=55 会让 :30 和 :55 各发一次（随后每 2 分钟还会聚合一条）。
 node scripts/xbk-batch.js --set enabled=true,hourlyEnabled=true,hourlyMinute=30,hourlySecond=0,timeEnabled=false,countEnabled=false,earlyStartMinute=30,earlyEndMinute=30
 # 也可以叠加：每 5 分钟 / 攒满 20 条 / 每小时 30 分，谁先到就发
 node scripts/xbk-batch.js --set enabled=true,timeEnabled=true,timeMinutes=5,countEnabled=true,count=20,hourlyEnabled=true,hourlyMinute=30,hourlySecond=0,earlyStartMinute=30,earlyEndMinute=30
@@ -328,8 +328,9 @@ node scripts/xbk-batch.js --set enabled=false   # 关闭，回到逐条推送
 
 - 触发：间隔 1–120 整数分钟、条数 5–50 整数条、整点定点（分 0–59 / 秒 0–59 整数），各自可单独启用，
   组合时谁先到就发；只开定点时其它两个条件完全不参与，到点没攒到东西就不发。
-  另有「提前释放窗口」（默认每小时 55 分先发一次、之后 56–10 每分钟一条聚合、10:10 收尾，A=B 即关闭）：
-  到 A 分不管其它规则立刻发，窗口内压住三条规则，过 B 重新计时计数；静默 02:00–07:00 优先。
+  另有「提前释放窗口」（默认每小时 55 分先发一次、之后每 2 分钟一条聚合（57/59/01/03/05/07/09）、10:10 收尾，
+  A=B 即关闭）：到 A 分不管其它规则立刻发，窗口内压住三条规则，过 B 重新计时计数；静默 02:00–07:00 优先。
+  步长 `earlyStepSeconds` 默认 120 秒（30–600，1–10 分钟）；默认窗口每小时最多 1+7=8 条。
   只接受纯整数，非法值逐项报错且配置不变（坏配置回落到上一次合法配置，不会静默生效）。
 - 夜间静默 02:00–07:00（北京时间）：一条都不发，07:00 第一次检查补发夜里攒的并清零——补发按「最早一条入队时间
   早于当天 07:00」判定，服务器整夜没跑、重启后第一轮同样补发。
