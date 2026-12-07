@@ -17,7 +17,7 @@
 const assert = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
-const { execFile, execFileSync } = require('node:child_process')
+const { execFile, execFileSync, spawn } = require('node:child_process')
 
 const Batch = require('./scripts/xbk-batch.js')
 const Digest = require('./scripts/xbk-digest.js')
@@ -108,6 +108,8 @@ function mkRuntime (dir, { now = () => T0900, sender, config } = {}) {
 function readConfigText (dir) {
   return fs.readFileSync(path.join(dir, 'batch.config.json'), 'utf8')
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 function cleanup (dir) {
   tmpDirs.delete(dir)
@@ -338,7 +340,11 @@ checkAsync('④ 空批不发：没有待发条目时到点也不调用发送（�
   try {
     let calls = 0
     const { runtime } = mkRuntime(dir, { now: () => T0900, sender: async () => { calls += 1 }, config: { enabled: true, timeEnabled: true, timeMinutes: 1, countEnabled: true, count: 5 } })
-    assert.deepStrictEqual(await runtime.maybeFlush(), { sent: false, reason: 'empty', pending: 0 })
+    // v3.554：空发送点会落盘一个 lastEarlySlotAt 标记（本用例只关心「不发」），逐字段断言。
+    const empty = await runtime.maybeFlush()
+    assert.strictEqual(empty.sent, false)
+    assert.strictEqual(empty.reason, 'empty')
+    assert.strictEqual(empty.pending, 0)
     assert.strictEqual((await runtime.flush()).reason, 'empty')
     assert.strictEqual(calls, 0, '空批不得发送任何消息')
   } finally { cleanup(dir) }
@@ -676,7 +682,10 @@ checkAsync('⑪ 到点没攒到条目就不发（没东西可发不构造消息�
       sender: async () => { calls += 1 },
       config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 55, earlyEndMinute: 55 }
     })
-    assert.deepStrictEqual(await runtime.maybeFlush(), { sent: false, reason: 'empty', pending: 0 })
+    const empty = await runtime.maybeFlush()
+    assert.strictEqual(empty.sent, false)
+    assert.strictEqual(empty.reason, 'empty')
+    assert.strictEqual(empty.pending, 0)
     assert.strictEqual(calls, 0)
     assert.strictEqual(runtime.status().nextReason, 'empty')
   } finally { cleanup(dir) }
@@ -996,10 +1005,11 @@ checkAsync('⑫③ 过 B 重新计时：窗口内发送失败留下的条目，B
     runtime.enqueue([mkRaw(4301)], { baseUrl: BASE })
     NOW = T0955
     assert.strictEqual((await runtime.maybeFlush()).sent, true)
-    // 10:09 这一分钟的聚合发送失败：条目保留，窗口内继续重试；过了 B 之后按 closeAt 重新计时。
-    NOW = T(10, 9, 30)
+    // 10:08 这一段的聚合发送失败：条目保留，窗口内继续重试；过了 B 之后按 closeAt 重新计时。
+    NOW = T(10, 8, 30)
     runtime.enqueue([mkRaw(4302)], { baseUrl: BASE })
     fail = true
+    NOW = T(10, 9, 30)
     const failed = await runtime.maybeFlush()
     assert.strictEqual(failed.sent, false)
     assert.strictEqual(failed.reason, 'early-minute')
@@ -1150,22 +1160,26 @@ checkAsync('⑫ 状态与人话：窗口触发行、当前分钟、下一分钟�
     assert.ok(/窗口内每 60 秒（1:00）一发：现在 09:55:00（A 分整释放，第 1\/16 个发送点）/.test(text), text)
     assert.ok(/下一个发送点 09:56:00：不会发（空段，除非到点前有新增）/.test(text), text)
 
-    // 09:55 发完、09:56 来了 2 条但还没到下一分钟边界：本段待发，下一段（09:57）要等新增
+    // 09:55 发完、09:56:10 才入队 2 条：v3.554 起不在两格之间插播，统一等 09:57 这个点。
     NOW = T0955
     await runtime.maybeFlush()
     NOW = T(9, 56, 10)
     runtime.enqueue([mkRaw(4802), mkRaw(4803)], { baseUrl: BASE })
     const pendingText = Batch.formatStatus(runtime.status())
     assert.ok(/现在 09:56:00（第 2\/16 个发送点，09:56:00–09:57:00）/.test(pendingText), pendingText)
-    assert.ok(/本段待发 2 条（本轮检查即发）/.test(pendingText), pendingText)
-    assert.ok(/下一个发送点 09:57:00：不会发（空段，除非到点前有新增）/.test(pendingText), pendingText)
-    // 09:56 这一段发完：本段已发；仍在本段里的新条目留到下一段（下一段会发）
-    NOW = T(9, 56, 20)
-    await runtime.maybeFlush()
+    assert.ok(/本段发送点已过，2 条留到 09:57:00 的下一个发送点（不插播）/.test(pendingText), pendingText)
+    assert.ok(/下一个发送点 09:57:00：会发（已攒 2 条）/.test(pendingText), pendingText)
+    assert.strictEqual((await runtime.maybeFlush()).sent, false, '段中到达的条目不得立刻发（不在网格上）')
+    NOW = T(9, 57)
+    const gridText = await runtime.maybeFlush()
+    assert.strictEqual(gridText.sent, true, '下一个发送点照常发')
+    assert.strictEqual(gridText.reason, 'early-minute')
+    // 09:57 这一点处理完之后，仍在本段里的新条目留到下一段（下一段会发）
+    NOW = T(9, 57, 20)
     runtime.enqueue([mkRaw(4804), mkRaw(4805), mkRaw(4806)], { baseUrl: BASE })
     const servedText = Batch.formatStatus(runtime.status())
-    assert.ok(/本段已发，另有 3 条留到下一段/.test(servedText), servedText)
-    assert.ok(/下一个发送点 09:57:00：会发（已攒 3 条）/.test(servedText), servedText)
+    assert.ok(/本段已处理，另有 3 条留到下一段/.test(servedText), servedText)
+    assert.ok(/下一个发送点 09:58:00：会发（已攒 3 条）/.test(servedText), servedText)
     assert.strictEqual(Batch.reasonText('early'), '提前释放窗口开启')
     assert.strictEqual(Batch.reasonText('early-minute'), '窗口内发送点聚合')
     assert.strictEqual(Batch.reasonText('early-wait'), '本段已聚合（等下一个发送点）')
@@ -1185,8 +1199,9 @@ checkAsync('⑫ 过 B 恢复条数：10:10 收尾这一分钟仍压住三条规�
     runtime.enqueue([mkRaw(7501)], { baseUrl: BASE })
     NOW = T(9, 55)
     await runtime.maybeFlush()
-    NOW = T(10, 10, 5)
+    NOW = T(10, 9, 55)
     runtime.enqueue([mkRaw(7502)], { baseUrl: BASE })
+    NOW = T(10, 10, 5)
     assert.strictEqual((await runtime.maybeFlush()).reason, 'early-minute', 'B 收尾聚合照发')
     NOW = T(10, 10, 20)
     runtime.enqueue([7503, 7504, 7505, 7506, 7507].map((id) => mkRaw(id)), { baseUrl: BASE })
@@ -1245,8 +1260,9 @@ checkAsync('⑫ 跨午夜：23:55 开窗 → 23:56…00:00 每分钟一条 → 0
     const atMidnight = await runtime.maybeFlush()
     assert.strictEqual(atMidnight.reason, 'early-minute')
     assert.strictEqual(atMidnight.count, 1)
-    NOW = TD(8, 0, 10, 10)
+    NOW = TD(8, 0, 9, 30)
     runtime.enqueue([mkRaw(5004)], { baseUrl: BASE })
+    NOW = TD(8, 0, 10, 10)
     const closing = await runtime.maybeFlush()
     assert.strictEqual(closing.reason, 'early-minute', '跨午夜后 B 收尾仍按 00:10 这一分钟发')
     assert.strictEqual(closing.count, 1)
@@ -1272,8 +1288,9 @@ checkAsync('⑫ 跨月：12-31 23:55 开窗，01-01 00:10 收尾聚合照发', a
     NOW = TNYE(23, 56)
     runtime.enqueue([mkRaw(5102)], { baseUrl: BASE })
     assert.strictEqual((await runtime.maybeFlush()).reason, 'early-minute')
-    NOW = TJ(0, 10, 10)
+    NOW = TJ(0, 9, 30)
     runtime.enqueue([mkRaw(5103)], { baseUrl: BASE })
+    NOW = TJ(0, 10, 10)
     const closing = await runtime.maybeFlush()
     assert.strictEqual(closing.reason, 'early-minute')
     assert.strictEqual(closing.count, 1)
@@ -1991,34 +2008,55 @@ check('⑮ --tick 未发送：带括号的原因不再叠出「）（」', () =>
   assert.strictEqual(Batch.formatTickNoSend('队列为空', undefined), '队列为空')
 })
 
-checkAsync('⑮ --set 提示：A=B 说关闭、窗口内改窗口说当前段不再发送；CLI 真跑一遍', async () => {
-  const status = {
-    pending: 3,
-    enabled: true,
-    earlyEnabled: true,
-    config: { earlyStartMinute: 55, earlyEndMinute: 10 },
-    earlySlot: { active: true, slotAt: T(9, 57) }
-  }
-  const off = { ...status, earlyEnabled: false, config: { earlyStartMinute: 55, earlyEndMinute: 55 } }
-  assert.ok(/提前释放窗口已关闭（A=B=55）/.test(Batch.windowChangeHint(status, off, { earlyEndMinute: '55' })), 'A=B 必须提示关闭')
-  const moved = { ...status, earlySlot: { active: true, slotAt: T(9, 59) } }
-  assert.ok(/已改窗口，当前段不再发送（3 条/.test(Batch.windowChangeHint(status, moved, { earlyStartMinute: '56' })), '窗口内改 A 必须提示')
-  assert.strictEqual(Batch.windowChangeHint(status, moved, { count: '30' }), '', '没改窗口参数不提示')
-  assert.strictEqual(Batch.windowChangeHint({ ...status, earlySlot: { active: false } }, moved, { earlyStartMinute: '50' }), '', '不在窗口内不提示')
-
+checkAsync('⑮ --set 窗口提示：三种情形按真实 runtime.status() 判定（A=B 关闭 / 仍有窗口 / 窗口内改参当前段移出）', async () => {
+  // v3.554（审查掉回 #1）：旧用例用手搓的 status 对象（顶层带 earlyEnabled），所以永远走「已关闭」
+  // 分支也能绿；真实 status() 顶层没有 earlyEnabled ⇒ 任何窗口参数改动都提示「已关闭（A=B=…）」。
+  // 这里全部走真实 runtime.status()：先真的发掉 09:57 这个点，再在 09:58:10 入队一条，
+  // 然后把步长改成 300 秒（新网格把当前时段算作已处理 ⇒ 当前段不再发送）。
   const dir = tmpDir()
+  const dirOut = tmpDir()
   try {
+    let NOW = T(9, 57)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY2, timeEnabled: true, timeMinutes: 120, countEnabled: false } })
+    runtime.enqueue([mkRaw(9301)], { baseUrl: BASE })
+    assert.strictEqual((await runtime.maybeFlush()).reason, 'early-minute')
+    NOW = T(9, 58, 10)
+    runtime.enqueue([mkRaw(9302)], { baseUrl: BASE })
+    const before = runtime.status()
+    assert.strictEqual(before.pending, 1)
+    assert.strictEqual(before.earlySlot.active, true, '夹具必须真的在窗口里')
+
     const env = { XBK_BATCH_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
-    const base = await runCli(['--set', 'enabled=true,timeEnabled=true,timeMinutes=30,countEnabled=false'], env)
-    assert.strictEqual(base.code, 0, base.stderr)
-    const set = await runCli(['--set', 'earlyStartMinute=30,earlyEndMinute=30'], env)
-    assert.strictEqual(set.code, 0, set.stderr)
-    assert.ok(/提示：提前释放窗口已关闭（A=B=30）/.test(set.stdout), set.stdout)
-    assert.ok(/提前释放窗口：关闭（A=B=30）/.test(set.stdout), '--status 同一行也要写关闭原因')
-    const statusCli = await runCli(['--status'], env)
-    assert.ok(/提前释放窗口：关闭（A=B=30）/.test(statusCli.stdout), statusCli.stdout)
-    assert.ok(/窗口内聚合：已关闭，不会发/.test(statusCli.stdout), statusCli.stdout)
-  } finally { cleanup(dir) }
+    const widen = await runMainInProcess(['--set', 'earlyStepSeconds=300'], env, NOW)
+    assert.strictEqual(widen.code, 0, widen.stderr)
+    assert.ok(/已改窗口，当前段不再发送（1 条留到 10:00:00 的下一个发送点/.test(widen.stdout), widen.stdout)
+    assert.ok(!/已关闭/.test(widen.stdout), `仍有窗口时绝不能提示「已关闭」：${widen.stdout}`)
+
+    // 真实 status() 也要能自证：改后当前段已按新网格算作处理，下一次发送点 10:00。
+    const after = runtime.status()
+    assert.strictEqual(after.config.earlyStepSeconds, 300)
+    assert.strictEqual(after.earlySlot.served, true)
+    assert.strictEqual(after.nextSendAt, T(10, 0))
+
+    // A=B ⇒ 关闭（这才是关窗口的官方开关），提示里的 A/B 必须来自真实字段，不能是 undefined。
+    const close = await runMainInProcess(['--set', 'earlyEndMinute=55'], env, NOW)
+    assert.strictEqual(close.code, 0, close.stderr)
+    assert.ok(/提示：提前释放窗口已关闭（A=B=55）/.test(close.stdout), close.stdout)
+    assert.ok(!/undefined/.test(close.stdout), close.stdout)
+    assert.ok(/提前释放窗口：关闭（A=B=55）/.test(close.stdout), '同屏 --status 也要写关闭原因')
+
+    // 仍有窗口、但当前不在窗口内 ⇒ 只提示「按新参数生效」，不编造「当前段不再发送」。
+    let NOW2 = T(9, 45)
+    const { runtime: rt2 } = mkRuntime(dirOut, { now: () => NOW2, config: { ...EARLY2, earlyStartMinute: 55, earlyEndMinute: 10 } })
+    NOW2 = T(9, 45)
+    const env2 = { XBK_BATCH_DIR: dirOut, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
+    const open = await runMainInProcess(['--set', 'earlyStartMinute=50'], env2, NOW2)
+    assert.strictEqual(open.code, 0, open.stderr)
+    assert.ok(/提示：提前释放窗口已按新参数生效（50→10 · 每 120 秒（2:00）一个发送点）/.test(open.stdout), open.stdout)
+    assert.ok(!/已关闭|当前段不再发送/.test(open.stdout), open.stdout)
+    assert.strictEqual(rt2.status().config.earlyStartMinute, 50)
+    assert.ok(sent.length >= 1)
+  } finally { cleanup(dir); cleanup(dirOut) }
 })
 
 // ---------------- ⑧ 关闭开关 ----------------
@@ -3044,6 +3082,219 @@ checkAsync('⑭-6 --tick 只开条数未达标：提示「还差 N 条」，与 
     assert.ok(/未发送：攒满 20 条才发（当前 7 条，还差 13 条）/.test(run.stdout), `--tick 必须给还差多少：${run.stdout}`)
     assert.ok(!/waiting-count|等待攒满条数/.test(run.stdout), `不得回退成英文 token / 含糊文案：${run.stdout}`)
   } finally { cleanup(dir) }
+})
+
+// ==================== ⑯ v3.554 审查掉回 5 条（逐条带真实 runtime / CLI / 进程级回归）====================
+
+// #3 空发送点不写 lastEarlySlotAt → 段中到达即发、不在网格上。
+checkAsync('⑯-3 空发送点也标记已处理：09:55 空点后 30 秒内入队不发，下一个点到点才发（不插播到网格外）', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 55)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY, earlyStepSeconds: 30 } })
+    // A=55/B=10/N=30 ⇒ 09:55:00、09:55:30、09:56:00…
+    assert.strictEqual(runtime.status().earlySlot.slotAt, T(9, 55))
+    const empty = await runtime.maybeFlush()
+    assert.strictEqual(empty.sent, false)
+    assert.strictEqual(empty.reason, 'empty')
+    assert.strictEqual(empty.marked, true, '空的发送点也必须落盘标记')
+    assert.strictEqual(runtime.status().lastEarlySlotAt, T(9, 55), '空点必须写 lastEarlySlotAt')
+
+    // 段中（09:55:10）入队：旧实现会立刻发一条「开窗」，现在必须留到 09:55:30。
+    NOW = T(9, 55, 10)
+    runtime.enqueue([mkRaw(9401)], { baseUrl: BASE })
+    const mid = await runtime.maybeFlush()
+    assert.strictEqual(mid.sent, false, '空点之后段中入队不得立刻发（不在网格上）')
+    assert.strictEqual(mid.reason, 'early-wait')
+    NOW = T(9, 55, 29)
+    assert.strictEqual((await runtime.maybeFlush()).sent, false, '到点前 1 秒仍不得发')
+    assert.strictEqual(sent.length, 0)
+
+    // 下一个点到点：09:55:30 发，快照标题就是这一个点。
+    NOW = T(9, 55, 30)
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true)
+    assert.strictEqual(fired.reason, 'early-minute')
+    assert.strictEqual(fired.count, 1)
+    assert.strictEqual(sent[0].title, '线报快照 · 09:55:30–09:56 · 1 条')
+    assert.strictEqual(runtime.status().lastEarlySlotAt, T(9, 55, 30))
+    assert.strictEqual(sent.length, 1, '整段只发这一条')
+  } finally { cleanup(dir) }
+})
+
+// #4 「本窗口已发 N 条」虚报：按实际发送计，不再拿点序号当条数。
+checkAsync('⑯-4 「本窗口已发 N 条」按实际发送计：第二个点才发第一条时写「1 条消息 / 2 条线报」，不是「2 条」', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 55)
+    const { runtime } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY2, timeEnabled: true, timeMinutes: 120, countEnabled: false } })
+    assert.strictEqual((await runtime.maybeFlush()).marked, true, '09:55 空点先标记')
+    NOW = T(9, 56, 10)
+    runtime.enqueue([mkRaw(9411), mkRaw(9412)], { baseUrl: BASE })
+    NOW = T(9, 57)
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true)
+    assert.strictEqual(fired.count, 2)
+    const st = runtime.status()
+    assert.deepStrictEqual(
+      { openAt: st.earlyWindowSent.openAt, points: st.earlyWindowSent.points, messages: st.earlyWindowSent.messages, items: st.earlyWindowSent.items },
+      { openAt: T(9, 55), points: 1, messages: 1, items: 2 }
+    )
+    const text = Batch.formatStatus(st)
+    assert.ok(/本窗口已发 1 条消息 \/ 2 条线报了?/.test(text), text)
+    assert.ok(!/本窗口已发 2 条/.test(text), `不得再拿点序号虚报条数：${text}`)
+    assert.ok(/上次发送：2026-12-07 09:57 · 2 条/.test(text), text)
+  } finally { cleanup(dir) }
+})
+
+// #5 quiet-end 补发被贴上当前窗口快照标签。
+checkAsync('⑯-5 quiet-end 补发用自己的标签：03:00–03:03 的条目在 07:00 补发，标题不写 06:59–07:01', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(3, 0)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY2, timeEnabled: true, timeMinutes: 120, countEnabled: false } })
+    runtime.enqueue([9501, 9502, 9503].map((id) => mkRaw(id)), { baseUrl: BASE })
+    NOW = T(3, 3)
+    runtime.enqueue([9504, 9505].map((id) => mkRaw(id)), { baseUrl: BASE })
+    NOW = T(7, 0)
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true)
+    assert.strictEqual(fired.reason, 'quiet-end')
+    assert.strictEqual(fired.count, 5)
+    assert.strictEqual(sent[0].title, '线报补发 · 夜里 03:00–03:03 · 5 条', sent[0].title)
+    assert.ok(sent[0].html.includes('本段 5 条 · 夜里 03:00–03:03'), sent[0].html.slice(0, 300))
+    assert.ok(!/06:59|07:01/.test(sent[0].title + sent[0].html), '补发不得贴当前窗口的时段标签')
+    // 同一窗口内的下一个点仍是正常的「线报快照」，两种标签不会互相污染。
+    NOW = T(7, 1)
+    runtime.enqueue([mkRaw(9506)], { baseUrl: BASE })
+    await runtime.maybeFlush()
+    assert.strictEqual(sent[1].title, '线报快照 · 07:01–07:03 · 1 条', sent[1].title)
+  } finally { cleanup(dir) }
+})
+
+// #2 app 进程自己起 ticker：生产不再依赖独立 --watch。
+checkAsync('⑯-2a app 进程内启动快轮询：同进程入队的条目到点由 ticker 发出（不再需要独立 --watch）', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 54)
+    const sent = []
+    const app = createApp(appDeps(dir, async (title, html) => { sent.push({ title, html }) }))
+    app._batchNow = () => NOW
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => NOW, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ ...EARLY2, timeEnabled: true, timeMinutes: 120, countEnabled: false })
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+
+    const realSetInterval = global.setInterval
+    const timers = []
+    global.setInterval = (fn, ms) => { timers.push({ fn, ms }); return { unref () {} } }
+    try {
+      await bound._runBatchTick(fakeCtx())
+      const ticks = timers.filter((t) => t.ms === 100)
+      assert.strictEqual(ticks.length, 1, `攒批开启时必须由 app 进程起一个 100ms 快轮询定时器（实际 ${JSON.stringify(timers.map((t) => t.ms))}）`)
+
+      // 入队走 app 的真实路径（同一个 runtime 实例 ⇒ 镜像同步，独立进程 --watch 看不到就是这个原因）。
+      const pushCtx = fakeCtx()
+      pushCtx.candidates = [mkRaw(9601), mkRaw(9602)]
+      assert.strictEqual(await bound._runBatchPush(pushCtx), true)
+      assert.strictEqual(sent.length, 0, '09:54 不在窗口里，入队不发')
+
+      NOW = T(9, 55)
+      await ticks[0].fn()
+      assert.strictEqual(sent.length, 1, 'app 进程内的 ticker 必须把同一进程入队的条目发出去')
+      assert.strictEqual(sent[0].title, '线报快照 · 09:55 开窗 · 2 条', sent[0].title)
+      // 同一点连打三次也只发一条（镜像已同步）。
+      await ticks[0].fn()
+      await ticks[0].fn()
+      assert.strictEqual(sent.length, 1, '同一个发送点不得重复')
+    } finally {
+      global.setInterval = realSetInterval
+    }
+  } finally { cleanup(dir) }
+})
+
+// #2 进程级：独立 --watch 进程看不到「别人入队」是旧实现的核心故障；这里用真实子进程复现修复。
+checkAsync('⑯-2b 进程级：另一个进程入队的条目，独立 --watch 进程按状态文件变化重读镜像并在网格上发出', async () => {
+  const dir = tmpDir()
+  const clockFile = path.join(dir, 'sim-clock.txt')
+  const shim = path.join(dir, 'clock-shim.js')
+  const inbox = path.join(dir, 'inbox.ndjson')
+  const senderPath = path.join(dir, 'sender.js')
+  let child = null
+  try {
+    // 两个进程共用一份「模拟时钟」文件：Date.now 读它 ⇒ 整条时间线可控（墙钟只驱动 100ms 定时器）。
+    fs.writeFileSync(shim, [
+      "'use strict'",
+      "const fs = require('node:fs')",
+      'const file = process.env.XBK_TEST_CLOCK_FILE',
+      'Date.now = () => { try { return Number(fs.readFileSync(file, "utf8")) } catch (e) { return 0 } }'
+    ].join('\n'))
+    fs.writeFileSync(senderPath, [
+      "'use strict'",
+      "const fs = require('node:fs')",
+      'exports.sendNotify = async (title, html) => {',
+      "  fs.appendFileSync(process.env.XBK_BATCH_FAKE_OUT, JSON.stringify({ title, html }) + '\\n')",
+      '}'
+    ].join('\n'))
+    const setClock = (ms) => fs.writeFileSync(clockFile, String(ms))
+    setClock(T(9, 54))
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T(9, 54), log: () => {}, send: async () => {} })
+    runtime.writeConfig({ ...EARLY2, timeEnabled: true, timeMinutes: 120, countEnabled: false })
+
+    const env = {
+      ...process.env,
+      XBK_BATCH_DIR: dir,
+      XBK_BATCH_SEND_MODULE: senderPath,
+      XBK_BATCH_FAKE_OUT: inbox,
+      XBK_TEST_CLOCK_FILE: clockFile
+    }
+    child = spawn(process.execPath, ['-r', shim, CLI, '--watch', '--interval', '100'], { env, stdio: ['ignore', 'pipe', 'pipe'] })
+    const out = []
+    const err = []
+    child.stdout.on('data', (d) => out.push(String(d)))
+    child.stderr.on('data', (d) => err.push(String(d)))
+    await sleep(700)
+
+    // 09:55 空点：watcher 自己把它标记成已处理。
+    setClock(T(9, 55))
+    await sleep(700)
+
+    // 另一个真实进程入队（09:55:10，落在 09:55 这一段里）。
+    setClock(T(9, 55, 10))
+    const raw = JSON.stringify([mkRaw(9701)])
+    const producer = execFileSync(process.execPath, ['-r', shim, '-e',
+      `const B = require(${JSON.stringify(CLI)}); const rt = B.createRuntime({ dir: process.env.XBK_BATCH_DIR, env: process.env, log: () => {} }); const r = rt.enqueue(${raw}, { baseUrl: ${JSON.stringify(BASE)} }); process.stdout.write(JSON.stringify(r.result || {}))`
+    ], { env, encoding: 'utf8' })
+    assert.strictEqual(JSON.parse(producer).added, 1, `生产者进程必须把条目入队：${producer}`)
+
+    // watcher 必须看得到（重读镜像），但这一段已处理 ⇒ 不发。
+    await sleep(900)
+    const early = fs.existsSync(inbox) ? fs.readFileSync(inbox, 'utf8').trim().split('\n').filter(Boolean) : []
+    assert.strictEqual(early.length, 0, '段中入队不得插播一条')
+
+    // 下一个发送点 09:57：watcher 把这条发出，快照标题是 09:57 这一段。
+    setClock(T(9, 57))
+    await sleep(1500)
+    assert.ok(fs.existsSync(inbox), `到点必须发出（stderr: ${err.join('')}）`)
+    const messages = fs.readFileSync(inbox, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+    assert.strictEqual(messages.length, 1, `整段只发一条：${JSON.stringify(messages.map((m) => m.title))}`)
+    assert.strictEqual(messages[0].title, '线报快照 · 09:57–09:59 · 1 条', messages[0].title)
+
+    // 真实 CLI --status 对账：进度按实际发送计，和「上次发送」一致。
+    setClock(T(9, 57, 5))
+    const status = execFileSync(process.execPath, ['-r', shim, CLI, '--status'], { env, encoding: 'utf8' })
+    assert.ok(/本窗口已发 1 条消息 \/ 1 条线报/.test(status), status)
+    assert.ok(/上次发送：2026-12-07 09:57 · 1 条/.test(status), status)
+    // 该进程只作调试口：启动横幅必须自己说清楚（生产的自动发送在 app 进程内）。
+    assert.ok(/调试模式/.test(out.join('')), `--watch 必须自报是调试口：${out.join('')}${err.join('')}`)
+  } finally {
+    if (child) {
+      try { child.kill('SIGTERM') } catch (e) { /* 已退出 */ }
+      await sleep(200)
+      try { child.kill('SIGKILL') } catch (e) { /* 已退出 */ }
+    }
+    cleanup(dir)
+  }
 })
 
 // ==================== 汇总 ====================

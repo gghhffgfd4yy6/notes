@@ -65,12 +65,15 @@ const {
   earlyEnabled,
   earlySlotStatus,
   lastEarlySlotOf,
+  hasPreSlotItems,
   nextDeadline,
   quietCarryDue,
   evaluateDue,
   nextSendAt,
   formatTime,
   formatTimeSec,
+  formatClockSec,
+  stepLabel,
   formatStatus,
   reasonText,
   countWaitText,
@@ -166,6 +169,7 @@ function toEntry (raw, baseUrl, addedAt) {
 // v3.553：窗口聚合的**快照标题**。整点定点/日汇总仍走「线报汇总 · 日期」，只有窗口内
 // 每个发送点发出的那一条改成「线报快照 · 09:57–09:59 · 4 条」——否则 16 条通知标题一模一样，
 // 用户分不清是哪一段的（审查可见面 #1）。页头同步写「本段 N 条 · 起止」而不是条目自身时间。
+// v3.554：前缀可换（quiet-end 补发用「线报补发」），label 必须是这一批条目的真实时段。
 function snapshotOf (win) {
   if (!win || win.disabled || !(win.slotAt > 0)) return null
   const clock = (ms) => {
@@ -176,7 +180,34 @@ function snapshotOf (win) {
   }
   const start = clock(win.slotAt)
   const label = win.isOpen ? `${start} 开窗` : `${start}–${clock(win.slotEnd)}`
-  return { label, start, end: win.isOpen ? start : clock(win.slotEnd) }
+  return { prefix: '线报快照', label, start, end: win.isOpen ? start : clock(win.slotEnd) }
+}
+
+// v3.554（审查掉回 #5）：07:00 补发不能用「当前窗口」的时段当标签。
+// 夜里 03:00–03:03 的 4 条在 07:00 补发时，旧实现写「线报快照 · 06:59–07:01 · 4 条」——
+// 和内容完全不符。补发按**条目真实入队时间**给标签：「线报补发 · 夜里 03:00–03:03 · 4 条」。
+function quietSnapshotOf (entries, nowMs) {
+  const clock = (ms) => {
+    const text = formatTimeSec(ms)
+    if (text === '—') return '—'
+    const hms = text.slice(11)
+    return hms.endsWith(':00') ? hms.slice(0, 5) : hms
+  }
+  let oldest = 0
+  let newest = 0
+  for (const entry of entries) {
+    const at = entry && Number.isFinite(entry.addedAt) ? entry.addedAt : 0
+    if (!(at > 0)) continue
+    if (oldest === 0 || at < oldest) oldest = at
+    if (at > newest) newest = at
+  }
+  const quiet = quietInfo(nowMs)
+  const from = oldest > 0 ? oldest : quiet.startsAt
+  const to = newest > 0 ? newest : Math.min(nowMs, quiet.todayEndsAt)
+  const start = clock(from)
+  const end = clock(to)
+  const label = start === end ? `夜里 ${start}` : `夜里 ${start}–${end}`
+  return { prefix: '线报补发', label, start, end }
 }
 
 // ── 需求⑦：合集渲染（复用 xbk-digest，排版/分条逐字一致）───────────────────────
@@ -189,7 +220,8 @@ function renderBatch (entries, { now = Date.now(), baseUrl = '', snapshot = null
   }).filter(Boolean)
   const items = Digest.sortItems(Digest.dedupeItems(digests))
   const label = Digest.shanghaiDate(new Date(now))
-  const title = snapshot ? `线报快照 · ${snapshot.label} · ${items.length} 条` : `线报汇总 · ${label}`
+  const prefix = snapshot && snapshot.prefix ? snapshot.prefix : '线报快照'
+  const title = snapshot ? `${prefix} · ${snapshot.label} · ${items.length} 条` : `线报汇总 · ${label}`
   const meta = { title, label, total: items.length, span: Digest.spanOf(items) }
   if (snapshot) meta.snapshot = { label: snapshot.label }
   const packed = Digest.packChunks(items, meta, {})
@@ -374,6 +406,10 @@ function emptyState () {
     quietSuppressed: false,
     lastEarlyAt: 0,
     lastEarlySlotAt: 0,
+    // v3.554：本窗口**实际**发出去的消息/线报计数（{ openAt, points, messages, items, at }）。
+    // 旧版 --status 的「本窗口已发 N 条」是拿点序号算的，新目录第一次发送就显示 2 条，与
+    // 同一屏的「上次发送 1 条」直接矛盾。
+    earlyWindowSent: null,
     lastGoodConfig: null,
     items: []
   }
@@ -397,6 +433,19 @@ function normalizeState (raw) {
     lastEarlySlotAt: Number.isFinite(raw.lastEarlySlotAt) && raw.lastEarlySlotAt > 0
       ? raw.lastEarlySlotAt
       : (Number.isFinite(raw.lastEarlyAt) && raw.lastEarlyAt > 0 ? raw.lastEarlyAt : 0),
+    // v3.554：只接受结构完整的计数对象；缺字段/坏类型一律当「本窗口还没发」，宁少报不多报。
+    earlyWindowSent: raw.earlyWindowSent && typeof raw.earlyWindowSent === 'object' && !Array.isArray(raw.earlyWindowSent) &&
+      Number.isFinite(raw.earlyWindowSent.openAt) && raw.earlyWindowSent.openAt > 0 &&
+      Number.isSafeInteger(raw.earlyWindowSent.messages) && raw.earlyWindowSent.messages >= 0 &&
+      Number.isSafeInteger(raw.earlyWindowSent.items) && raw.earlyWindowSent.items >= 0
+      ? {
+          openAt: raw.earlyWindowSent.openAt,
+          points: Number.isSafeInteger(raw.earlyWindowSent.points) && raw.earlyWindowSent.points >= 0 ? raw.earlyWindowSent.points : 0,
+          messages: raw.earlyWindowSent.messages,
+          items: raw.earlyWindowSent.items,
+          at: Number.isFinite(raw.earlyWindowSent.at) && raw.earlyWindowSent.at > 0 ? raw.earlyWindowSent.at : 0
+        }
+      : null,
     lastGoodConfig: raw.lastGoodConfig && typeof raw.lastGoodConfig === 'object' && !Array.isArray(raw.lastGoodConfig)
       ? raw.lastGoodConfig
       : null,
@@ -444,16 +493,31 @@ function createRuntime (deps = {}) {
   // 「多读一次盘」，不会漏发（入队/发送都经本实例同步镜像）。
   // 发送失败后 30s 内不再触发：100ms 轮询若不退避，等于每秒打 10 次失败通道。
   let mirror = null // { state, config, at, fatal? }
+  let mirrorSig = ''
   let ticker = null
   let tickBusy = false
   let tickHoldUntil = 0
 
+  // 状态文件的「值不值得重读」签名：只看 stat 元数据，不做 readFile/JSON.parse。
+  // v3.554：独立进程（--watch / 另一个 CLI）入队的条目只有文件变了才看得到，重读必须由
+  // mtime/size/ino 变化触发——不能每轮无条件读盘（那会破坏「未到点 0 次 fs 读」）。
+  function stateSig () {
+    try {
+      const stat = fs.statSync(statePath)
+      return `${stat.mtimeMs}:${stat.size}:${stat.ino}`
+    } catch (e) {
+      return 'missing'
+    }
+  }
+
   function syncMirror (state, config) {
     if (!state || !config) {
       mirror = null
+      mirrorSig = ''
       return null
     }
     mirror = { state, config, at: now() }
+    mirrorSig = stateSig()
     return mirror
   }
 
@@ -462,20 +526,66 @@ function createRuntime (deps = {}) {
     const read = readState()
     if (read.fatal) {
       // 状态文件不可安全读取：按「关闭」处理并停止读盘（修好/重启后由运行入口恢复）。
+      // mirrorSig 一并更新，避免 --watch 每秒重复读盘 + 重复刷同一条日志。
       mirror = { state: emptyState(), config: { ...DEFAULTS, enabled: false }, at: now(), fatal: true }
+      mirrorSig = stateSig()
       log('⚠️ 攒批快轮询：状态文件不可安全读取，暂停自动发送（修好后重启或等下一轮运行入口）')
       return mirror
     }
     return syncMirror(read.state, effectiveConfig(read.state).config)
   }
 
-  // 一次快轮询：纯内存判定；只有「到点」才读盘/加锁/发送。
-  async function tickOnce (atMs) {
+  // 另一个进程改过状态文件（入队/发送）时重读一次：先 stat 比签名，变了才 readFile + JSON.parse。
+  // 返回 true = 确实重读过。CLI --watch 用 reloadMs 控制检查频率（默认 1s 一次 stat）。
+  function reloadMirror () {
+    const sig = stateSig()
+    if (mirror && sig === mirrorSig) return false
+    const read = readState()
+    if (read.fatal) {
+      mirror = { state: emptyState(), config: { ...DEFAULTS, enabled: false }, at: now(), fatal: true }
+      mirrorSig = sig
+      log('⚠️ 攒批快轮询：状态文件不可安全读取，暂停自动发送（修好后重启或等下一轮运行入口）')
+      return true
+    }
+    syncMirror(read.state, effectiveConfig(read.state).config)
+    return true
+  }
+
+  // 当前发送点不需要发送（队列为空，或里面只有本段内新增的条目）时，必须把它落盘标记为
+  // 「已处理」——否则下一次入队会把这个点当成「还没发」而插播一条不在网格上的消息
+  // （v3.554 审查掉回 #3：09:55 空着不发，09:56:10 入队就立刻发了一条「开窗」）。
+  function earlySlotToAdvance (state, config, atMs) {
+    if (!state || !config || !config.enabled) return 0
+    if (!earlyEnabled(config)) return 0
+    if (quietInfo(atMs).inQuiet) return 0
+    const win = earlyWindowInfo(atMs, config.earlyStartMinute, config.earlyEndMinute, config.earlyStepSeconds)
+    if (win.disabled || !(win.slotAt > 0)) return 0
+    if (lastEarlySlotOf(state) >= win.slotAt) return 0
+    if (hasPreSlotItems(state, win.slotAt)) return 0
+    return win.slotAt
+  }
+
+  // 一次快轮询：纯内存判定；只有「到点」或「空发送点需要标记」才读盘/加锁。
+  // options.reload=true（CLI --watch 按 reloadMs 传）时先按状态文件签名决定是否重读镜像。
+  async function tickOnce (atMs, options = {}) {
     if (tickBusy) return { tick: true, due: false, busy: true, reason: 'busy' }
+    if (options.reload === true) reloadMirror()
     const snap = ensureMirror()
     const ms = Number.isFinite(atMs) ? atMs : now()
     const due = evaluateDue({ state: snap.state, config: snap.config, nowMs: ms })
-    if (!due.due) return { tick: true, due: false, reason: due.reason }
+    if (!due.due) {
+      // 空发送点（或只有段内新增）的落盘点：一个点只写一次，不会每 100ms 读盘。
+      if (earlySlotToAdvance(snap.state, snap.config, ms) > 0) {
+        tickBusy = true
+        try {
+          const result = await maybeFlush()
+          return { tick: true, due: false, reason: due.reason, marked: true, result }
+        } finally {
+          tickBusy = false
+        }
+      }
+      return { tick: true, due: false, reason: due.reason }
+    }
     if (ms < tickHoldUntil) return { tick: true, due: false, reason: 'retry-hold', holdUntil: tickHoldUntil }
     tickBusy = true
     try {
@@ -492,14 +602,20 @@ function createRuntime (deps = {}) {
 
   // 独立定时器：周期只做 tickOnce（纯内存比较），与上游抓取轮询完全无关。
   // options.timers 可注入（测试用假定时器）；options.signal 中止时自动停。
+  // options.shouldTick：宿主正忙（app 的一轮抓取/推送还没结束）时返回 false 跳过本轮，
+  //   避免快轮询在入队临界区里抢锁、把一次正常入队挤成 busy。
+  // options.reloadMs：>0 时每隔这么久 stat 一次状态文件，变了才重读（--watch 用 1000ms）。
   function startTicker (options = {}) {
     if (ticker) return ticker
     const snap = ensureMirror()
     const wanted = Number.isInteger(options.intervalMs) ? options.intervalMs : snap.config.tickIntervalMs
     const intervalMs = Math.min(LIMITS.tickIntervalMs.max, Math.max(LIMITS.tickIntervalMs.min, Number.isInteger(wanted) ? wanted : DEFAULTS.tickIntervalMs))
+    const reloadMs = Number.isInteger(options.reloadMs) && options.reloadMs > 0 ? options.reloadMs : 0
     const timers = options.timers || { setInterval, clearInterval }
+    let lastReloadAt = 0
     const controller = {
       intervalMs,
+      reloadMs,
       running: true,
       stop () {
         if (!controller.running) return
@@ -510,7 +626,16 @@ function createRuntime (deps = {}) {
     }
     const run = () => {
       if (!controller.running) return Promise.resolve(null)
-      return tickOnce().then((res) => {
+      if (typeof options.shouldTick === 'function' && options.shouldTick() === false) return Promise.resolve(null)
+      let reload = false
+      if (reloadMs > 0) {
+        const at = now()
+        if (lastReloadAt === 0 || at - lastReloadAt >= reloadMs) {
+          lastReloadAt = at
+          reload = true
+        }
+      }
+      return tickOnce(undefined, { reload }).then((res) => {
         if (res && res.due && res.result && res.result.sent && typeof options.onSent === 'function') options.onSent(res)
         else if (res && res.result && res.result.error && typeof options.onError === 'function') options.onError(res.result)
         else if (res && res.error && typeof options.onError === 'function') options.onError(res.error)
@@ -602,6 +727,8 @@ function createRuntime (deps = {}) {
     ensureDir()
     const ok = writeAtomic(statePath, JSON.stringify(state), '攒批状态')
     if (!ok) log('⚠️ 攒批状态落盘失败（本轮改动只在内存里，重启会丢）')
+    // 写成功后刷新镜像签名：下一次 reloadMirror 不该把「自己刚写的」当成别人改的。
+    mirrorSig = ok ? stateSig() : ''
     return ok
   }
 
@@ -766,9 +893,12 @@ function createRuntime (deps = {}) {
       }
       return { sent: false, reason: 'quiet' }
     }
-    const windowSend = reason === 'early' || reason === 'early-minute' || reason === 'quiet-end'
+    const windowSend = reason === 'early' || reason === 'early-minute'
     let snapshot = null
-    if (windowSend && earlyEnabled(cfg.config)) {
+    if (reason === 'quiet-end') {
+      // v3.554：补发按条目真实入队时段打标签（夜里 03:00–03:03），不能贴当前窗口的 06:59–07:01。
+      snapshot = quietSnapshotOf(state.items, nowMs)
+    } else if (windowSend && earlyEnabled(cfg.config)) {
       snapshot = snapshotOf(earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute, cfg.config.earlyStepSeconds))
     }
     const rendered = renderBatch(state.items, { now: nowMs, snapshot })
@@ -823,6 +953,17 @@ function createRuntime (deps = {}) {
       if (!win.disabled && win.slotAt > 0) {
         state.lastEarlySlotAt = win.slotAt
         state.lastEarlyAt = win.slotAt // 兼容 v3.551 及更早的读者：字段含义变为「最近一次窗口释放的分钟边界」
+        // v3.554：本窗口**实际**发出的消息/线报计数（--status 的「本窗口已发 N 条」按它显示）。
+        // 只有完整发完一条（items 清空）才计一次发送点，避免半途失败被算成「已发」。
+        const prev = state.earlyWindowSent
+        const base = prev && prev.openAt === win.openAt ? prev : { openAt: win.openAt, points: 0, messages: 0, items: 0 }
+        state.earlyWindowSent = {
+          openAt: win.openAt,
+          points: base.points + 1,
+          messages: base.messages + rendered.messages,
+          items: base.items + done.size,
+          at: nowMs
+        }
       }
     }
     state.lastSentAt = nowMs
@@ -887,8 +1028,16 @@ function createRuntime (deps = {}) {
           state.quietSuppressed = true
           changed = true
         }
+        // v3.554：到点但没东西可发（空点，或只有本段内新增）也必须把该点标记为已处理，
+        // 否则下一次入队会把它当成「还没发」而插播一条不在网格上的消息。
+        const slotAt = earlySlotToAdvance(state, cfg.config, nowMs)
+        if (slotAt > 0) {
+          state.lastEarlySlotAt = slotAt
+          state.lastEarlyAt = slotAt
+          changed = true
+        }
         if (changed) writeState(state)
-        return { sent: false, reason: due.reason, pending: state.items.length }
+        return { sent: false, reason: due.reason, pending: state.items.length, marked: slotAt > 0, lastEarlySlotAt: state.lastEarlySlotAt || null }
       }
       if (rememberConfig(state, cfg.config)) writeState(state)
       const result = await flushLocked(state, nowMs, { reason: due.reason })
@@ -947,6 +1096,7 @@ function createRuntime (deps = {}) {
       quietSuppressed: state.quietSuppressed === true,
       lastEarlyAt: state.lastEarlyAt || null,
       lastEarlySlotAt: state.lastEarlySlotAt || null,
+      earlyWindowSent: state.earlyWindowSent || null,
       earlyWindow: (() => {
         if (!earlyEnabled(cfg.config)) return { enabled: false, active: false, openAt: null, closeAt: null }
         const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute, cfg.config.earlyStepSeconds)
@@ -1076,7 +1226,7 @@ const USAGE = `线报攒批推送（xbk-batch）
   node scripts/xbk-batch.js --status [--json]        查看配置、待发条数、最早一条、上次/下次发送
   node scripts/xbk-batch.js --flush-now [--preview]  立刻把攒的发掉（用户主动行为，不受夜间静默限制）
   node scripts/xbk-batch.js --tick [--json]          到点就发（建议 cron 每分钟一次，负责 07:00 补发）
-  node scripts/xbk-batch.js --watch [--interval 100] 前台常驻快轮询：默认每 100ms 只做一次纯内存「到点没有」判定
+  node scripts/xbk-batch.js --watch [--interval 100] 前台常驻快轮询（**调试/临时替班**；生产的自动发送由 app 进程内 ticker 负责）
   node scripts/xbk-batch.js --config [--json]        查看当前生效配置与校验错误
   node scripts/xbk-batch.js --set k=v[,k=v...]       修改配置（全部合法才落盘，非法时逐项报错且保持原配置）
 
@@ -1120,20 +1270,43 @@ function formatTickNoSend (why, pending) {
 }
 
 // v3.553（审查可见面 #5）：--set 改窗口参数后的后果提示。返回空串表示不用提示。
+// v3.554（审查掉回 #1）：旧实现读 `after.earlyEnabled`——runtime.status() 顶层根本没有这个字段
+// （它在 after.config.earlyEnabled / after.earlyWindow.enabled 里），于是**任何**窗口参数改动都
+// 打印「已关闭（A=B=…）」，而且「窗口内改参→当前段不再发送」这一支永远不可达。现在按真实字段判：
+//   · 改后 A=B ⇒ 窗口关闭（这就是关窗口的官方开关）；
+//   · 改后仍在窗口内、且新参数下当前段已被算作处理过 ⇒ 待发条目留到下一个发送点（不再按原计划发）；
+//   · 改后仍在窗口内、当前段还没处理 ⇒ 按新参数在下一个检查点就发（提示新发送点，避免以为没变）；
+//   · 不在窗口内 / 队列为空 ⇒ 只提示「按新参数生效」，不编造后果。
 function windowChangeHint (before, after, patch) {
   const p = patch || {}
   const touched = p.earlyStartMinute !== undefined || p.earlyEndMinute !== undefined || p.earlyStepSeconds !== undefined
   if (!touched) return ''
-  if (!after || !after.earlyEnabled) {
-    const a = after && after.config ? after.config.earlyStartMinute : ''
-    return `提前释放窗口已关闭（A=B=${a}），窗口内不再聚合。`
+  const cfg = after && after.config ? after.config : null
+  if (!cfg) return ''
+  const a = cfg.earlyStartMinute
+  const b = cfg.earlyEndMinute
+  if (cfg.earlyEnabled !== true) {
+    return a === b
+      ? `提前释放窗口已关闭（A=B=${a}），窗口内不再按段聚合。`
+      : `提前释放窗口未生效（A=${a} B=${b}）。`
   }
-  const wasActive = before && before.pending > 0 && before.earlySlot && before.earlySlot.active
-  const moved = !after.earlySlot || !after.earlySlot.active || !before.earlySlot || after.earlySlot.slotAt !== before.earlySlot.slotAt
-  if (wasActive && moved) {
-    return `已改窗口，当前段不再发送（${before.pending} 条留到下一个发送点或常规规则）。`
+  if (after.enabled !== true) {
+    return '攒批总开关是关闭的：窗口参数已保存，但不会发送（先 --set enabled=true）。'
   }
-  return ''
+  const prevSlot = before && before.earlySlot ? before.earlySlot : null
+  const slot = after.earlySlot || null
+  const wasActive = !!(before && before.pending > 0 && prevSlot && prevSlot.active)
+  if (!wasActive || !slot || !slot.active) {
+    return `提前释放窗口已按新参数生效（${a}→${b} · 每 ${stepLabel(cfg.earlyStepSeconds)}一个发送点）。`
+  }
+  if (slot.served === true && slot.pending > 0 && !slot.dueNow) {
+    const nextAt = slot.nextSlotAt ? formatClockSec(slot.nextSlotAt) : (slot.slotEnd ? formatClockSec(slot.slotEnd) : '下一个发送点')
+    return `已改窗口，当前段不再发送（${slot.pending} 条留到 ${nextAt} 的下一个发送点或常规规则）。`
+  }
+  if (slot.dueNow) {
+    return `已改窗口，按新参数当前是第 ${slot.slotIndex + 1}/${slot.pointCount} 个发送点（${formatClockSec(slot.slotAt)}），待发 ${slot.pending} 条本轮检查即发。`
+  }
+  return `已改窗口，按新参数当前是第 ${slot.slotIndex + 1}/${slot.pointCount} 个发送点（${formatClockSec(slot.slotAt)}）。`
 }
 
 // v3.551 #6：--tick 的「未发送」原因与 --status 同口径。旧输出「等待触发条件 / 等待攒满条数」既不给
@@ -1230,6 +1403,9 @@ async function main (argv = process.argv.slice(2), env = process.env, deps = {})
     if (has('--watch')) {
       // v3.553：前台常驻快轮询。默认每 tickIntervalMs(100) 一轮，只做纯内存「到点没有」判定；
       // 到点才读状态/加锁/渲染/发送。与上游抓取轮询完全分开（抓取仍按原间隔跑）。
+      // v3.554（审查掉回 #2）：生产不再依赖这个独立进程——app 进程自己会启动 ticker。
+      // 这里保留为**调试口/临时替班**，并每秒按状态文件签名（mtime/size/ino）重读一次镜像，
+      // 所以别人（app / 另一个 CLI）入队的条目也能看到；100ms 的轮次本身仍不读盘、不加锁。
       let intervalMs
       const intervalArg = valueOf('--interval')
       if (intervalArg !== undefined) {
@@ -1247,10 +1423,13 @@ async function main (argv = process.argv.slice(2), env = process.env, deps = {})
       const ctl = withSender.startTicker({
         intervalMs,
         unref: false,
+        // 每秒一次 stat：别人入队/发送后镜像才跟得上（不传 reloadMs 的老调用方仍是零读盘）。
+        reloadMs: 1000,
         onSent: (res) => process.stdout.write(`已发送：${res.result.count} 条 / ${res.result.messages} 条消息（${reasonText(res.result.reason)}）\n`),
         onError: (e) => process.stderr.write(`⚠️ 攒批发送失败（条目保留，${Math.round(TICK_RETRY_HOLD_MS / 1000)}s 内不重试）：${(e && e.message) || e}\n`)
       })
-      process.stdout.write(`攒批快轮询已启动：每 ${ctl.intervalMs} ms 一轮（${st.enabled ? '攒批开启' : '攒批关闭，不会发送'}）\n`)
+      process.stdout.write(`攒批快轮询已启动（调试模式）：每 ${ctl.intervalMs} ms 一轮，每 ${Math.round(ctl.reloadMs / 1000)}s 按状态文件变化重读（${st.enabled ? '攒批开启' : '攒批关闭，不会发送'}）\n`)
+      process.stdout.write('提示：生产的自动发送由 xbk_app 进程内的 ticker 负责（systemd 跑控制台/常驻入口即可），本命令只用于调试或临时替班。\n')
       if (!st.enabled) process.stdout.write('提示：先 --set enabled=true 才会真正发送；本进程会一直按当前配置轮询。\n')
       await new Promise((resolve) => {
         const done = () => resolve()
@@ -1329,6 +1508,9 @@ module.exports = {
   toEntry,
   itemKeyOf,
   renderBatch,
+  snapshotOf,
+  quietSnapshotOf,
+  hasPreSlotItems,
   createRuntime,
   resolveDir,
   resolveSendInterval,

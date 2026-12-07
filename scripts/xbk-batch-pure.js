@@ -360,6 +360,25 @@ function windowStartOf (state, nowMs) {
   return addedAt > 0 ? addedAt : nowMs
 }
 
+// ── 需求⑫：发送点只发「到点之前就攒着的」条目（v3.554 修复「段中到达即发、不在网格上」）──────
+// 旧实现只看 `lastEarlySlotAt < 当前点`：空点没被标记时，09:56:10 入队的条目会立刻发一条
+// 「开窗」，实测 210 条 / N=30 出现 31 次发送、4 次不在网格上。现在一个发送点能否发，取决于
+// 这一段里有没有**在该点之前（含该点整）**就已经入队的条目：
+//   · 开窗 A 分整：发 A 之前攒的全部（正常情形）；
+//   · 段中（A 分整之后）才入队的条目：留到下一个发送点，绝不在两格之间插一条；
+//   · 空点由调用方写 lastEarlySlotAt 标记已处理（见 xbk-batch.js 的 earlySlotToAdvance），
+//     这里再判一次是兜底：进程在那个点没运行、标记没写进去时也不会发到网格外。
+// 缺 addedAt 的旧状态/手改条目按「已到点」处理（保持升级前的行为）。
+function hasPreSlotItems (state, slotAt) {
+  const items = state && Array.isArray(state.items) ? state.items : []
+  if (!(Number.isFinite(slotAt) && slotAt > 0)) return items.length > 0
+  for (const entry of items) {
+    const addedAt = entry && Number.isFinite(entry.addedAt) ? entry.addedAt : 0
+    if (!(addedAt > 0) || addedAt <= slotAt) return true
+  }
+  return false
+}
+
 // 三个触发（间隔 / 条数 / 整点）里最早到点的那一个；只开一个就只有它。
 function nextDeadline ({ state, config, nowMs }) {
   // 需求⑫③：过了 B「重新计时」——窗口恢复点（closeAt）之后才算起点，避免把窗口里被忽略的整点/
@@ -411,14 +430,18 @@ function evaluateDue ({ state, config, nowMs }) {
   if (quiet.inQuiet) return { due: false, reason: 'quiet' }
   // 夜里攒过东西：静默一结束的第一轮就补发（运行期标记或「最早一条早于今天 07:00」都算）。
   if (state.quietSuppressed === true || quietCarryDue(state, nowMs)) return { due: true, reason: 'quiet-end' }
-  // 需求⑫：窗口内按分钟聚合，三条规则一律不参与。
-  //   · 当前分钟边界还没发过 ⇒ 立刻发这一条（A 分整 / 第 k 分钟聚合）；
-  //   · 已发过 ⇒ 本分钟不再发（等下一分钟）；B 收尾这一分钟（closing）同样压住三条规则，
-  //     下一分钟（closeAt+60s）起才恢复——「B 这分钟的条目在本分钟发完后、下一分钟恢复」。
+  // 需求⑫：窗口内按发送点聚合，三条规则一律不参与。
+  //   · 当前发送点还没处理、且有**到点前就攒着**的条目 ⇒ 立刻发这一条（A 分整 / 第 k 点聚合）；
+  //   · 已处理过 ⇒ 本段不再发（等下一个发送点）；
+  //   · 还没处理但队列里的条目都是本段内新增的（到点之后才入队）⇒ 留到下一个发送点，
+  //     不在两格之间插一条（v3.554：否则会发出一条不在网格上的「开窗」）。
   if (earlyEnabled(config)) {
     const win = earlyWindowInfo(nowMs, config.earlyStartMinute, config.earlyEndMinute, config.earlyStepSeconds)
     if (!win.disabled && win.slotAt > 0) {
-      if (lastEarlySlotOf(state) < win.slotAt) return { due: true, reason: win.isOpen ? 'early' : 'early-minute' }
+      if (lastEarlySlotOf(state) < win.slotAt) {
+        if (hasPreSlotItems(state, win.slotAt)) return { due: true, reason: win.isOpen ? 'early' : 'early-minute' }
+        return { due: false, reason: 'early-wait' }
+      }
       if (win.active || win.closing) return { due: false, reason: 'early-wait' }
     }
   }
@@ -439,11 +462,12 @@ function nextSendAt ({ state, config, nowMs }) {
   if (state.quietSuppressed === true || quietCarryDue(state, nowMs)) return { at: nowMs, reason: 'quiet-end' }
   const win = earlyEnabled(config) ? earlyWindowInfo(nowMs, config.earlyStartMinute, config.earlyEndMinute, config.earlyStepSeconds) : null
   if (win && !win.disabled) {
-    // 当前分钟还没发：这一分钟的那条就是下一次（本轮检查即发）。
+    // 当前发送点还没处理：有到点前积压就是「本轮检查即发」；只有本段内新增的条目则等下一个点。
     if (win.slotAt > 0 && lastEarlySlotOf(state) < win.slotAt) {
-      return { at: nowMs, reason: win.isOpen ? 'early' : 'early-minute' }
+      if (hasPreSlotItems(state, win.slotAt)) return { at: nowMs, reason: win.isOpen ? 'early' : 'early-minute' }
+      if (win.nextSlotAt > 0) return { at: win.nextSlotAt, reason: 'early-minute' }
     }
-    // 本分钟已发：下一次是下一个分钟边界（窗口内）。
+    // 本段已处理：下一次是下一个发送点（窗口内）。
     if (win.active && win.nextSlotAt > 0) return { at: win.nextSlotAt, reason: 'early-minute' }
   }
   // 窗口内三条规则不参与：B 收尾期最早 closeAt+60s 恢复；最后一段（B 不在网格上）到 closeAt 恢复。
@@ -484,12 +508,14 @@ function earlySlotStatus ({ state, config, nowMs }) {
   }
   const items = Array.isArray(state && state.items) ? state.items : []
   const served = lastEarlySlotOf(state) >= win.slotAt
+  // v3.554：本段能不能「本轮就发」取决于有没有到点前积压的条目——只含本段内新增的要等下一个点。
+  const dueNow = !served && hasPreSlotItems(state, win.slotAt)
   let pendingInSlot = 0
   for (const entry of items) {
     const addedAt = entry && Number.isFinite(entry.addedAt) ? entry.addedAt : 0
     if (addedAt >= win.slotAt && addedAt < win.slotEnd) pendingInSlot += 1
   }
-  const nextCount = served ? items.length : 0
+  const nextCount = served || !dueNow ? items.length : 0
   return {
     ...base,
     slotAt: win.slotAt,
@@ -497,6 +523,7 @@ function earlySlotStatus ({ state, config, nowMs }) {
     slotIndex: win.slotIndex,
     isOpen: win.isOpen,
     served,
+    dueNow,
     pending: items.length,
     pendingInSlot,
     nextSlotAt: win.nextSlotAt || null,
@@ -588,10 +615,14 @@ function formatEarlySlotLine (slot) {
   let self
   if (slot.served) {
     self = slot.pendingInSlot > 0
-      ? `本段已发，另有 ${slot.pendingInSlot} 条留到下一段`
-      : '本段已发'
-  } else {
+      ? `本段已处理，另有 ${slot.pendingInSlot} 条留到下一段`
+      : '本段已处理（空点不发）'
+  } else if (slot.dueNow) {
     self = `本段待发 ${slot.pending} 条（本轮检查即发）`
+  } else {
+    // v3.554：到点之后才入队的条目不在本段插播，统一留到下一个发送点。
+    const next = slot.nextSlotAt ? `${formatClockSec(slot.nextSlotAt)} 的下一个发送点` : '下一个发送点'
+    self = `本段发送点已过，${slot.pending} 条留到 ${next}（不插播）`
   }
   let next
   if (!slot.nextSlotAt) {
@@ -620,13 +651,18 @@ function earlyStatusLines (st) {
     const why = a === b ? `A=B=${a}` : 'earlyStartMinute/earlyEndMinute 未形成窗口'
     return [`提前释放窗口：关闭（${why}）`, '窗口内聚合：已关闭，不会发']
   }
-  const stepMs = Math.max(1, Number(cfg.earlyStepSeconds) || DEFAULTS.earlyStepSeconds) * 1000
-  let served = 0
-  if (slot.openAt && st.lastEarlySlotAt && st.lastEarlySlotAt >= slot.openAt) {
-    served = Math.floor((st.lastEarlySlotAt - slot.openAt) / stepMs) + 1
-  }
+  // v3.554：进度按**实际发出的消息/线报**计，不再拿「发到第几个点」当条数。
+  // 旧实现用 (lastEarlySlotAt-openAt)/step+1 算点序号 ⇒ 新目录第一次发送就写「已发 2 条」，
+  // 与同屏「上次发送 1 条」自相矛盾；空点被标记后还会把没发过的点也算进去。
+  const sentStat = st.earlyWindowSent && slot.openAt && st.earlyWindowSent.openAt === slot.openAt
+    ? st.earlyWindowSent
+    : null
+  const sentMessages = sentStat && Number.isFinite(sentStat.messages) ? sentStat.messages : 0
+  const sentItems = sentStat && Number.isFinite(sentStat.items) ? sentStat.items : 0
   const progress = slot.active || slot.closing
-    ? `本窗口已发 ${served} 条`
+    ? (sentMessages > 0
+        ? `本窗口已发 ${sentMessages} 条消息 / ${sentItems} 条线报`
+        : '本窗口还没发（空点不发）')
     : `下一次 ${formatClock(slot.nextOpenAt)} 开窗`
   const head = `提前释放窗口：${a}→${b} · 每 ${stepLabel(cfg.earlyStepSeconds)} · ${progress}`
   let detail
@@ -727,6 +763,7 @@ module.exports = {
   earlyWindowInfo,
   earlyEnabled,
   lastEarlySlotOf,
+  hasPreSlotItems,
   windowStartOf,
   nextDeadline,
   quietCarryDue,
@@ -735,6 +772,9 @@ module.exports = {
   earlySlotStatus,
   formatTime,
   formatTimeSec,
+  formatClock,
+  formatClockSec,
+  stepLabel,
   REASON_TEXT,
   reasonText,
   countWaitText,

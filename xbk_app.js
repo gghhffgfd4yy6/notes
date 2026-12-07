@@ -2489,12 +2489,16 @@ function createApp ({
       // 对象引用（`return await ...` 写在 try 里时，返回的是 finally 执行前的那个值，容易误判）。
       let summary = null
       let bodyError = null
+      // v3.554：攒批快轮询在「本轮管线跑着」时让路（shouldTick 读这个标记），
+      // 免得 100ms 定时器在本轮入队临界区里抢批锁、把一次正常入队挤成 busy。
+      this._batchRunActive = true
       try {
         summary = await this._runLocked()
       } catch (e) {
         bodyError = e
         throw e
       } finally {
+        this._batchRunActive = false
         let rel
         try { rel = this._releaseRunLock(lock.token) } catch (e) { rel = { state: 'failed', error: e } }
         // 释放失败不能静默：锁会留到下一轮。本进程仍存活 ⇒ 下一轮会看到「活着的持有者」而跳过；
@@ -3789,6 +3793,11 @@ function createApp ({
           log: (line) => console.log(line),
           send: (title, html) => Pusher.send(title, html)
         })
+        // 缓存目录变了：旧 runtime 的 ticker 必须停掉，否则它会继续对着旧目录发送。
+        if (this._batchTicker && this._batchTicker.runtime !== runtime) {
+          try { this._batchTicker.ctl.stop() } catch (e) { /* 已停 */ }
+          this._batchTicker = null
+        }
         this._batchRuntimeCache = runtime
         return runtime
       } catch (e) {
@@ -3796,6 +3805,34 @@ function createApp ({
         console.warn(`⚠️ 攒批初始化失败（本轮按逐条推送处理）：${Utils.safeErrorText(e, '未知错误')}`)
         return null
       }
+    },
+
+    // v3.554（审查掉回 #2）：快轮询必须挂在**真正入队的那个进程**里。
+    // 旧实现只有独立进程 `--watch` 起 ticker，而内存镜像只在本进程内同步 ⇒ 独立 --watch
+    // 看不到 app 入队的条目（镜像永远是 empty），一条都发不出去；文档却说 systemd 跑 --watch 就够。
+    // 现在由 app 进程（控制台/青龙的常驻入口）在第一次看到「攒批开启」时启动自己的 ticker：
+    //   · 未到点仍只做纯内存比较（0 次 fs 读、不拿锁），到点才走 maybeFlush；
+    //   · 入队/发送用的是同一个 runtime 实例，镜像天然同步（enqueue/withState 里 syncMirror）；
+    //   · 本进程正在跑一轮（抓取/入队/推送）时 shouldTick 返回 false，避免快轮询与入队抢批锁。
+    _ensureBatchTicker (runtime, view) {
+      if (!runtime || !view || view.enabled !== true) return null
+      if (this._batchTicker && this._batchTicker.runtime === runtime) return this._batchTicker
+      const intervalMs = view.config && Number.isInteger(view.config.tickIntervalMs) ? view.config.tickIntervalMs : undefined
+      const ctl = runtime.startTicker({
+        intervalMs,
+        shouldTick: () => this._batchRunActive !== true,
+        onSent: (res) => {
+          const result = res && res.result ? res.result : {}
+          console.log(`📤 攒批已发送（快轮询）：${result.count} 条线报 / ${result.messages} 条消息（${Batch.reasonText(result.reason)}）`)
+        },
+        onError: (e) => {
+          const message = (e && e.message) || String(e)
+          this._reportBatchFailure({ message, remaining: '?' }).catch(() => {})
+        }
+      })
+      this._batchTicker = { runtime, ctl, intervalMs: ctl.intervalMs }
+      console.log(`⏱️ 攒批快轮询已启动：每 ${ctl.intervalMs} ms 一轮（与上游抓取解耦，未到点 0 次 fs 读）`)
+      return this._batchTicker
     },
 
     // 攒批发送失败：条目不丢（保留在 state 里下次重试），但要响亮——run.log ERROR + 限频告警。
@@ -3823,6 +3860,9 @@ function createApp ({
         return
       }
       if (!view.enabled) return
+      // v3.554（审查掉回 #2）：攒批开启时由 app 进程自己起快轮询——条目就是在这个进程里入队的，
+      // 镜像天然同步；独立进程 --watch 只作调试口（见 XBK_BATCH.md 部署一节）。
+      this._ensureBatchTicker(runtime, view)
       for (const err of view.configErrors) console.warn(`⚠️ 攒批配置不合法：${err}`)
       let result
       try {
