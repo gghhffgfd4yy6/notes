@@ -72,7 +72,8 @@ function charLength (s) {
 // sanitizeDecodedHtml 的主动标签清洗整段移除，所以不能用媒体查询）。
 // 灰阶一律 color:inherit + opacity：黑字/白字由客户端主题决定，opacity 只是把层级压低，
 // 白底（#fff 上的黑字）与深底（#191919 上的白字）实测复合对比度都 ≥6.1:1（审查 B5）：
-//   meta/link .62 → 深底 7.39:1 / 白底 6.19:1；body .74 → 深底 9.98:1 / 白底 10.05:1。
+//   meta .62 → 深底 7.39:1 / 白底 6.19:1；body .74 → 深底 9.98:1 / 白底 10.05:1；
+//   link .78（v3.556 提亮做动作入口）→ 深底 9.9:1 / 白底 11.2:1。
 // 分隔线用固定 #949494：白底 3.0:1（旧 #e5e7eb 只有 1.24:1，等于看不见），
 // 深底 5.8:1（旧 #e5e7eb 是 14.2:1 的刺眼白线）；单一内联色无法同时满足两套主题，
 // 这是取「白底可见、深底不刺眼」的折中。
@@ -84,7 +85,11 @@ const STYLE = {
   title: 'color:inherit;text-decoration:none',
   price: 'color:inherit;font-weight:600;font-size:12px;white-space:nowrap',
   body: 'color:inherit;opacity:.74;font-size:14px',
-  link: 'color:inherit;opacity:.62;font-size:12px;text-decoration:none',
+  // v3.556：「打开原文」是每条唯一的动作入口，不能按 12px 灰字处理——手机上 12px 又小又难点。
+  // 14px + 600 字重 + opacity .78（白底 11.2:1 / 深底 9.9:1，都远高于 4.5:1），
+  // 显式 line-height:20px + 上下 padding 10px ⇒ 触控高度 40px（不写 line-height 时行高随
+  // 客户端浮动，40px 就不可保证）。右对齐由 renderItem 的 text-align:right 容器负责。
+  link: 'color:inherit;opacity:.78;font-size:14px;font-weight:600;display:inline-block;line-height:20px;padding:10px 0;text-decoration:none',
   notice: 'color:inherit;font-weight:600;font-size:12px',
   rule: 'border:none;border-top:1px solid #949494;margin:12px 0'
 }
@@ -104,6 +109,31 @@ const pad2 = n => String(n).padStart(2, '0')
 function shanghaiDate (date = new Date()) {
   const t = new Date(date.getTime() + TZ_OFFSET_MS)
   return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`
+}
+
+// 毫秒时刻 → 上海时区的「点」{ date: YYYY-MM-DD, hm: HH:MM }。
+// 与 shanghaiDate 同口径（固定 UTC+8 偏移，不看宿主 TZ）：攒批页头要按**入库时间**排版，
+// 入库时间是毫秒，而 spanOfRange 拿到的是条目里已算好的 date/hm，两者必须归成同一种点。
+function pointOfMs (ms) {
+  const t = new Date(ms + TZ_OFFSET_MS)
+  return {
+    date: `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`,
+    hm: `${pad2(t.getUTCHours())}:${pad2(t.getUTCMinutes())}`
+  }
+}
+
+// 跨度排版只此一份：同日 `HH:MM – HH:MM`，跨天两侧都带 `YYYY-MM-DD`。
+function spanText (from, to) {
+  return from.date !== to.date
+    ? `${from.date} ${from.hm} – ${to.date} ${to.hm}`
+    : `${from.hm} – ${to.hm}`
+}
+
+// 纯函数：按两个毫秒时刻出跨度文案（攒批页头用入库时间，不会再被源站回填的旧发布时间拉成几天前）。
+// 天数/时区全部由 UTC+8 偏移推导，测试可在 TZ=UTC 下直接断言。
+function spanOfMs (fromMs, toMs) {
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return '—'
+  return spanText(pointOfMs(fromMs), pointOfMs(toMs))
 }
 
 // 解析 YYYY-MM-DD：格式错与「日历上不存在」分开报（审查 N6：2026-02-30 曾报成格式非法）。
@@ -467,6 +497,11 @@ function priceHtml (item) {
 function metaHtml (item) {
   const bits = [item.hm]
   if (item.cat) bits.push(safeText(item.cat))
+  // v3.556：源站回填的旧帖（发布时间比入库早 2 小时以上）在这里补一句「源站标 MM-DD HH:MM」。
+  // 标注由攒批入口按 entry.addedAt 与 digest.ts 算好（sourceStaleAt），日汇总条目没有该字段。
+  if (Number.isFinite(item.sourceStaleAt) && item.sourceStaleAt > 0) {
+    bits.push(`源站标 ${sourceStaleLabel(item.sourceStaleAt)}`)
+  }
   return `<span style="${STYLE.meta}">${bits.join(' · ')}</span>${priceHtml(item)}`
 }
 
@@ -476,11 +511,13 @@ function noteBlock (note) {
 
 // 完整卡片：时间/分类/价格一行 → 加粗可点标题 → 正文 → 原文入口。
 // 任何条数都不降级；正文是参数墙/链接时只换成一句提示，原文入口照旧（审查 B4）。
+// v3.556：原文入口右对齐并撑到 40px 触控高度（样式在 STYLE.link）。这里是块级 div，不再额外
+// 加 <br>——div 自己就换行，多加一个 <br> 会在正文与入口之间空出一行。
 function renderItem (item) {
   const bodyHtml = item.nonProse
     ? `<br><span style="${STYLE.notice}">（正文为链接参数，点「打开原文」查看）</span>`
     : (item.body ? `<br><span style="${STYLE.body}">${safeText(item.body).replace(/\n/g, '<br>')}</span>` : '')
-  const linkRow = item.url ? `<br><a href="${item.url}" style="${STYLE.link}">打开原文 ›</a>` : ''
+  const linkRow = item.url ? `<div style="text-align:right"><a href="${item.url}" style="${STYLE.link}">打开原文 ›</a></div>` : ''
   return `${metaHtml(item)}<br>${titleHtml(item)}${bodyHtml}${linkRow}${noteBlock(item.note)}`
 }
 
@@ -642,11 +679,26 @@ function ensureSingleFits (item, meta, limits, pos, overhead) {
 }
 
 // 区间内的首末时间（items 已按时间升序）。只看首尾：多天 ⇔ 首尾日期不同。
+// 条目的「时刻」优先取 addedAtMs（入库时间，攒批入口注入），否则用 date/hm（源站发布时间，日汇总）。
+// 两种点走同一段 spanText 排版，所以「日汇总」与「攒批」的页头长得一模一样。
+function spanPointOf (item) {
+  const at = item && Number.isFinite(item.addedAtMs) ? item.addedAtMs : 0
+  if (at > 0) return pointOfMs(at)
+  return { date: String(item.date === null || item.date === undefined ? '' : item.date), hm: String(item.hm === null || item.hm === undefined ? '' : item.hm) }
+}
+
 function spanOfRange (first, last) {
   if (!first || !last) return '—'
-  return first.date !== last.date
-    ? `${first.date} ${first.hm} – ${last.date} ${last.hm}`
-    : `${first.hm} – ${last.hm}`
+  return spanText(spanPointOf(first), spanPointOf(last))
+}
+
+// 「源站标 MM-DD HH:MM」：源站会把旧内容重贴并保留原发布时间，入库时间比它晚 2 小时以上时，
+// 元信息行补这一句，让用户看懂这行时间是源站给的旧时间、不是刚入库的新线报。
+// 不带年份（省字节；跨年旧帖靠正文/标题已能看出），非法时刻写 — 而不是 NaN。
+function sourceStaleLabel (ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return '—'
+  const p = pointOfMs(ms)
+  return `${p.date.slice(5)} ${p.hm}`
 }
 
 // 贪心装箱：按顺序把整条塞进当前消息，塞不下就收口开下一条（不重排、不拆条）。
@@ -1421,6 +1473,8 @@ module.exports = {
   verifyPack,
   spanOf,
   spanOfRange,
+  spanOfMs,
+  sourceStaleLabel,
   previewLines,
   resolveSendInterval,
   parseArgs,

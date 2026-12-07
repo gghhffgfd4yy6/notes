@@ -1504,6 +1504,94 @@ checkAsync('N9：fetchLast 中间页为空但还有后续页 → 重试该页，
   assert.ok(res.fetchedPages >= 3)
 })
 
+// ==================== 6. v3.556：入库时间跨度 / 旧帖标注 / 原文入口可点性 ====================
+// 攒批页头改用「入库时间」（entries.addedAt）后，跨度排版必须与日汇总同款：同日只有 HH:MM，
+// 跨天两侧都带 YYYY-MM-DD。spanOfMs 是纯函数：只吃两个毫秒时刻，不看宿主 TZ。
+const SH = (y, mo, d, h, mi) => Date.UTC(y, mo - 1, d, h - 8, mi)
+
+check('v3.556-1 spanOfMs：同日 → HH:MM – HH:MM；跨天/跨月 → 两侧都带日期（上海时区，宿主 TZ 无关）', () => {
+  assert.strictEqual(Digest.spanOfMs(SH(2026, 12, 7, 9, 5), SH(2026, 12, 7, 9, 25)), '09:05 – 09:25')
+  assert.strictEqual(Digest.spanOfMs(SH(2026, 12, 7, 23, 59), SH(2026, 12, 8, 0, 1)), '2026-12-07 23:59 – 2026-12-08 00:01')
+  assert.strictEqual(Digest.spanOfMs(SH(2026, 12, 31, 23, 58), SH(2027, 1, 1, 0, 2)), '2026-12-31 23:58 – 2027-01-01 00:02')
+  // 同一分钟也是合法跨度：攒批的一批条目常常同一分钟入库。
+  assert.strictEqual(Digest.spanOfMs(SH(2026, 12, 7, 9, 0), SH(2026, 12, 7, 9, 0)), '09:00 – 09:00')
+})
+
+check('v3.556-2 spanOfMs：缺时刻/非有限数 → —（不得渲染成 NaN 或半截区间）', () => {
+  const cases = [[NaN, SH(2026, 12, 7, 9, 0)], [SH(2026, 12, 7, 9, 0), undefined], [null, null], [Infinity, 1], ['', 0]]
+  for (const [from, to] of cases) {
+    assert.strictEqual(Digest.spanOfMs(from, to), '—', `${String(from)}/${String(to)} 必须写 —`)
+  }
+})
+
+check('v3.556-3 spanOf 与 spanOfMs 同口径：条目带 addedAtMs 时按入库时间排版', () => {
+  const a = norm({ id: 1, shijianchuo: Math.floor(SH(2026, 12, 3, 19, 40) / 1000) })
+  const b = norm({ id: 2, shijianchuo: Math.floor(SH(2026, 12, 3, 19, 45) / 1000) })
+  assert.strictEqual(Digest.spanOf([a, b]), '19:40 – 19:45', '不带入库时间时仍是源站时间（日汇总口径不变）')
+  const withAdded = [
+    { ...a, addedAtMs: SH(2026, 12, 7, 9, 0) },
+    { ...b, addedAtMs: SH(2026, 12, 7, 9, 10) }
+  ]
+  assert.strictEqual(Digest.spanOf(withAdded), '09:00 – 09:10')
+  assert.strictEqual(Digest.spanOf(withAdded), Digest.spanOfMs(SH(2026, 12, 7, 9, 0), SH(2026, 12, 7, 9, 10)), '同段排版只能有一份实现')
+})
+
+check('v3.556-4 旧帖标注：元信息行追加「· 源站标 MM-DD HH:MM」，没有该字段时一个字都不多', () => {
+  const plain = Digest.renderItem(norm({}))
+  assert.ok(!plain.includes('源站标'), plain)
+  const staleAt = SH(2026, 12, 3, 19, 40)
+  assert.strictEqual(Digest.sourceStaleLabel(staleAt), '12-03 19:40')
+  assert.strictEqual(Digest.sourceStaleLabel(NaN), '—')
+  const html = Digest.renderItem({ ...norm({ title: '核桃早餐奶 包邮' }), sourceStaleAt: staleAt })
+  assert.ok(html.includes('23:58 · 酷安 · 源站标 12-03 19:40'), html)
+  assert.ok(html.indexOf('源站标') < html.indexOf('<br>'), `标注必须留在元信息行内：${html}`)
+  assert.ok(html.includes('¥9.9'), '标注不得挤掉价格')
+  assert.ok(html.indexOf('源站标') < html.indexOf('¥9.9'), `价格仍排在标注之后：${html}`)
+})
+
+check('v3.556-5 「打开原文」可点性：≥14px / 600 字重 / 右对齐 / 触控高度 ≥40px / 深浅底 ≥4.5:1', () => {
+  const style = Digest.STYLE.link
+  const size = /font-size:(\d+)px/.exec(style)
+  assert.ok(size && Number(size[1]) >= 14, `字号必须 ≥14px：${style}`)
+  assert.ok(/font-weight:600/.test(style), `字重必须 600：${style}`)
+  assert.ok(/color:inherit/.test(style), `颜色必须继承主题（否则深/浅底只有一个能用）：${style}`)
+  assert.ok(!/#[0-9a-f]{6}/i.test(style), `不得用固定色：${style}`)
+  assert.ok(/display:inline-block/.test(style), `必须 inline-block 才吃得到内边距：${style}`)
+  const lh = /line-height:(\d+)px/.exec(style)
+  const pad = /padding:(\d+)px/.exec(style)
+  assert.ok(lh && pad, `必须显式 line-height + padding（否则触控高度随客户端行高浮动，40px 不可保证）：${style}`)
+  const height = Number(lh[1]) + Number(pad[1]) * 2
+  assert.ok(height >= 40, `触控高度 ${height}px < 40px：${style}`)
+  // 对比度：与 B5 同算法——opacity 复合到白底黑字 / 深底白字，两套都 ≥4.5:1。
+  const lum = (hex) => {
+    const h = hex.replace('#', '')
+    const rgb = [0, 2, 4].map((i) => Number.parseInt(h.slice(i, i + 2), 16) / 255)
+    const lin = rgb.map((c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)))
+    return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
+  }
+  const ratio = (a, b) => {
+    const la = lum(a); const lb = lum(b)
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+  }
+  const composite = (fg, bg, alpha) => {
+    const f = fg.replace('#', ''); const b = bg.replace('#', '')
+    const out = [0, 2, 4].map((i) => Math.round(alpha * Number.parseInt(f.slice(i, i + 2), 16) + (1 - alpha) * Number.parseInt(b.slice(i, i + 2), 16)))
+    return '#' + out.map((x) => x.toString(16).padStart(2, '0')).join('')
+  }
+  const alpha = Number(/opacity:([\d.]+)/.exec(style)[1])
+  const light = ratio(composite('#000000', '#ffffff', alpha), '#ffffff')
+  const dark = ratio(composite('#ffffff', '#191919', alpha), '#191919')
+  assert.ok(light >= 4.5, `白底对比 ${light.toFixed(2)} < 4.5`)
+  assert.ok(dark >= 4.5, `深底对比 ${dark.toFixed(2)} < 4.5`)
+  // 结构：唯一入口包在右对齐容器里，且样式只认 STYLE.link（日汇总与攒批共用同一份渲染）。
+  const html = Digest.renderItem(norm({}))
+  const m = /<div style="text-align:right"><a href="https:\/\/new\.ixbk\.net\/kuan\/1001\.html" style="([^"]+)">打开原文 ›<\/a><\/div>/.exec(html)
+  assert.ok(m, `原文入口必须包在 text-align:right 的容器里：${html}`)
+  assert.strictEqual(m[1], style, '入口样式必须直接用 STYLE.link')
+  assert.ok(html.trimEnd().endsWith('</div>'), `原文入口是本条最后一段：${html}`)
+  assert.strictEqual((html.match(/打开原文 ›/g) || []).length, 1, '一条只许一个入口')
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {

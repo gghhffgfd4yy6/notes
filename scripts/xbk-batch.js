@@ -211,18 +211,51 @@ function quietSnapshotOf (entries, nowMs) {
 }
 
 // ── 需求⑦：合集渲染（复用 xbk-digest，排版/分条逐字一致）───────────────────────
+// v3.556：源站会把旧内容重贴并保留原发布时间，若页头用源站时间，「今天这一批」会被写成
+// 「12-03 19:40 – 今天 09:10」。所以页头跨度按**入库时间**（entry.addedAt），旧帖只在元信息行
+// 单独标注「源站标 MM-DD HH:MM」。2 小时是判定「回填」的阈值：正常抓取延迟是分钟级。
+const STALE_SOURCE_MS = 2 * 3600 * 1000
+
+function addedAtOf (entry) {
+  const at = entry && Number.isFinite(entry.addedAt) ? entry.addedAt : 0
+  return at > 0 ? at : 0
+}
+
+// 渲染用副本：带上 addedAtMs（页头/分条跨度）与 sourceStaleAt（旧帖标注）。
+// **不改原对象**——entries 来自状态文件，渲染必须是只读的（否则 --preview 会把标注写进 state）。
+// clock=false（旧状态/新旧混装）时只算标注、不给 addedAtMs：页头跨度必须整批同一个钟。
+function decorateEntry (digest, addedAt, clock) {
+  if (!(addedAt > 0)) return digest
+  const out = { ...digest }
+  if (clock) out.addedAtMs = addedAt
+  const srcMs = Number.isFinite(digest.ts) && digest.ts > 0 ? digest.ts * 1000 : 0
+  if (srcMs > 0 && addedAt - srcMs >= STALE_SOURCE_MS) out.sourceStaleAt = srcMs
+  return out
+}
+
 function renderBatch (entries, { now = Date.now(), baseUrl = '', snapshot = null } = {}) {
   // 条目可能来自旧状态（只有原始 item）：一律再规范化一次，幂等。
-  const digests = entries.map((entry) => {
-    if (entry && entry.digest && typeof entry.digest === 'object') return entry.digest
-    const digest = Digest.normalizeItem(entry, baseUrl)
-    return digest
+  const prepared = entries.map((entry) => {
+    const digest = entry && entry.digest && typeof entry.digest === 'object'
+      ? entry.digest
+      : Digest.normalizeItem(entry, baseUrl)
+    return digest ? { digest, addedAt: addedAtOf(entry) } : null
   }).filter(Boolean)
+  // 页头跨度：只有**每条**都读得到入库时间才按入库时间算；旧状态（缺 addedAt）或新旧混装时
+  // 整批回退到源站时间——半新半旧的页头比一个旧口径更难看懂。
+  const clock = prepared.length > 0 && prepared.every((p) => p.addedAt > 0)
+  const digests = prepared.map((p) => decorateEntry(p.digest, p.addedAt, clock))
   const items = Digest.sortItems(Digest.dedupeItems(digests))
   const label = Digest.shanghaiDate(new Date(now))
   const prefix = snapshot && snapshot.prefix ? snapshot.prefix : '线报快照'
   const title = snapshot ? `${prefix} · ${snapshot.label} · ${items.length} 条` : `线报汇总 · ${label}`
-  const meta = { title, label, total: items.length, span: Digest.spanOf(items) }
+  const span = clock
+    ? Digest.spanOfMs(
+      Math.min(...digests.map((d) => d.addedAtMs)),
+      Math.max(...digests.map((d) => d.addedAtMs))
+    )
+    : Digest.spanOf(items)
+  const meta = { title, label, total: items.length, span }
   if (snapshot) meta.snapshot = { label: snapshot.label }
   const packed = Digest.packChunks(items, meta, {})
   const titleOf = (index) => packed.count > 1 ? `${meta.title}（${index}/${packed.count}）` : meta.title

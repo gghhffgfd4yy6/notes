@@ -3330,6 +3330,102 @@ checkAsync('⑯-2b 进程级：另一个进程入队的条目，独立 --watch �
   }
 })
 
+// ---------------- ⑰ v3.556：页头按入库时间 / 旧帖标注 ----------------
+// 源站会把旧内容重贴并保留原发布时间（12-03 19:40），入库却是今天：页头必须用入库时间，
+// 旧帖只在元信息行单独标注「源站标 MM-DD HH:MM」，不能把页头拉成几天前、也不能让旧帖看着像新线报。
+function rawAt (id, { date = '2026-12-03', hm = '19:40', ...over } = {}) {
+  const [y, mo, d] = date.split('-').map(Number)
+  const [h, mi] = hm.split(':').map(Number)
+  return mkRaw(id, {
+    datetime: date,
+    shorttime: hm,
+    shijianchuo: Math.floor(Date.UTC(y, mo - 1, d, h - 8, mi) / 1000),
+    ...over
+  })
+}
+
+check('⑰-1 页头跨度按入库时间（同日）：源站回填的旧时间不再把页头拉成 12-03', () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T0900
+    const { runtime } = mkRuntime(dir, { now: () => NOW })
+    runtime.enqueue([rawAt(41)], { baseUrl: BASE })
+    NOW = T0910
+    runtime.enqueue([rawAt(42)], { baseUrl: BASE })
+    const html = Batch.renderBatch(runtime.readState().state.items, { now: NOW }).chunks[0].html
+    assert.ok(html.includes('09:00 – 09:10'), `页头必须是入库时间跨度：${html}`)
+    assert.ok(!html.includes('19:40 – 19:40'), `页头不得再用源站时间：${html}`)
+    assert.ok(html.includes('· 源站标 12-03 19:40'), `旧帖必须在元信息行标注源站时间：${html}`)
+  } finally { cleanup(dir) }
+})
+
+check('⑰-2 页头跨度按入库时间（跨天）：两侧都带日期，跨午夜不断链', () => {
+  const dir = tmpDir()
+  try {
+    let NOW = Date.UTC(2026, 11, 7, 15, 59) // 12-07 23:59 CST
+    const { runtime } = mkRuntime(dir, { now: () => NOW })
+    runtime.enqueue([mkRaw(43)], { baseUrl: BASE })
+    NOW = Date.UTC(2026, 11, 7, 16, 2) // 12-08 00:02 CST
+    runtime.enqueue([mkRaw(44)], { baseUrl: BASE })
+    const html = Batch.renderBatch(runtime.readState().state.items, { now: NOW }).chunks[0].html
+    assert.ok(html.includes('2026-12-07 23:59 – 2026-12-08 00:02'), `跨天页头必须带两侧日期：${html}`)
+  } finally { cleanup(dir) }
+})
+
+check('⑰-3 旧状态缺 addedAt → 整批回退源站时间（行为不变，不出现半新半旧页头）', () => {
+  const raws = [rawAt(51), rawAt(52, { hm: '20:05' })]
+  const rendered = Batch.renderBatch(raws, { now: T0900 })
+  const html = rendered.chunks[0].html
+  assert.ok(html.includes('19:40 – 20:05'), `旧状态必须按源站时间：${html}`)
+  assert.ok(!html.includes('源站标'), '没有入库时间就无从判断新旧，不得凭空标注')
+  // 混合（一条有入库时间、一条没有）同样整批回退：页头里不能一半入库时间、一半源站时间。
+  const mixed = [
+    { key: '51', addedAt: T0900, digest: Digest.normalizeItem(rawAt(51), BASE) },
+    { key: '52', digest: Digest.normalizeItem(rawAt(52, { hm: '20:05' }), BASE) }
+  ]
+  const mixedHtml = Batch.renderBatch(mixed, { now: T0900 }).chunks[0].html
+  assert.ok(mixedHtml.includes('19:40 – 20:05'), `混合状态也必须整批回退：${mixedHtml}`)
+})
+
+check('⑰-4 旧帖标注阈值：早 2 小时以上才标（早 1:59:59 不标、整 2 小时标）', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900 })
+    const justUnder = mkRaw(61, { shijianchuo: Math.floor(T0900 / 1000) - 7200 + 1 })
+    const exact = mkRaw(62, { shijianchuo: Math.floor(T0900 / 1000) - 7200 })
+    runtime.enqueue([justUnder, exact], { baseUrl: BASE })
+    const html = Batch.renderBatch(runtime.readState().state.items, { now: T0900 }).chunks[0].html
+    assert.strictEqual((html.match(/源站标/g) || []).length, 1, `只有整 2 小时那条该标：${html}`)
+    assert.ok(html.includes('源站标 12-07 07:00'), html)
+    assert.ok(html.includes('09:00'), '未标注那条只显示源站时间本身')
+  } finally { cleanup(dir) }
+})
+
+check('⑰-5 标注与跨度不改变条数：120 条旧帖 Σ 守恒、不超预算、可重复渲染且不回写状态', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900 })
+    const raws = []
+    for (let i = 0; i < 120; i++) {
+      raws.push(rawAt(700 + i, { hm: `19:${String(i % 60).padStart(2, '0')}`, content: `旧帖正文 ${i} `.repeat(10) }))
+    }
+    runtime.enqueue(raws, { baseUrl: BASE })
+    const state = runtime.readState().state
+    const first = Batch.renderBatch(state.items, { now: T0900 })
+    const sum = first.chunks.reduce((acc, chunk) => acc + chunk.items.length, 0)
+    assert.strictEqual(sum, 120, 'Σ 条目数必须仍等于 120')
+    for (const chunk of first.chunks) {
+      assert.ok(chunk.bytes <= Digest.PACK_LIMIT, `第 ${chunk.index} 条字节超限 ${chunk.bytes}`)
+      assert.ok(chunk.chars <= Digest.CHAR_LIMIT, `第 ${chunk.index} 条字符超限 ${chunk.chars}`)
+      assert.strictEqual((chunk.html.match(/源站标/g) || []).length, chunk.items.length, '每条旧帖都要标')
+    }
+    const second = Batch.renderBatch(state.items, { now: T0900 })
+    assert.deepStrictEqual(second.chunks.map((c) => c.html), first.chunks.map((c) => c.html), '同一状态重复渲染必须逐字一致')
+    assert.ok(state.items.every((e) => e.digest && e.digest.sourceStaleAt === undefined), '标注不得回写状态对象')
+    assert.ok(state.items.every((e) => e.digest && e.digest.addedAtMs === undefined), '入库时间不得回写状态对象')
+  } finally { cleanup(dir) }
+})
+
 // ==================== 汇总 ====================
 ;(async () => {
   for (const c of asyncCases) {
