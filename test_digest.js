@@ -1100,6 +1100,31 @@ check('B1：标题已含相同金额（含小数归一口径）时不再重复�
   }
 })
 
+// 「价格是否被 <br> 挤到新行」的判据：逐个 <br> 往下看首个可见 token。
+// 不用 /<br>\s*<span[^>]*>\s*·?\s*¥/（相邻可空量词，S8786 判超线性；只认形态不看字符集不重叠）。
+function priceStartsNewLine (html) {
+  const isBlank = (ch) => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r'
+  let at = html.indexOf('<br>')
+  while (at >= 0) {
+    let i = at + 4
+    while (i < html.length && isBlank(html[i])) i += 1
+    if (html.startsWith('<span', i)) {
+      const gt = html.indexOf('>', i)
+      if (gt > i) {
+        i = gt + 1
+        while (i < html.length && isBlank(html[i])) i += 1
+      }
+    }
+    if (html[i] === '·') {
+      i += 1
+      while (i < html.length && isBlank(html[i])) i += 1
+    }
+    if (html[i] === '¥') return true
+    at = html.indexOf('<br>', at + 4)
+  }
+  return false
+}
+
 check('B1-3a：价格并入元信息行，3 行长标题下不出现孤行，且整条只出现一次', () => {
   const html = Digest.renderItem(norm({
     title: '维达抽纸 3层 加厚 家庭装 整箱 24 包 便携装 随机发货',
@@ -1109,7 +1134,10 @@ check('B1-3a：价格并入元信息行，3 行长标题下不出现孤行，且
   const priceAt = html.indexOf('¥16.9')
   assert.ok(priceAt > 0, `价格必须显示：${html}`)
   assert.ok(priceAt < html.indexOf('<br>'), `价格必须并进元信息行，不得单独成行：${html}`)
-  assert.ok(!/<br>\s*<span[^>]*>\s*·?\s*¥/.test(html), '价格前不得有 <br> 制造孤行')
+  assert.ok(!priceStartsNewLine(html), '价格前不得有 <br> 制造孤行')
+  // 判据自身的正向对照：真出现 `<br>` + span + `¥` 时必须命中（否则上面的断言恒真）。
+  assert.ok(priceStartsNewLine('<b>x</b><br><span style="x">  ¥16.9</span>'), 'priceStartsNewLine 必须能识别孤行')
+  assert.ok(priceStartsNewLine('<b>x</b><br> · ¥16.9'), 'priceStartsNewLine 必须能识别「· ¥」形态')
   assert.ok(html.includes('color:inherit;font-weight:600;font-size:12px;white-space:nowrap'), `价格用继承色 + 字重 + 与元信息一致的 12px：${html}`)
   // 小项：价格字号必须与元信息同档（文档写 12px；旧样式不写 font-size ⇒ 继承 16px）。
   assert.ok(/font-size:12px/.test(Digest.STYLE.price), `价格字号必须 12px：${Digest.STYLE.price}`)
@@ -1276,7 +1304,7 @@ check('B4-3d：英文技术句（含 =&?）按正文渲染；纯参数串/纯 to
 check('B5：正文/元信息在深底 #191919 与白底都 ≥4.5:1；分隔线白底 ≥3:1 且深底不再 14.2:1', () => {
   const lum = (hex) => {
     const h = hex.replace('#', '')
-    const rgb = [0, 2, 4].map((i) => parseInt(h.slice(i, i + 2), 16) / 255)
+    const rgb = [0, 2, 4].map((i) => Number.parseInt(h.slice(i, i + 2), 16) / 255)
     const lin = rgb.map((c) => (c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)))
     return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2]
   }
@@ -1288,7 +1316,7 @@ check('B5：正文/元信息在深底 #191919 与白底都 ≥4.5:1；分隔线�
   const composite = (fg, bg, alpha) => {
     const f = fg.replace('#', '')
     const b = bg.replace('#', '')
-    const out = [0, 2, 4].map((i) => Math.round(alpha * parseInt(f.slice(i, i + 2), 16) + (1 - alpha) * parseInt(b.slice(i, i + 2), 16)))
+    const out = [0, 2, 4].map((i) => Math.round(alpha * Number.parseInt(f.slice(i, i + 2), 16) + (1 - alpha) * Number.parseInt(b.slice(i, i + 2), 16)))
     return '#' + out.map((x) => x.toString(16).padStart(2, '0')).join('')
   }
   for (const key of ['meta', 'body', 'link']) {
@@ -1477,6 +1505,7 @@ checkAsync('N9：fetchLast 中间页为空但还有后续页 → 重试该页，
 })
 
 // ==================== 汇总 ====================
+// 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {
   for (const c of asyncCases) {
     try {
@@ -1490,4 +1519,7 @@ checkAsync('N9：fetchLast 中间页为空但还有后续页 → 重试该页，
   console.log(`\n=== 结果：${passed} 通过 / ${failed} 失败 ===`)
   for (const f of failures) console.log(`  ❌ ${f}`)
   process.exit(failed > 0 ? 1 : 0)
-})()
+})().catch((err) => {
+  console.error(`异步用例汇总失败：${(err && err.stack) || err}`)
+  process.exit(1)
+})
