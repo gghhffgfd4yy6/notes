@@ -822,7 +822,10 @@ function createRuntime (deps = {}) {
       const state = read.state
       // 快轮询镜像同步：入队是本进程唯一的新条目来源，这里同步后 100ms tick 才能看到它。
       syncMirror(state, effectiveConfig(state).config)
-      const outcome = fn(state, now()) || {}
+      // CodeQL js/useless-expression：`fn(...) || {}` 被读成「调用结果恒为真」。
+      // 这里要防的是 fn 返回 undefined/null（调用方漏 return），显式判对象形状，语义更直白。
+      const rawOutcome = fn(state, now())
+      const outcome = (rawOutcome && typeof rawOutcome === 'object') ? rawOutcome : {}
       if (outcome.write === false) return { ok: true, wrote: false, state, status: read.status, result: outcome.result }
       const wrote = writeState(state)
       if (!wrote) return { ok: false, persisted: false, wrote: false, state, status: read.status, result: outcome.result }
