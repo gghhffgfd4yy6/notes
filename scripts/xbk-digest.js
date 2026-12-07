@@ -73,7 +73,7 @@ function charLength (s) {
 // 灰阶一律 color:inherit + opacity：黑字/白字由客户端主题决定，opacity 只是把层级压低，
 // 白底（#fff 上的黑字）与深底（#191919 上的白字）实测复合对比度都 ≥6.1:1（审查 B5）：
 //   meta .62 → 深底 7.39:1 / 白底 6.19:1；body .74 → 深底 9.98:1 / 白底 10.05:1；
-//   link .78（v3.556 提亮做动作入口）→ 深底 9.9:1 / 白底 11.2:1。
+//   link .68（v3.557 动作入口，压到正文 .74 之下）→ 深底 8.6:1 / 白底 7.7:1。
 // 分隔线用固定 #949494：白底 3.0:1（旧 #e5e7eb 只有 1.24:1，等于看不见），
 // 深底 5.8:1（旧 #e5e7eb 是 14.2:1 的刺眼白线）；单一内联色无法同时满足两套主题，
 // 这是取「白底可见、深底不刺眼」的折中。
@@ -82,14 +82,18 @@ function charLength (s) {
 // 靠字重和保留的「¥」符号区分层级；white-space:nowrap 只保证价格自身不拆行。
 const STYLE = {
   meta: 'color:inherit;opacity:.62;font-size:12px',
-  title: 'color:inherit;text-decoration:none',
+  // v3.557：标题字号写死，不再继承客户端正文基准（16px/24px = iOS/微信常用正文口径）。
+  // 不写时标题跟客户端 `line-height:1.5` 走，同一份 HTML 在不同客户端会差 2–4px。
+  title: 'color:inherit;text-decoration:none;font-size:16px;line-height:24px',
   price: 'color:inherit;font-weight:600;font-size:12px;white-space:nowrap',
   body: 'color:inherit;opacity:.74;font-size:14px',
-  // v3.556：「打开原文」是每条唯一的动作入口，不能按 12px 灰字处理——手机上 12px 又小又难点。
-  // 14px + 600 字重 + opacity .78（白底 11.2:1 / 深底 9.9:1，都远高于 4.5:1），
-  // 显式 line-height:20px + 上下 padding 10px ⇒ 触控高度 40px（不写 line-height 时行高随
-  // 客户端浮动，40px 就不可保证）。右对齐由 renderItem 的 text-align:right 容器负责。
-  link: 'color:inherit;opacity:.78;font-size:14px;font-weight:600;display:inline-block;line-height:20px;padding:10px 0;text-decoration:none',
+  // v3.557：「打开原文」是每条唯一的动作入口。v3.556 只改了字号，复核实测可点区域仍只有
+  // 64×16px——微信里 `<a>` 的 line-height/padding 只有显式 inline-block 才吃得到，且上下
+  // 各 10px 的 padding 会把整行撑到 40px、在条目与分隔线之间留出一段空行。
+  // 现方案：line-height 21 + 上下 padding 11 ⇒ 触控高度 43px（≥40px），左侧 16px 把手指
+  // 往正文方向引；再用 margin:-11px 0 抵掉 padding 的排版高度 ⇒ 视觉行高仍是 21px，
+  // 不撑高条目、也不在链接下方留空。opacity .68 略低于正文 .74：动作入口不该比正文更重。
+  link: 'color:inherit;opacity:.68;font-size:14px;font-weight:600;display:inline-block;padding:11px 0 11px 16px;margin:-11px 0;line-height:21px;white-space:nowrap;text-decoration:none',
   notice: 'color:inherit;font-weight:600;font-size:12px',
   rule: 'border:none;border-top:1px solid #949494;margin:12px 0'
 }
@@ -453,7 +457,8 @@ function prettyTitle (raw) {
 
 function titleHtml (item) {
   const display = safeText(prettyTitle(item.title)) || '（无标题）'
-  if (!item.url) return `<b>${display}</b>`
+  // v3.557：有无链接都走同一份 STYLE.title——字号是排版契约，不能「有 href 才 16px」。
+  if (!item.url) return `<b style="${STYLE.title}">${display}</b>`
   return `<a href="${item.url}" style="${STYLE.title}"><b>${display}</b></a>`
 }
 
@@ -511,8 +516,8 @@ function noteBlock (note) {
 
 // 完整卡片：时间/分类/价格一行 → 加粗可点标题 → 正文 → 原文入口。
 // 任何条数都不降级；正文是参数墙/链接时只换成一句提示，原文入口照旧（审查 B4）。
-// v3.556：原文入口右对齐并撑到 40px 触控高度（样式在 STYLE.link）。这里是块级 div，不再额外
-// 加 <br>——div 自己就换行，多加一个 <br> 会在正文与入口之间空出一行。
+// v3.557：原文入口右对齐、热区 43px（样式在 STYLE.link，负 margin 抵掉 padding 的排版高度）。
+// 这里是块级 div，自己换行，所以条目内部不加 <br>；条目后也不加——分隔线的空行在 buildChunkHtml 统一处理。
 function renderItem (item) {
   const bodyHtml = item.nonProse
     ? `<br><span style="${STYLE.notice}">（正文为链接参数，点「打开原文」查看）</span>`
@@ -559,14 +564,18 @@ const JOIN_BYTES = 4 // '<br>'
 const JOIN_CHARS = 4 // '<br>'
 
 function buildChunkHtml (items, meta) {
-  const parts = [chunkHeader(meta)]
+  // v3.557：条目与分隔线之间不再塞 `<br>`——`<hr>` 是块级元素，自己就换行。旧拼接是
+  // `…</div><br><hr><br>…`：条目底部先空一整行（手机上约 40px 空洞），分隔线上下还不对称
+  // （上面 2px、下面 42px）。现在只靠 hr 自身的 margin:12px 分段，上下各约 12px。
+  // 页头/正文/页脚之间的 `<br>` 是行内换行，必须保留。
+  let html = chunkHeader(meta)
   items.forEach((item, i) => {
-    if (i > 0) parts.push(CHUNK_RULE)
-    parts.push(renderItem(item))
+    // 首条之前是行内换行（页头和元信息在同一段流里）；其余条目之前是块级分隔线，不带 <br>。
+    html += (i === 0 ? '<br>' : CHUNK_RULE) + renderItem(item)
   })
   const footer = chunkFooter(meta)
-  if (footer) parts.push(footer)
-  return parts.join('<br>')
+  if (footer) html += '<br>' + footer
+  return html
 }
 
 // 页头+页脚占用的字节/字符（含页头与首条、末条与页脚之间的 <br>）：
@@ -721,10 +730,12 @@ function packLayout (rendered, meta, limits, countGuess) {
     const total = cur.length + 1
     const span = spanOfRange(cur[0].item, entry.item)
     const pair = chunkOverheadPair(meta, index, countGuess, total, span)
+    // v3.557：条目与分隔线之间已无 `<br>`（hr 自己分段），每个追加条目只多一条分隔线；
+    // 估计值必须同步，否则贪心装箱会提前收口（装不满）。
     const bytes = pair.bytes + sumBytes + entry.bytes +
-      cur.length * (2 * JOIN_BYTES + CHUNK_RULE_BYTES)
+      cur.length * CHUNK_RULE_BYTES
     const chars = pair.chars + sumChars + entry.chars +
-      cur.length * (2 * JOIN_CHARS + CHUNK_RULE_CHARS)
+      cur.length * CHUNK_RULE_CHARS
     if (bytes > lim.bytes || chars > lim.chars) {
       layouts.push(cur)
       cur = [entry]

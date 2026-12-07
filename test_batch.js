@@ -3426,6 +3426,26 @@ check('⑰-5 标注与跨度不改变条数：120 条旧帖 Σ 守恒、不超�
   } finally { cleanup(dir) }
 })
 
+check('⑰-6 v3.557 可见面：热区 ≥40px / 条目后无空行 / 标题 16px，且与 xbk-digest 同源', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900 })
+    runtime.enqueue([mkRaw(71), mkRaw(72), mkRaw(73)], { baseUrl: BASE })
+    const html = Batch.renderBatch(runtime.readState().state.items, { now: T0900 }).chunks[0].html
+    // 热区：样式直接用 Digest.STYLE.link（攒批与日汇总共用同一份渲染，改一处两边生效）。
+    assert.ok(html.includes(`style="${Digest.STYLE.link}"`), `原文入口必须用 Digest.STYLE.link：${html}`)
+    assert.ok(/padding:11px 0 11px 16px/.test(Digest.STYLE.link), `触控区必须撑到 ≥40px：${Digest.STYLE.link}`)
+    // 空行：条目与分隔线之间不再多一个 <br>。
+    assert.ok(!html.includes('</div><br><hr'), `条目底部仍多空行：${html}`)
+    assert.strictEqual((html.match(/<\/div><hr /g) || []).length, 2, '3 条之间必须正好 2 条分隔线')
+    // 标题字号：来自同一份 STYLE.title（16px/24px），不随客户端基准浮动。
+    assert.ok(html.includes(`style="${Digest.STYLE.title}"><b>`), `标题必须带 Digest.STYLE.title：${html}`)
+    assert.ok(/font-size:16px;line-height:24px/.test(Digest.STYLE.title), Digest.STYLE.title)
+    // Σ 不因样式变长而丢条目。
+    assert.strictEqual((html.match(/打开原文 ›/g) || []).length, 3)
+  } finally { cleanup(dir) }
+})
+
 // ==================== 汇总 ====================
 ;(async () => {
   for (const c of asyncCases) {

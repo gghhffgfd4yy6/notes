@@ -214,7 +214,7 @@ check('完整卡片：时间/分类/价格同一行灰字 → 加粗可点标题
   const item = norm({ title: '核桃早餐奶 包邮' })
   const html = Digest.renderItem(item)
   assert.ok(html.includes('color:inherit;opacity:.62;font-size:12px">23:58 · 酷安'), html)
-  assert.ok(html.includes('<a href="https://new.ixbk.net/kuan/1001.html" style="color:inherit;text-decoration:none"><b>核桃早餐奶 包邮</b></a>'), html)
+  assert.ok(html.includes(`<a href="https://new.ixbk.net/kuan/1001.html" style="${Digest.STYLE.title}"><b>核桃早餐奶 包邮</b></a>`), html)
   // 价格在元信息行内（标题之前），不再用 <br> 顶到标题下一行（审查 B1 复审 3a）。
   assert.ok(html.includes('color:inherit;font-weight:600;font-size:12px;white-space:nowrap"> · ¥9.9'), html)
   assert.ok(html.indexOf('¥9.9') < html.indexOf('<br>'), `价格必须在元信息行内：${html}`)
@@ -317,7 +317,9 @@ check('分条：贪心装箱尽量满（除最后一条外，再塞下一条必�
     const chunk = packed.chunks[i]
     const next = packed.chunks[i + 1].items[0]
     const withNext = Digest.buildChunkHtml([...chunk.items, next], { ...meta, index: i + 1, count: packed.count })
-    assert.ok(Buffer.byteLength(withNext, 'utf8') > Digest.MAX_CONTENT_BYTES,
+    // 判据是分条预算 PACK_LIMIT（65535 − 512 余量），不是硬上限 65535：装箱按预算收口，
+    // 硬上限永远差 512B，拿它当尺子会在「下一条刚好落在余量里」时误判装得下。
+    assert.ok(Buffer.byteLength(withNext, 'utf8') > Digest.PACK_LIMIT,
       `第 ${i + 1} 条还装得下下一条，贪心没装满`)
   }
 })
@@ -1142,7 +1144,9 @@ check('B1-3a：价格并入元信息行，3 行长标题下不出现孤行，且
   // 小项：价格字号必须与元信息同档（文档写 12px；旧样式不写 font-size ⇒ 继承 16px）。
   assert.ok(/font-size:12px/.test(Digest.STYLE.price), `价格字号必须 12px：${Digest.STYLE.price}`)
   assert.ok(/font-size:12px/.test(Digest.STYLE.meta), `元信息字号必须 12px：${Digest.STYLE.meta}`)
-  assert.ok(!/font-size:16px/.test(html), '整条卡片不得再出现 16px 价格字号')
+  const priceSpan = /<span style="([^"]*)"> · ¥16\.9<\/span>/.exec(html)
+  assert.ok(priceSpan, `价格必须是元信息行里的 span：${html}`)
+  assert.ok(!/font-size:16px/.test(priceSpan[1]), '价格不得用 16px 字号（16px 是标题档）')
   assert.ok(!html.includes('#d9480f'), '不得再用对比度不足的固定橙 #d9480f')
   assert.strictEqual((html.match(/¥16\.9/g) || []).length, 1, '同一金额只许出现一次')
 })
@@ -1549,19 +1553,53 @@ check('v3.556-4 旧帖标注：元信息行追加「· 源站标 MM-DD HH:MM」�
   assert.ok(html.indexOf('源站标') < html.indexOf('¥9.9'), `价格仍排在标注之后：${html}`)
 })
 
-check('v3.556-5 「打开原文」可点性：≥14px / 600 字重 / 右对齐 / 触控高度 ≥40px / 深浅底 ≥4.5:1', () => {
+// v3.557：UI 专项复核打回的三条（热区 / 多余空行 / 标题字号）。
+// 复核口径：v3.556 只是把字号从 12 改到 14，可点区域实测仍只有 64×16px——手机上点不中；
+// 且上下各 10px 的 padding 把原文入口撑成 40px 高，条目与分隔线之间多出一整行空白。
+// 现方案 A：line-height 21 + 上下 padding 11 ⇒ 43px 热区，margin:-11px 0 把排版高度抵回 21px。
+const styleMap = (style) => {
+  const out = {}
+  for (const decl of String(style).split(';')) {
+    const i = decl.indexOf(':')
+    if (i > 0) out[decl.slice(0, i).trim()] = decl.slice(i + 1).trim()
+  }
+  return out
+}
+const pxOf = (value) => {
+  const m = /^(-?[\d.]+)(?:px)?$/.exec(String(value === undefined ? '' : value).trim())
+  return m ? Number(m[1]) : NaN
+}
+const boxOf = (style) => {
+  const map = styleMap(style)
+  const padParts = String(map.padding || '').split(/\s+/).filter(Boolean)
+  const four = padParts.length === 4 ? padParts : (padParts.length === 3 ? [padParts[0], padParts[1], padParts[1], padParts[2]] : [padParts[0], padParts[1], padParts[0], padParts[1]])
+  const [top, right, bottom, left] = four.map(pxOf)
+  // margin 是一~四段简写（`margin:-11px 0` = 上下 -11 / 左右 0），只看上下两段。
+  const marginParts = String(map.margin || '').split(/\s+/).filter(Boolean)
+  const marginTop = pxOf(marginParts[0])
+  const marginBottom = marginParts.length >= 3 ? pxOf(marginParts[2]) : marginTop
+  return { map, top, right, bottom, left, marginTop, marginBottom, lineHeight: pxOf(map['line-height']), fontSize: pxOf(map['font-size']) }
+}
+
+check('v3.557-5 「打开原文」热区 ≥40px：padding 11 + line-height 21 + 负 margin 抵掉排版高度', () => {
   const style = Digest.STYLE.link
-  const size = /font-size:(\d+)px/.exec(style)
-  assert.ok(size && Number(size[1]) >= 14, `字号必须 ≥14px：${style}`)
-  assert.ok(/font-weight:600/.test(style), `字重必须 600：${style}`)
-  assert.ok(/color:inherit/.test(style), `颜色必须继承主题（否则深/浅底只有一个能用）：${style}`)
-  assert.ok(!/#[0-9a-f]{6}/i.test(style), `不得用固定色：${style}`)
+  const box = boxOf(style)
   assert.ok(/display:inline-block/.test(style), `必须 inline-block 才吃得到内边距：${style}`)
-  const lh = /line-height:(\d+)px/.exec(style)
-  const pad = /padding:(\d+)px/.exec(style)
-  assert.ok(lh && pad, `必须显式 line-height + padding（否则触控高度随客户端行高浮动，40px 不可保证）：${style}`)
-  const height = Number(lh[1]) + Number(pad[1]) * 2
-  assert.ok(height >= 40, `触控高度 ${height}px < 40px：${style}`)
+  assert.strictEqual(box.fontSize, 14, `字号必须写死 14px：${style}`)
+  assert.ok(/font-weight:600/.test(style), `字重必须 600：${style}`)
+  assert.ok(/white-space:nowrap/.test(style), `入口整块不许拆行（拆了就点不全）：${style}`)
+  // 热区 = 上下 padding + 行高；只把行高写大（v3.556 的 20+10+10）在微信里点不到 40px。
+  const hit = box.top + box.bottom + box.lineHeight
+  assert.ok(hit >= 40, `可点区域高度 ${hit}px < 40px 触控下限：${style}`)
+  // 排版高度必须被负 margin 抵回行高（否则条目底部又空出一整行）。
+  const layout = box.lineHeight + (box.top + box.marginTop) + (box.bottom + box.marginBottom)
+  assert.strictEqual(layout, box.lineHeight, `margin 必须抵消上下 padding（排版高度 ${layout} ≠ 行高 ${box.lineHeight}）：${style}`)
+  // 横向热区：左侧 16px 内边距让手指落在正文方向上，不再只有文字本身那么宽。
+  assert.ok(box.left >= 16, `左侧内边距 ${box.left}px < 16px，横向热区太小：${style}`)
+  assert.strictEqual(box.right, 0, `右侧不留内边距（右对齐时入口要贴右边缘）：${style}`)
+  // 层级：动作入口比正文（.74）更轻，不能反过来压过正文。
+  const alpha = Number(styleMap(style).opacity)
+  assert.ok(Number.isFinite(alpha) && alpha < 0.74, `入口 opacity ${alpha} 必须低于正文 .74：${style}`)
   // 对比度：与 B5 同算法——opacity 复合到白底黑字 / 深底白字，两套都 ≥4.5:1。
   const lum = (hex) => {
     const h = hex.replace('#', '')
@@ -1573,12 +1611,11 @@ check('v3.556-5 「打开原文」可点性：≥14px / 600 字重 / 右对齐 /
     const la = lum(a); const lb = lum(b)
     return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
   }
-  const composite = (fg, bg, alpha) => {
+  const composite = (fg, bg, a) => {
     const f = fg.replace('#', ''); const b = bg.replace('#', '')
-    const out = [0, 2, 4].map((i) => Math.round(alpha * Number.parseInt(f.slice(i, i + 2), 16) + (1 - alpha) * Number.parseInt(b.slice(i, i + 2), 16)))
+    const out = [0, 2, 4].map((i) => Math.round(a * Number.parseInt(f.slice(i, i + 2), 16) + (1 - a) * Number.parseInt(b.slice(i, i + 2), 16)))
     return '#' + out.map((x) => x.toString(16).padStart(2, '0')).join('')
   }
-  const alpha = Number(/opacity:([\d.]+)/.exec(style)[1])
   const light = ratio(composite('#000000', '#ffffff', alpha), '#ffffff')
   const dark = ratio(composite('#ffffff', '#191919', alpha), '#191919')
   assert.ok(light >= 4.5, `白底对比 ${light.toFixed(2)} < 4.5`)
@@ -1590,6 +1627,50 @@ check('v3.556-5 「打开原文」可点性：≥14px / 600 字重 / 右对齐 /
   assert.strictEqual(m[1], style, '入口样式必须直接用 STYLE.link')
   assert.ok(html.trimEnd().endsWith('</div>'), `原文入口是本条最后一段：${html}`)
   assert.strictEqual((html.match(/打开原文 ›/g) || []).length, 1, '一条只许一个入口')
+})
+
+check('v3.557-6 条目与分隔线之间不留空行：拼接后没有 `</div><br><hr`，分隔线数量照旧', () => {
+  const items = [norm({ id: 1 }), norm({ id: 2 }), norm({ id: 3 })]
+  const html = Digest.buildChunkHtml(items, { ...metaOf(items), index: 1, count: 1 })
+  assert.ok(!html.includes('</div><br><hr'), `条目底部仍多一个 <br>（<hr> 本身是块级元素）：${html}`)
+  assert.ok(html.includes('</div><hr style="border:none;border-top:1px solid #949494;margin:12px 0">'), `入口与分隔线必须紧邻：${html}`)
+  assert.strictEqual((html.match(/<hr /g) || []).length, 2, '3 条之间仍要有 2 条分隔线')
+  assert.strictEqual((html.match(/<\/div><br><hr/g) || []).length, 0)
+  // 只削「条目→分隔线」这一处：页头与首条之间仍是正常换行（不能把必要 <br> 一起清掉）。
+  assert.ok(/^<b>[^<]*<\/b><br>/.test(html), `页头与首条之间必须保留 <br>：${html}`)
+})
+
+check('v3.557-7 标题字号写死 16px/24px：有链接无链接都走同一份 STYLE.title', () => {
+  const title = styleMap(Digest.STYLE.title)
+  assert.strictEqual(pxOf(title['font-size']), 16, `标题字号必须写死 16px：${Digest.STYLE.title}`)
+  assert.strictEqual(pxOf(title['line-height']), 24, `标题行高必须写死 24px：${Digest.STYLE.title}`)
+  const linked = Digest.renderItem(norm({}))
+  assert.ok(linked.includes(`<a href="https://new.ixbk.net/kuan/1001.html" style="${Digest.STYLE.title}">`), `有链接标题必须带 STYLE.title：${linked}`)
+  const bare = { ...norm({}), url: '' }
+  const plain = Digest.renderItem(bare)
+  assert.ok(plain.includes(`<b style="${Digest.STYLE.title}">`), `无链接标题同样要写死字号（否则跟客户端基准浮动）：${plain}`)
+  assert.strictEqual(plain.includes('<b>'), false, '不得出现不带样式的裸 <b> 标题')
+})
+
+check('v3.557-8 样式变长不丢条目：300 条按整条切分，Σ 条数守恒且每条不超双预算', () => {
+  const items = []
+  for (let i = 0; i < 300; i++) {
+    items.push(norm({ id: 5000 + i, title: `第 ${i} 条标题 好价`, content: `第 ${i} 条正文 `.repeat(12), price: '9.9' }))
+  }
+  const sorted = Digest.sortItems(Digest.dedupeItems(items))
+  const packed = Digest.packChunks(sorted, { title: '线报汇总 · 2026-12-08', label: '2026-12-08', total: sorted.length, span: Digest.spanOf(sorted) })
+  const sum = packed.chunks.reduce((acc, chunk) => acc + chunk.items.length, 0)
+  assert.strictEqual(sum, 300, `Σ 条目数必须守恒：${sum} vs 300`)
+  const seen = new Set()
+  for (const chunk of packed.chunks) {
+    assert.ok(chunk.bytes <= Digest.PACK_LIMIT, `第 ${chunk.index} 条字节超限 ${chunk.bytes}`)
+    assert.ok(chunk.chars <= Digest.CHAR_LIMIT, `第 ${chunk.index} 条字符超限 ${chunk.chars}`)
+    for (const item of chunk.items) {
+      assert.ok(!seen.has(item.key), `条目 ${item.key} 重复`)
+      seen.add(item.key)
+    }
+  }
+  assert.strictEqual(seen.size, 300)
 })
 
 // ==================== 汇总 ====================
