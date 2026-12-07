@@ -473,3 +473,11 @@ exclude_paths:
   # （整个文件所有规则都不再分析），与 CHANGELOG 的自述不符。三个文件回到 Codacy 覆盖之下：
   # 动态 RegExp 告警已由 AST 重写改代码消除，剩余的 pathtraversal 结构性误报按**行级**
   # `// nosemgrep（理由）` 登记在各自代码行上（依据见上方「S0（v3.443 反回归闸工具层；v3.444 …）」块）。
+  # ---- v3.549 线报时段汇总（xbk-digest）----
+  # test_digest.js 是 xbk-digest.js 的端到端/单元套件：12 条 pathtraversal 全部是
+  # mkdtempSync(os.tmpdir(), 'xbk-digest-') 私有目录 + 本文件字面量文件名（console.env /
+  # ok-sender.js / fail-sender.js / 预览 .html / 推送落点 sink），另 1 条 non-literal RegExp 是
+  # 测试自建 RealUtils 的 safeRe 替身（src 来自 xbk_utils 的模块常量正则源）。
+  # 目录/文件名/正则源全为测试常量，无外部输入；真实断言仍由 npm test / CI quality-gate 全量执行。
+  # 同 test_filter_store.js / test_utils.js / test_worker_protocol.js 的「测试夹具整文件登记」口径。
+  - "test_digest.js"

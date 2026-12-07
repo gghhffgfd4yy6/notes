@@ -115,6 +115,8 @@ const explicitTestFiles = [
   'test_test_harness.js',
   'test_tag_validator.js',
   'test_check_version.js',
+  // v3.544：线报时段汇总推送（与 test_suites.js 注册顺序一致，紧随 test_check_version.js）。
+  'test_digest.js',
   'test_app_unit.js',
   // G11：与 test_suites.js 的注册顺序一致 —— 追加在末尾（本套件非 integration/mutationSkip）。
   'test_audit_gate.js',
