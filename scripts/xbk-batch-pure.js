@@ -536,14 +536,18 @@ function earlySlotStatus ({ state, config, nowMs }) {
 function formatTime (ms) {
   if (!Number.isFinite(ms) || ms <= 0) return '—'
   const d = new Date(ms + TZ_OFFSET_MS)
+  if (!Number.isFinite(d.getTime())) return '—'
   const p = (n) => String(n).padStart(2, '0')
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}`
 }
 
 // 整点定时要精确到秒：单独给一个带秒的格式化（「下次预计」在整点模式下用它）。
+// 有限但超出 Date 范围的时刻（如 2^53）仍是 Invalid Date，getter 全为 NaN ⇒ 统一写 —，
+// 不让「NaN-NaN-NaN NaN:NaN:NaN」出现在状态页与快照标签里。
 function formatTimeSec (ms) {
   if (!Number.isFinite(ms) || ms <= 0) return '—'
   const d = new Date(ms + TZ_OFFSET_MS)
+  if (!Number.isFinite(d.getTime())) return '—'
   const p = (n) => String(n).padStart(2, '0')
   return `${d.getUTCFullYear()}-${p(d.getUTCMonth() + 1)}-${p(d.getUTCDate())} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}`
 }
