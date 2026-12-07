@@ -1940,14 +1940,18 @@ checkAsync('⑮ 窗口聚合有自己的快照标题/页头：开窗与每段各
     NOW = T(9, 55)
     await runtime.maybeFlush()
     assert.strictEqual(sent[0].title, '线报快照 · 09:55 开窗 · 3 条', '开窗那条要写明是开窗，不是「共 3 条 · 09:03 – 09:03」')
-    assert.ok(sent[0].html.includes('本段 3 条 · 09:55 开窗'), sent[0].html.slice(0, 300))
+    // v3.558（Sourcery）：页头写**实际**入库跨度（03 条都是 09:54 入队），计划窗口只留在标题里。
+    assert.ok(sent[0].html.includes('本段 3 条 · 09:54 – 09:54'), sent[0].html.slice(0, 300))
 
     NOW = T(9, 56)
     runtime.enqueue([mkRaw(7004)], { baseUrl: BASE })
     NOW = T(9, 57)
     await runtime.maybeFlush()
     assert.strictEqual(sent[1].title, '线报快照 · 09:57–09:59 · 1 条')
-    assert.ok(sent[1].html.includes('本段 1 条 · 09:57–09:59'), sent[1].html.slice(0, 300))
+    assert.ok(sent[1].html.includes('本段 1 条 · 09:56 – 09:56'), sent[1].html.slice(0, 300))
+    // 页头不得再把计划窗口（09:57–09:59）当成实际跨度：这条 09:56 就入队了。
+    const headerLine = sent[1].html.split('</b>')[1] || ''
+    assert.ok(!headerLine.includes('09:57–09:59'), `页头不得写计划窗口：${headerLine.slice(0, 200)}`)
     assert.ok(!/共 1 条 · /.test(sent[1].html), '页头不得再拿条目自身时间拼「共 1 条 · 09:03 – 09:03」')
     assert.ok(!sent[1].title.includes('线报汇总'), '窗口聚合不能和日汇总同名')
 
@@ -3183,7 +3187,8 @@ checkAsync('⑯-5 quiet-end 补发用自己的标签：03:00–03:03 的条目�
     assert.strictEqual(fired.reason, 'quiet-end')
     assert.strictEqual(fired.count, 5)
     assert.strictEqual(sent[0].title, '线报补发 · 夜里 03:00–03:03 · 5 条', sent[0].title)
-    assert.ok(sent[0].html.includes('本段 5 条 · 夜里 03:00–03:03'), sent[0].html.slice(0, 300))
+    // v3.558：页头写**实际**入库跨度（条目 03:00/03:03 入队），「夜里 …」这个人为标签只留在标题里。
+    assert.ok(sent[0].html.includes('本段 5 条 · 03:00 – 03:03'), sent[0].html.slice(0, 300))
     assert.ok(!/06:59|07:01/.test(sent[0].title + sent[0].html), '补发不得贴当前窗口的时段标签')
     // 同一窗口内的下一个点仍是正常的「线报快照」，两种标签不会互相污染。
     NOW = T(7, 1)
@@ -3391,13 +3396,21 @@ check('⑰-4 旧帖标注阈值：早 2 小时以上才标（早 1:59:59 不标�
   const dir = tmpDir()
   try {
     const { runtime } = mkRuntime(dir, { now: () => T0900 })
-    const justUnder = mkRaw(61, { shijianchuo: Math.floor(T0900 / 1000) - 7200 + 1 })
+    // 两条的源站时间要能分辨（07:01 / 07:00），否则「证明未标注那条自己写了时间」等于没证。
+    const justUnder = mkRaw(61, { shijianchuo: Math.floor(T0900 / 1000) - 7200 + 60 })
     const exact = mkRaw(62, { shijianchuo: Math.floor(T0900 / 1000) - 7200 })
     runtime.enqueue([justUnder, exact], { baseUrl: BASE })
     const html = Batch.renderBatch(runtime.readState().state.items, { now: T0900 }).chunks[0].html
     assert.strictEqual((html.match(/源站标/g) || []).length, 1, `只有整 2 小时那条该标：${html}`)
-    assert.ok(html.includes('源站标 12-07 07:00'), html)
-    assert.ok(html.includes('09:00'), '未标注那条只显示源站时间本身')
+    // 断言必须落在条目自己的元信息行：「09:00」也出现在批次页头（09:00 – 09:00）与标题里，
+    // 全串搜索会在元信息行丢字/写错时照样通过（Sourcery 评审：⑰-4 没验到它声称的行为）。
+    const segOf = (id) => html.split(/<hr [^>]*>/).find((seg) => seg.includes(`线报 ${id} 9.9元包邮`))
+    const marked = segOf(62)
+    const unmarked = segOf(61)
+    assert.ok(marked && marked.includes('源站标 12-07 07:00'), `整 2 小时那条要标注：${marked}`)
+    assert.ok(unmarked && unmarked.includes(`<span style="${Digest.STYLE.meta}">07:01 · 酷安</span>`),
+      `未标注那条的元信息行必须原样写源站时间：${unmarked}`)
+    assert.ok(!unmarked.includes('源站标'), `未标注那条不得带标注：${unmarked}`)
   } finally { cleanup(dir) }
 })
 
@@ -3444,6 +3457,35 @@ check('⑰-6 v3.557 可见面：热区 ≥40px / 条目后无空行 / 标题 16p
     // Σ 不因样式变长而丢条目。
     assert.strictEqual((html.match(/打开原文 ›/g) || []).length, 3)
   } finally { cleanup(dir) }
+})
+
+// v3.558（Sourcery）：页头跨度只算**渲染出来的条目**（去重后），被丢掉的重复条目不得拉宽页头。
+check('⑰-7 页头跨度只算留下来的条目：被去重丢掉的重复 key 不得把跨度拉宽', () => {
+  const raw = mkRaw(9001)
+  const kept = { key: '9001', addedAt: T0900, digest: Digest.normalizeItem(raw, BASE) }
+  const dup = {
+    key: '9001',
+    addedAt: T(9, 30),
+    digest: Digest.normalizeItem({ ...raw, title: '线报 9001 重复入库' }, BASE)
+  }
+  const rendered = Batch.renderBatch([kept, dup], { now: T(9, 30) })
+  assert.strictEqual(rendered.count, 1, '同一 key 只渲染一条')
+  const html = rendered.chunks[0].html
+  assert.ok(html.includes('共 1 条 · 09:00 – 09:00'), `页头只能覆盖留下来的那条：${html.slice(0, 300)}`)
+  assert.ok(!html.includes('09:00 – 09:30'), `被丢掉的 09:30 不得算进跨度：${html.slice(0, 300)}`)
+})
+
+// v3.558（Sourcery）：有限但超出 Date 范围的时间戳不得渲染成 NaN（状态页 / 快照标签 / 页头同一口径）。
+check('⑰-8 超范围时间戳：formatTime/formatTimeSec 与页头都写 —，不出 NaN', () => {
+  const huge = Number.MAX_SAFE_INTEGER
+  assert.strictEqual(Batch.formatTime(huge), '—')
+  assert.strictEqual(Batch.formatTimeSec(huge), '—')
+  const html = Batch.renderBatch(
+    [{ key: '91', addedAt: huge, digest: Digest.normalizeItem(mkRaw(91), BASE) }],
+    { now: T0900 }
+  ).chunks[0].html
+  assert.ok(!html.includes('NaN'), `页头不得出现 NaN：${html.slice(0, 300)}`)
+  assert.ok(html.includes('共 1 条 · —'), `超范围入库时间只能写占位符：${html.slice(0, 300)}`)
 })
 
 // ==================== 汇总 ====================

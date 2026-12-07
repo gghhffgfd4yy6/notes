@@ -233,6 +233,21 @@ function decorateEntry (digest, addedAt, clock) {
   return out
 }
 
+// 页头跨度只看**要渲染的条目**（去重之后）的入库时间极值：同一 key 若两次入库时间不同，
+// 被 dedupeItems 丢掉的那条会把页头拉宽到没有任何内容覆盖的时刻。
+// 批量 min/max 用手写循环而不是 `Math.min(...arr)`——条目多时 spread 会打爆调用栈。
+function intakeSpan (items) {
+  let lo = 0
+  let hi = 0
+  for (const item of items) {
+    const at = item && Number.isFinite(item.addedAtMs) ? item.addedAtMs : 0
+    if (!(at > 0)) continue
+    if (lo === 0 || at < lo) lo = at
+    if (at > hi) hi = at
+  }
+  return lo > 0 && hi > 0 ? Digest.spanOfMs(lo, hi) : '—'
+}
+
 function renderBatch (entries, { now = Date.now(), baseUrl = '', snapshot = null } = {}) {
   // 条目可能来自旧状态（只有原始 item）：一律再规范化一次，幂等。
   const prepared = entries.map((entry) => {
@@ -249,12 +264,7 @@ function renderBatch (entries, { now = Date.now(), baseUrl = '', snapshot = null
   const label = Digest.shanghaiDate(new Date(now))
   const prefix = snapshot && snapshot.prefix ? snapshot.prefix : '线报快照'
   const title = snapshot ? `${prefix} · ${snapshot.label} · ${items.length} 条` : `线报汇总 · ${label}`
-  const span = clock
-    ? Digest.spanOfMs(
-      Math.min(...digests.map((d) => d.addedAtMs)),
-      Math.max(...digests.map((d) => d.addedAtMs))
-    )
-    : Digest.spanOf(items)
+  const span = clock ? intakeSpan(items) : Digest.spanOf(items)
   const meta = { title, label, total: items.length, span }
   if (snapshot) meta.snapshot = { label: snapshot.label }
   const packed = Digest.packChunks(items, meta, {})

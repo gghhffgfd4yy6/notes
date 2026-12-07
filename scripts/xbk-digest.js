@@ -118,8 +118,11 @@ function shanghaiDate (date = new Date()) {
 // 毫秒时刻 → 上海时区的「点」{ date: YYYY-MM-DD, hm: HH:MM }。
 // 与 shanghaiDate 同口径（固定 UTC+8 偏移，不看宿主 TZ）：攒批页头要按**入库时间**排版，
 // 入库时间是毫秒，而 spanOfRange 拿到的是条目里已算好的 date/hm，两者必须归成同一种点。
+// 「有限但超出 Date 范围」的时间戳（如 2^53）new Date 仍是 Invalid，UTC getter 全返回 NaN，
+// 硬排版会写出 `NaN-NaN-NaN NaN:NaN`。这类时刻一律返回 null，由 spanText / 调用方回退到占位符。
 function pointOfMs (ms) {
   const t = new Date(ms + TZ_OFFSET_MS)
+  if (!Number.isFinite(t.getTime())) return null
   return {
     date: `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`,
     hm: `${pad2(t.getUTCHours())}:${pad2(t.getUTCMinutes())}`
@@ -127,7 +130,9 @@ function pointOfMs (ms) {
 }
 
 // 跨度排版只此一份：同日 `HH:MM – HH:MM`，跨天两侧都带 `YYYY-MM-DD`。
+// 任一「点」不可解析（缺时刻/超范围）时写 `—`：宁可少信息，不能把 NaN 端上手机。
 function spanText (from, to) {
+  if (!from || !to) return '—'
   return from.date !== to.date
     ? `${from.date} ${from.hm} – ${to.date} ${to.hm}`
     : `${from.hm} – ${to.hm}`
@@ -532,11 +537,14 @@ function chunkHeader (meta) {
   const multi = meta.count > 1
   // v3.553：窗口聚合（snapshot）用「本段 N 条 · 起止」，不再拿条目自己的发布时间拼成一个
   // 看起来像「共 1 条 · 09:03 – 09:03」的假范围（审查可见面 #1）。日汇总/整点保持原样。
+  // v3.558（评审）：起止必须是**实际**跨度（`chunkSpan`/`span`，按入库时间算），不能写
+  // `snapshot.label`——那是计划窗口（如「09:57–09:59」），快照延迟/补发时和内容对不上。
+  // 计划窗口仍留在标题里（「线报快照 · 09:57–09:59 · N 条」），页头只负责「这一段实际是哪几分钟」。
   let local
   if (meta.snapshot) {
     local = multi
-      ? `本条 ${meta.chunkTotal} 条 · 本段共 ${meta.total} 条 · ${safeText(meta.snapshot.label)}`
-      : `本段 ${meta.total} 条 · ${safeText(meta.snapshot.label)}`
+      ? `本条 ${meta.chunkTotal} 条 · 本段共 ${meta.total} 条 · ${safeText(meta.chunkSpan || meta.span)}`
+      : `本段 ${meta.total} 条 · ${safeText(meta.span)}`
   } else {
     local = multi
       ? `本条 ${meta.chunkTotal} 条 · ${safeText(meta.chunkSpan)}`
@@ -696,6 +704,12 @@ function spanPointOf (item) {
   return { date: String(item.date === null || item.date === undefined ? '' : item.date), hm: String(item.hm === null || item.hm === undefined ? '' : item.hm) }
 }
 
+// 端点比较键：两种「点」都归成 `YYYY-MM-DD HH:MM`（页头本来只排到分钟），字典序即时间序。
+function spanKeyOf (item) {
+  const p = spanPointOf(item)
+  return p ? `${p.date} ${p.hm}` : ''
+}
+
 function spanOfRange (first, last) {
   if (!first || !last) return '—'
   return spanText(spanPointOf(first), spanPointOf(last))
@@ -707,6 +721,7 @@ function spanOfRange (first, last) {
 function sourceStaleLabel (ms) {
   if (!Number.isFinite(ms) || ms <= 0) return '—'
   const p = pointOfMs(ms)
+  if (!p) return '—'
   return `${p.date.slice(5)} ${p.hm}`
 }
 
@@ -1211,9 +1226,24 @@ function resolveSendInterval (parsed, env, deps) {
   return /^\d+$/.test(raw) ? Number(raw) : DEFAULT_SEND_INTERVAL_MS
 }
 
+// 整段跨度：取**全部条目**的最小/最大时刻，不能只看首尾两条。
+// sortItems 按源站发布时间排序，页头要的却是入库时间；两种顺序不一致时（旧帖回填、同秒再入队），
+// 首尾两条可能漏掉真正的极值，甚至写出「09:10 – 09:00」这种反向跨度。
 function spanOf (items) {
-  if (items.length === 0) return '—'
-  return spanOfRange(items[0], items[items.length - 1])
+  const list = Array.isArray(items) ? items : []
+  if (list.length === 0) return '—'
+  let lo = null
+  let loKey = ''
+  let hi = null
+  let hiKey = ''
+  for (const item of list) {
+    const key = spanKeyOf(item)
+    if (key === '') continue // 超范围时间戳没有可比时刻，不参与端点（spanText 另行兜 —）
+    if (lo === null || key < loKey) { lo = item; loKey = key }
+    if (hi === null || key > hiKey) { hi = item; hiKey = key }
+  }
+  if (lo === null) return '—'
+  return spanText(spanPointOf(lo), spanPointOf(hi))
 }
 
 function wantsJson (opts) {

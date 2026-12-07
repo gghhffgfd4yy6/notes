@@ -1673,6 +1673,60 @@ check('v3.557-8 样式变长不丢条目：300 条按整条切分，Σ 条数守
   assert.strictEqual(seen.size, 300)
 })
 
+// v3.558：Sourcery 评审三条（跨度端点、超范围时间戳、快照页头口径）。
+check('v3.558-1 spanOf 取全部条目的 min/max：源站顺序与入库顺序不一致时不得漏端点/反向', () => {
+  const t = (h, mi) => Math.floor(SH(2026, 12, 7, h, mi) / 1000)
+  // 条目按源站时间升序（sortItems 的结果），入库时间却与源站顺序相反：
+  // 只看首尾两条会写成「09:10 – 09:00」这种反向跨度，并把真正的 09:00/09:10 端点漏掉。
+  const reversed = [
+    { ...norm({ id: 1, shijianchuo: t(19, 40) }), addedAtMs: SH(2026, 12, 7, 9, 10) },
+    { ...norm({ id: 2, shijianchuo: t(19, 45) }), addedAtMs: SH(2026, 12, 7, 9, 5) },
+    { ...norm({ id: 3, shijianchuo: t(19, 50) }), addedAtMs: SH(2026, 12, 7, 9, 0) }
+  ]
+  assert.strictEqual(Digest.spanOf(reversed), '09:00 – 09:10', '首尾两条会漏掉真正的极值')
+  // 极值落在中间条目上：首条 09:00、末条 09:05，中间才是 09:20。
+  const middle = [
+    { ...norm({ id: 4, shijianchuo: t(19, 40) }), addedAtMs: SH(2026, 12, 7, 9, 0) },
+    { ...norm({ id: 5, shijianchuo: t(19, 45) }), addedAtMs: SH(2026, 12, 7, 9, 20) },
+    { ...norm({ id: 6, shijianchuo: t(19, 50) }), addedAtMs: SH(2026, 12, 7, 9, 5) }
+  ]
+  assert.strictEqual(Digest.spanOf(middle), '09:00 – 09:20')
+})
+
+check('v3.558-2 超出 Date 范围的有限时间戳 → 占位符 —，任何位置都不出现 NaN', () => {
+  const huge = Number.MAX_SAFE_INTEGER
+  assert.strictEqual(Digest.spanOfMs(huge, SH(2026, 12, 7, 9, 0)), '—')
+  assert.strictEqual(Digest.spanOfMs(SH(2026, 12, 7, 9, 0), huge), '—')
+  assert.strictEqual(Digest.sourceStaleLabel(huge), '—')
+  assert.strictEqual(Digest.spanOf([{ ...norm({ id: 11 }), addedAtMs: huge }]), '—')
+  // 坏时刻不参与端点，好条目照常出跨度。
+  assert.strictEqual(
+    Digest.spanOf([{ ...norm({ id: 12 }), addedAtMs: huge }, { ...norm({ id: 13 }), addedAtMs: SH(2026, 12, 7, 9, 0) }]),
+    '09:00 – 09:00'
+  )
+  const html = Digest.renderItem({ ...norm({ id: 14 }), sourceStaleAt: huge })
+  assert.ok(!html.includes('NaN'), `渲染结果不得含 NaN：${html}`)
+  assert.ok(html.includes('源站标 —'), `超范围时刻只能写占位符：${html}`)
+})
+
+check('v3.558-3 快照页头写实际跨度（meta.span/chunkSpan），计划窗口只留在标题里', () => {
+  const items = [norm({ id: 21 }), norm({ id: 22 })]
+  const base = {
+    title: '线报快照 · 09:57–09:59 · 2 条',
+    label: '2026-12-07',
+    total: 2,
+    span: '09:56 – 09:56',
+    snapshot: { label: '09:57–09:59' }
+  }
+  const single = Digest.buildChunkHtml(items, { ...base, index: 1, count: 1, chunkTotal: 2, chunkSpan: base.span })
+  assert.ok(single.includes('本段 2 条 · 09:56 – 09:56'), single.slice(0, 300))
+  assert.ok(!(single.split('</b>')[1] || '').includes('09:57–09:59'), `页头不得再写计划窗口：${single.slice(0, 320)}`)
+  // 多分条：本条写本条的实际跨度，尾部写整批实际跨度。
+  const multi = Digest.buildChunkHtml(items, { ...base, index: 1, count: 2, chunkTotal: 2, chunkSpan: '09:55 – 09:56' })
+  assert.ok(multi.includes('本条 2 条 · 本段共 2 条 · 09:55 – 09:56'), multi.slice(0, 400))
+  assert.ok(multi.includes('共 2 条线报 · 09:56 – 09:56'), multi.slice(0, 400))
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {
