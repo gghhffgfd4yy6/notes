@@ -5,12 +5,13 @@
 // 线报时段汇总推送（xbk-digest）
 // ============================================================
 // 用途：把「今天 / 昨天 / 最近 N 条 / 任意起止日期」已经推送过的线报整理成手机可读的汇总消息
-// （整批塞得进 1 条就 1 条；超过 65,535 字节按整条切分多条）发给 WxPusher。
+// （整批塞得进 1 条就 1 条；超过 WxPusher 的 65,535 字节或 40,000 字符上限按整条切分多条）发给 WxPusher。
 // 数据只来自控制台消息列表接口（`GET /api/messages`，已剔除被过滤条目），不抓源站、不绕过过滤器。
 //
 // 设计口径（与需求文档一一对应，2026-12-07 改）：
-//   1. 一条优先：整批完整渲染能塞进 1 条就发 1 条；超过 65,535 字节按「整条」切分多条，
-//      标题与页尾写「第 k/n 条消息」，不压缩正文、不隐藏原文入口、不省略分类、不丢条目。
+//   1. 一条优先：整批完整渲染能塞进 1 条就发 1 条；超过任一上限（字节 65,535 / 字符 40,000）
+//      按「整条」切分多条，标题与页尾写「第 k/n 条消息」，不压缩正文、不隐藏原文入口、
+//      不省略分类、不丢条目。
 //   2. 每条完整：HH:MM 时间、可点击标题、价格（有则显示）、分类、正文、可见原文链接。
 //   3. 唯一截断：只有「单个条目 + 它所在消息的页头/页尾」自身就超限时，才截断这一条的正文
 //      并注明「正文过长已截断」；没有降级档（正文压缩档 / 紧凑档 / 省略分类档都不存在）。
@@ -35,6 +36,16 @@ const https = require('node:https')
 const MAX_CONTENT_BYTES = 65535
 const PACK_MARGIN_BYTES = 512
 const PACK_LIMIT = MAX_CONTENT_BYTES - PACK_MARGIN_BYTES
+// WxPusher 还限制 content **原文字符数** ≤ 40,000（业务码 1001，不创建任务）：
+// 官方文档 https://wxpusher.zjiecode.com/docs/api-reference.html 与 GitHub 官方仓库都写明
+// 「content 内容，最大长度 40000」。字符数按 UTF-16 码元计（与 Java String.length() 同口径，
+// emoji 以代理对算 2），实测字符/字节比约 0.85（今天 83 条 39,914 字符 / 47,031 字节）——
+// 即 40,000 字符 ≈ 47.2KB，远低于 65,535 字节，只按字节分条会贴线甚至超限被拒。
+// 因此分条同时受两个预算约束，取先到者为界；字符预算留 1,500 字符余量给服务端可能的
+// 实体/换行转换变长（贴 40,000 构造同样会被拒）：
+const MAX_CONTENT_CHARS = 40000
+const PACK_MARGIN_CHARS = 1500
+const CHAR_LIMIT = MAX_CONTENT_CHARS - PACK_MARGIN_CHARS
 const MAX_PAGES = 500 // 控制台列表接口自身的上限（每页 20 条 ⇒ 10,000 条）
 const PAGE_SIZE = 20
 const FETCH_CONCURRENCY = 4
@@ -48,6 +59,13 @@ const DEFAULT_SEND_INTERVAL_MS = 5000
 
 function byteLength (s) {
   return Buffer.byteLength(String(s), 'utf8')
+}
+
+// 「字符数」按 UTF-16 码元（String.length）计：WxPusher 服务端是 Java，String.length() 同为
+// UTF-16 码元；emoji 两边都算 2。不要用 Array.from().length（码点数）——那会少算代理对，
+// 贴着 40,000 构造时仍可能被拒。
+function charLength (s) {
+  return String(s).length
 }
 
 // 手机微信里的层级（全部走内联样式：推送出口实测原样保留 style 属性；<style> 会被
@@ -463,7 +481,9 @@ function chunkFooter (meta) {
 
 const CHUNK_RULE = `<hr style="${STYLE.rule}">`
 const CHUNK_RULE_BYTES = Buffer.byteLength(CHUNK_RULE, 'utf8')
+const CHUNK_RULE_CHARS = charLength(CHUNK_RULE)
 const JOIN_BYTES = 4 // '<br>'
+const JOIN_CHARS = 4 // '<br>'
 
 function buildChunkHtml (items, meta) {
   const parts = [chunkHeader(meta)]
@@ -476,34 +496,69 @@ function buildChunkHtml (items, meta) {
   return parts.join('<br>')
 }
 
-// 页头+页脚占用的字节（含页头与首条、末条与页脚之间的 <br>）：
+// 页头+页脚占用的字节/字符（含页头与首条、末条与页脚之间的 <br>）：
 // 分条预算必须按「该条实际所在消息」的页头/页脚算，不能按 1/1 页头算（审查 A1）。
-function chunkOverhead (meta, index, count, chunkTotal, chunkSpan) {
+function chunkOverheadPair (meta, index, count, chunkTotal, chunkSpan) {
   const m = { ...meta, index, count, chunkTotal, chunkSpan }
+  const header = chunkHeader(m)
   const footer = chunkFooter(m)
-  return byteLength(chunkHeader(m)) + (footer ? 2 * JOIN_BYTES + byteLength(footer) : JOIN_BYTES)
+  return {
+    bytes: byteLength(header) + (footer ? 2 * JOIN_BYTES + byteLength(footer) : JOIN_BYTES),
+    chars: charLength(header) + (footer ? 2 * JOIN_CHARS + charLength(footer) : JOIN_CHARS)
+  }
+}
+
+function chunkOverhead (meta, index, count, chunkTotal, chunkSpan) {
+  return chunkOverheadPair(meta, index, count, chunkTotal, chunkSpan).bytes
+}
+
+function chunkOverheadChars (meta, index, count, chunkTotal, chunkSpan) {
+  return chunkOverheadPair(meta, index, count, chunkTotal, chunkSpan).chars
 }
 
 // 单个条目在**任何**消息里都放得下所需的页头/页脚占用（审查 A 复审必修 1）。
 // 旧实现用 999/999 估最坏页头，恰好把 `index === count` 算成末条，页脚是短的「 · 完」；
 // 而真实非末条页脚是「；后面还有 j 条」，长 11B ⇒ 每条按 999/999 截到 65,027（超预算 4B）。
 // 现在按「本批条目总数」这一真实上界算，并显式取「非末条页脚」与「末条页脚 + 更长序号」的较大者。
-function worstChunkOverhead (meta, maxCount) {
+// 字节与字符各自取最宽形态：两者可能不来自同一个页脚（中文页脚字符少但字节多），
+// 各取最大值对双预算都是保守上界。
+function worstChunkOverheadPair (meta, maxCount) {
   const n = Math.max(1, Math.min(Number(maxCount) || 1, 999999))
   const first = { ...meta, index: 1, count: n, chunkTotal: n, chunkSpan: meta.span }
   const last = { ...first, index: n }
-  const overheadOf = (m) => {
-    const footer = chunkFooter(m)
-    return byteLength(chunkHeader(m)) + (footer ? 2 * JOIN_BYTES + byteLength(footer) : JOIN_BYTES)
+  const a = chunkOverheadPair(first, first.index, first.count, first.chunkTotal, first.chunkSpan)
+  const b = chunkOverheadPair(last, last.index, last.count, last.chunkTotal, last.chunkSpan)
+  return { bytes: Math.max(a.bytes, b.bytes), chars: Math.max(a.chars, b.chars) }
+}
+
+function worstChunkOverhead (meta, maxCount) {
+  return worstChunkOverheadPair(meta, maxCount).bytes
+}
+
+function worstChunkOverheadChars (meta, maxCount) {
+  return worstChunkOverheadPair(meta, maxCount).chars
+}
+
+// 双预算：字节（UTF-8）+ 字符（UTF-16 码元）。第三个参数兼容旧调用（只给一个数字 = 字节上限），
+// 也接受 { bytes, chars }。
+function normalizeLimits (limits) {
+  if (limits && typeof limits === 'object') {
+    return {
+      bytes: Number.isFinite(limits.bytes) ? limits.bytes : PACK_LIMIT,
+      chars: Number.isFinite(limits.chars) ? limits.chars : CHAR_LIMIT
+    }
   }
-  return Math.max(overheadOf(first), overheadOf(last))
+  return { bytes: Number.isFinite(limits) ? limits : PACK_LIMIT, chars: CHAR_LIMIT }
 }
 
 // 「单个条目自身 + 所在消息页头/页脚」就超限时才走的极端分支：先压正文，正文压到 0
 // 仍不行再压标题，两者都注明原因；除此之外任何情况都不截断。
 // pos 是该条实际会落在的消息位置（index/count/chunkSpan）；不传时按 1/1 估算。
 // overhead 显式给出时直接用它做预算（传「任何消息里都够用」的上界＝最保守的截断口径）。
-function ensureSingleFits (item, meta, limit, pos, overhead) {
+// 双预算下「放得下」= 字节 ≤ 剩余字节预算 **且** 字符 ≤ 剩余字符预算；两个判据都随正文
+// 长度单调，二分仍然成立。
+function ensureSingleFits (item, meta, limits, pos, overhead) {
+  const lim = normalizeLimits(limits)
   const m = {
     ...meta,
     index: pos && pos.index ? pos.index : 1,
@@ -511,13 +566,20 @@ function ensureSingleFits (item, meta, limit, pos, overhead) {
     chunkTotal: pos && pos.chunkTotal !== undefined ? pos.chunkTotal : 1,
     chunkSpan: pos && pos.chunkSpan !== undefined ? pos.chunkSpan : (meta.span || '—')
   }
-  const budget = limit - (overhead !== undefined
+  const pair = overhead && typeof overhead === 'object'
     ? overhead
-    : chunkOverhead(m, m.index, m.count, m.chunkTotal, m.chunkSpan))
-  if (byteLength(renderItem(item)) <= budget) return item
+    : {
+        bytes: overhead !== undefined ? overhead : chunkOverhead(m, m.index, m.count, m.chunkTotal, m.chunkSpan),
+        chars: chunkOverheadChars(m, m.index, m.count, m.chunkTotal, m.chunkSpan)
+      }
+  const budget = { bytes: lim.bytes - pair.bytes, chars: lim.chars - pair.chars }
+  const fits = (candidate) => {
+    const html = renderItem(candidate)
+    return byteLength(html) <= budget.bytes && charLength(html) <= budget.chars
+  }
+  if (fits(item)) return item
   const body = String(item.body || '')
-  const bodyFits = (n) => byteLength(
-    renderItem({ ...item, body: truncateChars(body, n), note: '正文过长已截断' })) <= budget
+  const bodyFits = (n) => fits({ ...item, body: truncateChars(body, n), note: '正文过长已截断' })
   if (bodyFits(0)) {
     let lo = 0
     let hi = countChars(body)
@@ -529,10 +591,9 @@ function ensureSingleFits (item, meta, limit, pos, overhead) {
     return { ...item, body: truncateChars(body, best), note: '正文过长已截断' }
   }
   const title = String(item.title || '')
-  const titleFits = (n) => byteLength(
-    renderItem({ ...item, title: truncateChars(title, n), body: '', note: '标题过长已截断' })) <= budget
+  const titleFits = (n) => fits({ ...item, title: truncateChars(title, n), body: '', note: '标题过长已截断' })
   if (!titleFits(1)) {
-    throw new DigestError(`单条内容即使截断标题仍超过上限 ${limit} 字节，无法构造消息`, 4)
+    throw new DigestError(`单条内容即使截断标题仍超过上限（${lim.bytes} 字节 / ${lim.chars} 字符），无法构造消息`, 4)
   }
   let lo = 1
   let hi = countChars(title)
@@ -553,56 +614,79 @@ function spanOfRange (first, last) {
 }
 
 // 贪心装箱：按顺序把整条塞进当前消息，塞不下就收口开下一条（不重排、不拆条）。
-// 每条字节按「当前组真实的条数/时间范围」重算页头页脚，不用固定估计值。
-function packLayout (rendered, meta, limit, countGuess) {
+// 每条字节/字符按「当前组真实的条数/时间范围」重算页头页脚，不用固定估计值。
+// 双预算：字节先超或字符先超都算「塞不下」，取先到者为界。
+function packLayout (rendered, meta, limits, countGuess) {
+  const lim = normalizeLimits(limits)
   const layouts = []
   let cur = []
-  let sum = 0
+  let sumBytes = 0
+  let sumChars = 0
   for (const entry of rendered) {
     if (cur.length === 0) {
       cur = [entry]
-      sum = entry.bytes
+      sumBytes = entry.bytes
+      sumChars = entry.chars
       continue
     }
     const index = layouts.length + 1
     const total = cur.length + 1
     const span = spanOfRange(cur[0].item, entry.item)
-    const bytes = chunkOverhead(meta, index, countGuess, total, span) + sum + entry.bytes +
+    const pair = chunkOverheadPair(meta, index, countGuess, total, span)
+    const bytes = pair.bytes + sumBytes + entry.bytes +
       cur.length * (2 * JOIN_BYTES + CHUNK_RULE_BYTES)
-    if (bytes > limit) {
+    const chars = pair.chars + sumChars + entry.chars +
+      cur.length * (2 * JOIN_CHARS + CHUNK_RULE_CHARS)
+    if (bytes > lim.bytes || chars > lim.chars) {
       layouts.push(cur)
       cur = [entry]
-      sum = entry.bytes
+      sumBytes = entry.bytes
+      sumChars = entry.chars
     } else {
       cur.push(entry)
-      sum += entry.bytes
+      sumBytes += entry.bytes
+      sumChars += entry.chars
     }
   }
   if (cur.length) layouts.push(cur)
   return layouts
 }
 
-function packChunks (items, meta, limit = PACK_LIMIT) {
+function packChunks (items, meta, limits) {
+  const lim = normalizeLimits(limits)
   if (items.length === 0) {
     const m = { ...meta, index: 1, count: 1, chunkTotal: 0, chunkSpan: '—' }
     const html = buildChunkHtml([], m)
-    return { count: 1, chunks: [{ index: 1, count: 1, items: [], html, bytes: byteLength(html) }] }
+    return {
+      count: 1,
+      chunks: [{ index: 1, count: 1, items: [], html, bytes: byteLength(html), chars: charLength(html) }]
+    }
   }
   // 先用「任何消息里都够用」的页头页脚上界截断超大条目：任何一条落到哪条消息里都不会超限。
-  const worstBytes = worstChunkOverhead(meta, items.length)
-  const prepared = items.map((item) => ensureSingleFits(item, meta, limit, null, worstBytes))
-  const rendered = prepared.map((item) => ({ item, bytes: byteLength(renderItem(item)) }))
+  const worst = worstChunkOverheadPair(meta, items.length)
+  const prepared = items.map((item) => ensureSingleFits(item, meta, lim, null, worst))
+  const rendered = prepared.map((item) => {
+    const html = renderItem(item)
+    return { item, bytes: byteLength(html), chars: charLength(html) }
+  })
   const buildChunks = (groups, total) => groups.map((group, i) => {
     const chunkItems = group.map((entry) => entry.item)
     const m = { ...meta, index: i + 1, count: total, chunkTotal: chunkItems.length, chunkSpan: spanOf(chunkItems) }
     const html = buildChunkHtml(chunkItems, m)
-    return { index: i + 1, count: total, items: chunkItems, html, bytes: byteLength(html) }
+    return {
+      index: i + 1,
+      count: total,
+      items: chunkItems,
+      html,
+      bytes: byteLength(html),
+      chars: charLength(html)
+    }
   })
   const solve = () => {
     let guess = 1
     let layout = []
     for (let round = 0; round < 8; round++) {
-      layout = packLayout(rendered, meta, limit, guess)
+      layout = packLayout(rendered, meta, lim, guess)
       if (layout.length === guess) return layout
       guess = layout.length
     }
@@ -614,49 +698,56 @@ function packChunks (items, meta, limit = PACK_LIMIT) {
   // 安全网：**一轮修完所有超限条**，再重排、再复核，直到没有超限（审查 A 复审必修 1）。
   // 旧实现每轮只修 find() 找到的第一个超限条、且硬上限 4 轮：10 条同时贴线时永远修不完，
   // 整批 exit 4、0 条发出。现在每轮遍历全部超限条，轮数上限＝条目数（每条最多修一次即可收敛，
-  // 给 2 倍余量），同一输入不会因为「谁排第一」而失败。
+  // 给 2 倍余量），同一输入不会因为「谁排第一」而失败。双预算下字节或字符任一超限都算 bad。
   const maxRounds = Math.max(8, Math.min(2 * items.length + 4, 128))
   for (let round = 0; round < maxRounds; round++) {
-    const bad = chunks.filter((chunk) => chunk.bytes > limit)
+    const bad = chunks.filter((chunk) => chunk.bytes > lim.bytes || chunk.chars > lim.chars)
     if (bad.length === 0) break
     for (const badChunk of bad) {
       if (badChunk.items.length !== 1) {
-        throw new DigestError(`第 ${badChunk.index}/${badChunk.count} 条为 ${badChunk.bytes} 字节且含 ${badChunk.items.length} 条，` +
+        throw new DigestError(`第 ${badChunk.index}/${badChunk.count} 条为 ${badChunk.bytes} 字节 / ${badChunk.chars} 字符且含 ${badChunk.items.length} 条，` +
           '无法在不拆条的前提下修复', 4)
       }
       const over = badChunk.items[0]
       // 用最保守的口径（任何消息的页头页脚都放得下）截断，重排后落到哪条都不会再超。
-      const fixed = ensureSingleFits(over, meta, limit, null, worstBytes)
+      const fixed = ensureSingleFits(over, meta, lim, null, worst)
       if (fixed === over) {
-        throw new DigestError(`第 ${badChunk.index}/${badChunk.count} 条（条目 ${over.id || over.key || '?'}）为 ${badChunk.bytes} 字节，` +
-          `按最宽页头页脚截断后仍超限 ${limit} 字节`, 4)
+        throw new DigestError(`第 ${badChunk.index}/${badChunk.count} 条（条目 ${over.id || over.key || '?'}）为 ${badChunk.bytes} 字节 / ${badChunk.chars} 字符，` +
+          `按最宽页头页脚截断后仍超限（${lim.bytes} 字节 / ${lim.chars} 字符）`, 4)
       }
       const at = rendered.findIndex((entry) => entry.item === over)
       if (at < 0) throw new DigestError('分条修复时找不到原始条目（内部状态不一致）', 4)
-      rendered[at] = { item: fixed, bytes: byteLength(renderItem(fixed)) }
+      const html = renderItem(fixed)
+      rendered[at] = { item: fixed, bytes: byteLength(html), chars: charLength(html) }
     }
     layout = solve()
     count = layout.length
     chunks = buildChunks(layout, count)
   }
-  verifyPack(chunks, items, limit)
+  verifyPack(chunks, items, lim)
   return { count, chunks }
 }
 
 // 不变量（任何输入都必须成立，违反即 exit 4 而不是静默少发/超发）：
-//   ① 每条消息 ≤ limit（默认 65,023，硬上限 65,535 留 512B 余量）；
+//   ① 每条消息 ≤ limit：字节 ≤ 65,023（硬上限 65,535 留 512B 余量）**且**
+//      字符 ≤ 38,500（WxPusher 硬上限 40,000 留 1,500 字符余量）；
 //   ② Σ 各条条目数 == 选中总数（不丢条目、不重复发）；
 //   ③ 同一条目只出现一次；
 //   ④ 截断只落在「单条自身放不下」的那一条上：被截断的条目必须仍然在消息里且注明原因。
-function verifyPack (chunks, items, limit) {
+function verifyPack (chunks, items, limits) {
+  const lim = normalizeLimits(limits)
   const total = chunks.reduce((sum, chunk) => sum + chunk.items.length, 0)
   if (total !== items.length) {
     throw new DigestError(`分条守恒校验失败：${total} 条 != 选中 ${items.length} 条`, 4)
   }
   const seen = new Set()
   for (const chunk of chunks) {
-    if (chunk.bytes > limit) {
-      throw new DigestError(`分条后第 ${chunk.index}/${chunk.count} 条为 ${chunk.bytes} 字节，超过上限 ${limit}`, 4)
+    const chunkChars = Number.isFinite(chunk.chars) ? chunk.chars : charLength(chunk.html)
+    if (chunk.bytes > lim.bytes) {
+      throw new DigestError(`分条后第 ${chunk.index}/${chunk.count} 条为 ${chunk.bytes} 字节，超过上限 ${lim.bytes}`, 4)
+    }
+    if (chunkChars > lim.chars) {
+      throw new DigestError(`分条后第 ${chunk.index}/${chunk.count} 条为 ${chunkChars} 字符，超过上限 ${lim.chars}`, 4)
     }
     for (const item of chunk.items) {
       const key = item.id || item.key || `${item.title}|${item.ts}`
@@ -699,9 +790,10 @@ const USAGE = `线报时段汇总推送（xbk-digest）
   XBK_DIGEST_SEND_MODULE   推送模块路径（默认 <仓库根>/xbk_sendNotify_slim.js）
   XBK_DIGEST_TIMEOUT_MS    控制台请求超时（默认 ${DEFAULT_TIMEOUT_MS}）
 
-分条：内容完整优先。整批能塞进 1 条就发 1 条；超过 65,535 字节按整条切分，页头与页尾
-      标注「第 k/n 条消息」与本条条数，不压缩正文、不隐藏原文入口、不省略分类、不丢条目（需求 3.1/3.4）。
-      分条预算留 512B 余量；唯一截断是单条自身+所在消息页头页尾超限并注明。
+分条：内容完整优先。整批能塞进 1 条就发 1 条；超过 WxPusher 的 65,535 字节或 40,000 字符
+      上限时按整条切分，页头与页尾标注「第 k/n 条消息」与本条条数，不压缩正文、不隐藏原文入口、
+      不省略分类、不丢条目（需求 3.1/3.4）。分条预算：字节 ≤65,023（留 512B）、字符 ≤38,500
+      （留 1,500 字符），先到者为界；唯一截断是单条自身+所在消息页头页尾超限并注明。
 
 退出码：0 成功/预览 · 2 用法/令牌/日期不存在 · 3 控制台或抓取不完整 · 4 单条自身超限无法构造 · 5 推送失败
 `
@@ -1101,12 +1193,17 @@ async function run (opts, deps = {}) {
       index: chunk.index,
       count: chunk.items.length,
       bytes: chunk.bytes,
+      chars: chunk.chars,
       title: titleOf(chunk.index)
     })),
     bytesMax: Math.max(...packed.chunks.map((chunk) => chunk.bytes)),
     bytesTotal: packed.chunks.reduce((sum, chunk) => sum + chunk.bytes, 0),
+    charsMax: Math.max(...packed.chunks.map((chunk) => chunk.chars)),
+    charsTotal: packed.chunks.reduce((sum, chunk) => sum + chunk.chars, 0),
     limit: MAX_CONTENT_BYTES,
     packLimit: PACK_LIMIT,
+    maxContentChars: MAX_CONTENT_CHARS,
+    charLimit: CHAR_LIMIT,
     total: fetched.total || 0,
     requested: parsed.mode === 'last' ? parsed.n : null,
     warnings,
@@ -1141,8 +1238,9 @@ async function run (opts, deps = {}) {
       if (items.length === 0) {
         human('该时段没有已推送的线报；未发送。')
       } else {
-        human(`分条：${packed.count} 条（${packed.chunks.map((chunk) => `${chunk.bytes} B / ${chunk.items.length} 条`).join('；')}）`)
-        human(`单条上限：最大 ${report.bytesMax} / ${MAX_CONTENT_BYTES}（分条预算 ${PACK_LIMIT}，余量 ${PACK_MARGIN_BYTES}B）`)
+        human(`分条：${packed.count} 条（${packed.chunks.map((chunk) => `${chunk.bytes} B / ${chunk.chars} 字 / ${chunk.items.length} 条`).join('；')}）`)
+        human(`单条上限：字节最大 ${report.bytesMax} / ${MAX_CONTENT_BYTES}（分条预算 ${PACK_LIMIT}，余量 ${PACK_MARGIN_BYTES}B）；` +
+          `字符最大 ${report.charsMax} / ${MAX_CONTENT_CHARS}（分条预算 ${CHAR_LIMIT}，余量 ${PACK_MARGIN_CHARS}）`)
         if (report.truncated) human(`异常截断：${report.truncated} 条（单条自身超限，已在该条注明）`)
         human(`耗时：${(elapsedMs / 1000).toFixed(2)}s`)
         human('预览（第 1 条前 3 项）：')
@@ -1180,6 +1278,7 @@ async function run (opts, deps = {}) {
       title,
       count: chunk.items.length,
       bytes: chunk.bytes,
+      chars: chunk.chars,
       channels: ok,
       failures: failures.map((f) => (f && f.message) || String(f))
     })
@@ -1190,7 +1289,7 @@ async function run (opts, deps = {}) {
   if (!parsed.json || parsed.send) {
     human(`已发送：${packed.count} 条消息，共 ${items.length} 条线报（间隔 ${interval}ms）`)
     for (const sent of report.sentChunks) {
-      human(` 第 ${sent.index}/${packed.count} 条：${sent.count} 条 ${sent.bytes} B → ${sent.channels.join(', ')}`)
+      human(` 第 ${sent.index}/${packed.count} 条：${sent.count} 条 ${sent.bytes} B / ${sent.chars} 字 → ${sent.channels.join(', ')}`)
       if (sent.failures.length) human(`   部分通道失败：${sent.failures.join('; ').slice(0, 200)}`)
     }
   }
@@ -1236,8 +1335,11 @@ if (require.main === module) {
 
 module.exports = {
   MAX_CONTENT_BYTES,
+  MAX_CONTENT_CHARS,
   PACK_LIMIT,
   PACK_MARGIN_BYTES,
+  CHAR_LIMIT,
+  PACK_MARGIN_CHARS,
   STYLE,
   DigestError,
   shanghaiDate,
@@ -1249,6 +1351,7 @@ module.exports = {
   decodeEntitiesOnce,
   truncateChars,
   countChars,
+  charLength,
   normCompare,
   stripDuplicateTitle,
   shortCat,
@@ -1266,7 +1369,9 @@ module.exports = {
   chunkFooter,
   buildChunkHtml,
   chunkOverhead,
+  chunkOverheadChars,
   worstChunkOverhead,
+  worstChunkOverheadChars,
   ensureSingleFits,
   packLayout,
   packChunks,

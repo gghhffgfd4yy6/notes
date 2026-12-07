@@ -362,6 +362,100 @@ check('0 条：1 条空消息、字节很小、不抛错', () => {
   assert.ok(packed.chunks[0].bytes < 400)
 })
 
+// ==================== 4b. 双预算：WxPusher 40,000 字符 + 65,535 字节 ====================
+check('双预算①：中文混合内容 4 万字符 / 6 万字节（字节没超、字符超）→ 必须按字符切开', () => {
+  // 每条 2 万字符（5,000 汉字 + 15,000 ASCII ⇒ 约 30KB/条），两条合计 4 万字符、约 6 万字节：
+  // 旧实现只看字节（60KB < 65,023）会塞成 1 条，字符 4 万+ 超 WxPusher 40,000 上限（业务码 1001）。
+  const mk = (id, ts) => norm({
+    id,
+    shijianchuo: ts,
+    title: `双预算条目 ${id}`,
+    content: '文'.repeat(5000) + 'x'.repeat(15000)
+  })
+  const items = [mk(8801, 1796572690), mk(8802, 1796572750)]
+  const meta = metaOf(items)
+  const oneShot = Digest.buildChunkHtml(items, { ...meta, index: 1, count: 1, chunkTotal: 2, chunkSpan: meta.span })
+  assert.ok(Digest.charLength(oneShot) > Digest.MAX_CONTENT_CHARS,
+    `前提：整批 1 条时 ${Digest.charLength(oneShot)} 字符必须超过 ${Digest.MAX_CONTENT_CHARS}`)
+  assert.ok(Buffer.byteLength(oneShot, 'utf8') <= Digest.PACK_LIMIT,
+    '前提：整批 1 条时字节仍在 65,023 预算内（旧码正是因此不切）')
+  const packed = Digest.packChunks(items, meta)
+  assert.ok(packed.count >= 2, `必须按字符切开，实际 ${packed.count} 条`)
+  for (const chunk of packed.chunks) {
+    assert.ok(chunk.chars <= Digest.CHAR_LIMIT, `第 ${chunk.index} 条 ${chunk.chars} 字符 > ${Digest.CHAR_LIMIT}`)
+    assert.ok(chunk.bytes <= Digest.PACK_LIMIT, `第 ${chunk.index} 条 ${chunk.bytes} 字节超预算`)
+  }
+  assert.strictEqual(packed.chunks.reduce((s, c) => s + c.items.length, 0), 2, 'Σ 条目数守恒')
+})
+
+check('双预算②：纯 ASCII 4.5 万字符、4.5 万字节 → 字符预算先到（38500）切开，字节远没到界', () => {
+  // ASCII 下 1 字符 = 1 字节，字符预算 38,500 永远先于字节预算 65,023 到界；
+  // 这条用例证明分条不再只看字节：整批 45,000 字节本可塞进 65,023，但必须切。
+  const items = [0, 1, 2].map((i) => norm({
+    id: 8900 + i,
+    shijianchuo: 1796572690 + i * 60,
+    title: `ascii ${i}`,
+    content: 'word '.repeat(3000)
+  }))
+  const meta = metaOf(items)
+  const packed = Digest.packChunks(items, meta)
+  assert.ok(packed.count >= 2, `纯 ASCII 4.5 万字符必须分条，实际 ${packed.count}`)
+  for (const chunk of packed.chunks) {
+    assert.ok(chunk.chars <= Digest.CHAR_LIMIT, `第 ${chunk.index} 条 ${chunk.chars} 字符 > ${Digest.CHAR_LIMIT}`)
+    assert.ok(chunk.bytes <= Digest.PACK_LIMIT)
+  }
+  assert.ok(packed.chunks.reduce((s, c) => s + c.bytes, 0) < Digest.PACK_LIMIT,
+    '整批字节合计仍小于单条字节预算（证明是字符预算先到界）')
+})
+
+check('双预算③：单条 4.5 万 ASCII 字符（字节没超）→ 只截这一条并注明，其余条目原样保留', () => {
+  const before = norm({ id: 9001, shijianchuo: 1796572690, title: '前一条', content: '前面的正文'.repeat(20) })
+  const huge = norm({ id: 9002, shijianchuo: 1796572750, title: '超长 ASCII', content: 'word '.repeat(9000) })
+  const after = norm({ id: 9003, shijianchuo: 1796572810, title: '后一条', content: '后面的正文'.repeat(20) })
+  const packed = Digest.packChunks([before, huge, after], metaOf([before, huge, after]))
+  assert.strictEqual(packed.chunks.reduce((s, c) => s + c.items.length, 0), 3, 'Σ 条目数守恒')
+  const truncated = packed.chunks.flatMap((c) => c.items).filter((it) => it.note)
+  assert.strictEqual(truncated.length, 1, '只允许截断超长的那一条')
+  assert.strictEqual(String(truncated[0].id), '9002', '被截断的必须是超长条目')
+  assert.ok(truncated[0].note.includes('正文过长已截断'))
+  for (const chunk of packed.chunks) {
+    assert.ok(chunk.chars <= Digest.CHAR_LIMIT, `第 ${chunk.index} 条 ${chunk.chars} 字符超限`)
+    assert.ok(chunk.bytes <= Digest.PACK_LIMIT)
+  }
+  const html = packed.chunks.map((c) => c.html).join('')
+  assert.ok(html.includes('前面的正文'.repeat(20)), '其他条目的正文必须原样保留')
+  assert.ok(html.includes('后面的正文'.repeat(20)), '其他条目的正文必须原样保留')
+})
+
+check('双预算④：verifyPack 新不变量——字符超 38,500 与字节超 65,023 都必须 exit 4', () => {
+  const items = [norm({ id: 1, content: '' }), norm({ id: 2, content: '' })]
+  const ok = [{ index: 1, count: 1, items, html: '', bytes: 100, chars: 1000 }]
+  assert.doesNotThrow(() => Digest.verifyPack(ok, items, Digest.PACK_LIMIT))
+  const overChars = [{ index: 1, count: 1, items, html: '', bytes: 100, chars: Digest.CHAR_LIMIT + 1 }]
+  assert.throws(() => Digest.verifyPack(overChars, items, Digest.PACK_LIMIT),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 4 && /字符/.test(e.message))
+  const overBytes = [{ index: 1, count: 1, items, html: '', bytes: Digest.PACK_LIMIT + 1, chars: 100 }]
+  assert.throws(() => Digest.verifyPack(overBytes, items, Digest.PACK_LIMIT),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 4 && /字节/.test(e.message))
+  const dupAndOverChars = [{ index: 1, count: 1, items: [items[0], items[0]], html: '', bytes: 100, chars: Digest.CHAR_LIMIT + 1 }]
+  assert.throws(() => Digest.verifyPack(dupAndOverChars, items, Digest.PACK_LIMIT),
+    (e) => e instanceof Digest.DigestError && e.exitCode === 4 && /字符/.test(e.message))
+})
+
+check('双预算⑤：386 条与 932 条批次每个 chunk 的 chars 都 ≤38,500、bytes ≤65,023、Σ 守恒', () => {
+  for (const n of [386, 932]) {
+    const items = bigItems(n)
+    const packed = Digest.packChunks(items, metaOf(items))
+    assert.strictEqual(packed.chunks.reduce((s, c) => s + c.items.length, 0), n, `${n} 条 Σ 不守恒`)
+    assert.strictEqual(new Set(packed.chunks.flatMap((c) => c.items.map((it) => it.id))).size, n, `${n} 条有重复`)
+    for (const chunk of packed.chunks) {
+      assert.ok(chunk.chars <= Digest.CHAR_LIMIT, `${n} 条第 ${chunk.index} 条 ${chunk.chars} 字符 > ${Digest.CHAR_LIMIT}`)
+      assert.ok(chunk.bytes <= Digest.PACK_LIMIT, `${n} 条第 ${chunk.index} 条 ${chunk.bytes} 字节 > ${Digest.PACK_LIMIT}`)
+      assert.strictEqual(chunk.chars, Digest.charLength(chunk.html), 'chunk.chars 必须等于实际 HTML 字符数')
+    }
+  }
+})
+
 // ==================== 5. run()：预览/发送/失败 ====================
 function fakeClient (rawItems, baseUrl = BASE) {
   return {
