@@ -20,6 +20,9 @@ const {
 } = require('./xbk_state_schema')
 const Similar = require('./scripts/similar-dedupe.js')
 const LogArchive = require('./scripts/log-archive.js')
+// v3.549（xbk-batch）：攒批推送。关闭（默认）时 _runBatchPush 直接返回 false，下面的逐条推送路径
+// 一字不改；打开后本模块接管「推送」阶段：先入队（落盘），到点（时间/条数/07:00 补发）再发一条合集。
+const Batch = require('./scripts/xbk-batch.js')
 
 // F3-2：近似去重窗口读取上限的**唯一**常量。SYSTEM_CONTRACT.md 的「近似去重」条目必须写同一个数值，
 // 由 test_app_unit.js 直接解析契约文本断言——旧实现代码写死 2 MiB、契约写 256 KiB，两侧漂移无任何门禁。
@@ -2552,6 +2555,9 @@ function createApp ({
       const ctx = this._createRunContext()
       try {
         await this._runPrepare(ctx)
+        // v3.549（xbk-batch）：攒批到点就发。放在抓取之前是对的——条件请求返回 304 的轮次
+        // 根本不进推送阶段，而 07:00 的夜间补发与「时间到」必须与有没有新线报无关。
+        await this._runBatchTick(ctx)
         await this._runFetch(ctx)
         // g1/S6：抓取结果已经决定「本轮要不要投递」——放行预热闸门（200 才真发 DNS/TLS 预热，
         // reused 路径由 _startNotifyWarmup 自己跳过）。抛错路径由 finally 兜底 resolve。
@@ -3765,9 +3771,165 @@ function createApp ({
       push.pushOne = pushOne
     },
 
+    // ============================================================
+    // 📦 攒批（v3.549 · xbk-batch）
+    // ============================================================
+    // 运行时按缓存目录缓存一份：配置按 (mtime,size,ino) 签名缓存、状态每次读盘（几 KB）。
+    // 关闭时这里只会读到 enabled=false 就返回，不碰状态文件、不写任何东西。
+    _batchRuntime () {
+      const dir = this._cacheDir()
+      if (this._batchRuntimeCache && this._batchRuntimeCache.dir === dir) return this._batchRuntimeCache
+      try {
+        const runtime = Batch.createRuntime({
+          dir,
+          // 测试可注入时钟（v3.550 #6）：不注入时 createRuntime 自己用 Date.now()。
+          // 旧实现 app 侧恒用真实时钟，集成用例在 03:00 CST 跑就会撞上夜间静默（65/1 抖动）。
+          // 用闭包转发（而不是直接传函数引用）：测试可以在同一 runtime 生命周期内改 app._batchNow 推进时间。
+          now: typeof this._batchNow === 'function' ? () => this._batchNow() : undefined,
+          log: (line) => console.log(line),
+          send: (title, html) => Pusher.send(title, html)
+        })
+        this._batchRuntimeCache = runtime
+        return runtime
+      } catch (e) {
+        this._batchRuntimeCache = null
+        console.warn(`⚠️ 攒批初始化失败（本轮按逐条推送处理）：${Utils.safeErrorText(e, '未知错误')}`)
+        return null
+      }
+    },
+
+    // 攒批发送失败：条目不丢（保留在 state 里下次重试），但要响亮——run.log ERROR + 限频告警。
+    // v3.550 #10：文案统一经 summarizeError 脱敏（sender 异常里常带 appToken/token），
+    // 与 scripts/xbk-batch.js 写 lastError/日志的口径一致；result.message 已是脱敏过的，再抹一次是幂等的。
+    async _reportBatchFailure (result) {
+      const raw = (result && (result.message || (result.error && result.error.message))) || '未知错误'
+      const message = summarizeError(new Error(String(raw))).message.slice(0, 300)
+      const remaining = Number.isFinite(result && result.remaining) ? result.remaining : '?'
+      this._writeRunLog(`${this._localStamp()} ERROR 攒批发送失败（${remaining} 条保留待重试）：${message.replace(/[\r\n]+/g, ' ').slice(0, 300)}\n`)
+      try { await this._sendAlert(`⚠️ 攒批推送失败（${remaining} 条待发，下次自动重试）：${message}`, 'batch-flush') } catch (e) { /* 告警失败不阻塞主流程 */ }
+    },
+
+    // 每轮固定检查：到点（时间/条数/07:00 夜间补发）就发。与抓取结果无关，304 轮也照查。
+    async _runBatchTick (ctx) {
+      if (ctx.dryRun) return
+      const runtime = this._batchRuntime()
+      if (!runtime) return
+      if (runtime.isDisabled()) return
+      let view
+      try {
+        view = runtime.status()
+      } catch (e) {
+        console.warn(`⚠️ 攒批状态读取失败（本轮不发送）：${Utils.safeErrorText(e, '未知错误')}`)
+        return
+      }
+      if (!view.enabled) return
+      for (const err of view.configErrors) console.warn(`⚠️ 攒批配置不合法：${err}`)
+      let result
+      try {
+        result = await runtime.maybeFlush()
+      } catch (e) {
+        await this._reportBatchFailure({ message: summarizeError(e).message, remaining: view.pending })
+        return
+      }
+      if (result.sent) {
+        console.log(`📤 攒批已发送：${result.count} 条线报 / ${result.messages} 条消息（${Batch.reasonText(result.reason)}）`)
+      } else if (result.error) {
+        await this._reportBatchFailure(result)
+      }
+    },
+
+    // 推送阶段的攒批分支。返回 true = 已接管（调用方不得再走逐条推送）；false = 攒批关闭，走原路径。
+    // 需求⑧：enabled=false 时这一分支在读完配置那一行就返回，原逐条推送路径（含日志/顺序/并行/间隔）
+    // 一行都不执行改动。
+    async _runBatchPush (ctx) {
+      const runtime = this._batchRuntime()
+      if (!runtime) return false
+      if (runtime.isDisabled()) return false
+      let view
+      try {
+        view = runtime.status()
+      } catch (e) {
+        console.warn(`⚠️ 攒批状态读取失败（本轮按逐条推送）：${Utils.safeErrorText(e, '未知错误')}`)
+        return false
+      }
+      if (!view.enabled) return false
+      // 下面是攒批开启后的唯一路径：先按原实现做预处理（maxPerRun 截断、身份键、keyOf/urlOf）。
+      await this._preparePush(ctx)
+      const items = ctx.candidates
+      if (ctx.dryRun) {
+        console.log(`📦 攒批（dry-run）：本轮 ${items.length} 条只预览不入队（当前待发 ${view.pending} 条，${Batch.reasonText(view.nextReason)}）`)
+        ctx.push.success = items.length
+        return true
+      }
+      if (items.length > 0) {
+        const baseUrl = (typeof ctx.config.domain === 'string') ? trimTrailingSlashes(ctx.config.domain.trim()) : ''
+        let queued
+        // 临界区可能正被另一个入口（cron --tick / 手动 --flush-now）的发送占着：短暂等待再试，
+        // 避免「发送中的那几秒恰好跑一轮」被当成入队失败。仍拿不到锁时按「本轮跳过」处理
+        // （不写缓存 ⇒ 下轮接口重放时重新入队，不丢条目、也不会假报推送失败）。
+        for (let attempt = 1; attempt <= 6; attempt++) {
+          try {
+            queued = runtime.enqueue(items, { baseUrl })
+          } catch (e) {
+            queued = { ok: false, error: e }
+          }
+          if (!queued || queued.ok === true || queued.busy !== true) break
+          if (attempt < 6) await delay(500)
+        }
+        if (queued && queued.ok !== true && queued.busy === true) {
+          // v3.550 #3：拿不到临界区**不得假报成功**。旧实现计 success 且不写 pushedKeys——
+          // 下一轮若接口回 304 就整轮跳过，这批条目既没入队也不会被重抓，等于静默丢失。
+          // 现在按失败收尾（success 不增、不写判重缓存、ctx.errors 记一条），并登记 pendingWork：
+          // 下一轮强制全量拉（不带条件头），保证条目被重新抓到并入队。
+          console.warn(`⏸️ 攒批正忙（另一处正在发送），本轮 ${items.length} 条未入队：不写缓存，下一轮强制全量重抓`)
+          this._setPendingWork([...this._pendingWork, 'batch-lock-busy'])
+          ctx.errors.push(summarizeError(new Error('攒批临界区被占用（另一处正在发送），本轮未入队')))
+          return true
+        }
+        if (!queued || queued.ok !== true) {
+          // 入队失败 = 这批没被受理：不写缓存（下轮接口会重放），本轮按失败收尾（退出码非 0）。
+          // v3.550 #2：状态落盘失败也走这条（enqueue 返回 ok:false / persisted:false），
+          // 绝不再「内存里成功、重启即丢」。
+          const failure = summarizeError((queued && (queued.error || (queued.lock && queued.lock.error))) || new Error('攒批状态写入失败'))
+          ctx.errors.push(failure)
+          console.warn(`⚠️ 攒批入队失败（${items.length} 条不写缓存，下轮重试）：${failure.message || Utils.safeErrorText(queued && queued.error, '状态写入失败')}`)
+          return true
+        }
+        // 受理 = 已处理：写进判重缓存，避免下轮重复抓到同一批；条目本身已落在 batch.state.json。
+        for (const item of items) ctx.push.pushedKeys.add(ctx.push.keyOf(item))
+        ctx.push.success = items.length
+        const counts = queued.result || {}
+        const pending = Number.isFinite(counts.pending) ? counts.pending : view.pending
+        const hourly = view.config.hourlyEnabled
+          ? `每小时 ${view.config.hourlyMinute} 分 ${String(view.config.hourlySecond).padStart(2, '0')} 秒`
+          : ''
+        const early = view.config.earlyStartMinute !== view.config.earlyEndMinute
+          ? `每小时 ${view.config.earlyStartMinute} 分提前释放（${view.config.earlyEndMinute} 分恢复）`
+          : ''
+        const rule = [view.config.timeEnabled ? `时间 ${view.config.timeMinutes} 分钟` : '', view.config.countEnabled ? `条数 ${view.config.count}` : '', hourly, early].filter(Boolean).join(' / ')
+        console.log(`📦 攒批：本轮 +${Number.isFinite(counts.added) ? counts.added : 0} 条（待发 ${pending} 条，${rule || '无触发条件'}）`)
+      }
+      let result
+      try {
+        result = await runtime.maybeFlush()
+      } catch (e) {
+        await this._reportBatchFailure({ message: summarizeError(e).message, remaining: view.pending + items.length })
+        return true
+      }
+      if (result.sent) {
+        console.log(`📤 攒批已发送：${result.count} 条线报 / ${result.messages} 条消息（${Batch.reasonText(result.reason)}）`)
+      } else if (result.error) {
+        await this._reportBatchFailure(result)
+      }
+      return true
+    },
+
     // ⑥ 推送：等通知模块加载完成，按 push.mode 顺序或并行发送。
     // 推送顺序、失败不中断、间隔语义（per-worker）全部沿用旧实现；成功日志按数据顺序输出。
     async _runPush (ctx) {
+      // v3.549（xbk-batch）：攒批模式接管推送阶段。关闭时返回 false —— 下面原有的逐条推送路径
+      // 一行都不改（需求⑧「关闭后行为与现在逐字一致」）。
+      if (await this._runBatchPush(ctx)) return
       const config = ctx.config
       const push = ctx.push
       await this._preparePush(ctx)

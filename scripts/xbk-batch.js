@@ -1,0 +1,1017 @@
+#!/usr/bin/env node
+'use strict'
+// ============================================================
+// 线报攒批推送（xbk-batch）—— IO 编排层
+// ============================================================
+// 目的：把「过滤通过就立刻推一条」改成「先攒着，达到条件再一次性发一条合集」，
+// 让通知次数可控、内容仍是完整的（合集排版与分条规则完全沿用 xbk-digest）。
+//
+// 需求文档（唯一验收依据）：xbk-batch-spec.md。实现口径逐条对应：
+//   ① 三种触发条件各自可单独启用、也可组合：时间 1–120 整数分钟、条数 5–50 整数条、
+//      每小时定点（分 0–59 / 秒 0–59 整数，如「45 分」= 每小时 45:00），组合时「谁先到就发」；
+//      只开一个就只按那一个判断（evaluateDue / nextDeadline）。只开定点是主用法：
+//      其它两个都关掉时，程序只每小时到点把这一小时攒的合成合集发出，到点没东西就不发。
+//   ② 输入合法性：只接受纯整数（数字或纯数字串；整点定时的分/秒从 0 起，其余字段不含 0）。
+//      负数/小数/2/3/1e5/带符号/带空格/越界一律非法；非法时返回逐项可读原因（含合法范围），
+//      调用方不得静默生效（validateConfig）。
+//      生效配置永远是「上一次合法配置」（state.lastGoodConfig），坏配置不会把开关打开也不会
+//      把攒的条目发出去。**例外（v3.550 #5）**：文件里显式写 enabled:false 时优先尊重关闭，
+//      其它字段再坏也不会整份回退成 lastGoodConfig 的 enabled:true。
+//   ③ 夜间静默 02:00–07:00（Asia/Shanghai，与宿主 TZ 无关）：这 5 小时一条都不发（条数到也不发），
+//      07:00 起第一次检查就把夜里攒的发掉并清零；静默期内手动发送不受限制（manual=true）。
+//      补发判据是「最早一条待发条目的入队时间早于今天 07:00」（quietCarryDue），不依赖运行期标记，
+//      因此服务器整夜没跑、重启后第一轮也能补发。
+//   ④ 空批不发：items 为空时 flush 直接返回 {sent:false, reason:'empty'}，不构造「暂无」消息。
+//   ⑤ 发完清零：一批全部发送成功后 items 清空、windowStart 归零、夜间补发标记清掉。
+//   ⑥ 手动立即发：flush({manual:true}) / CLI --flush-now，发完同样清零。
+//   ⑦ 合集内容：调 xbk-digest 的 normalizeItem / dedupeItems / sortItems / packChunks / verifyPack，
+//      排版与双预算分条与「线报时段汇总」逐字一致，不降级内容。
+//   ⑧ 可关闭：enabled=false 时调用方（xbk_app）走原来的逐条推送路径，本模块一条都不发。
+//   ⑨ 不丢内容：状态落盘（原子写 + fsync）成功才算「入队受理」——落盘失败返回 ok:false，
+//      调用方不得写判重缓存；发送失败时只移除「已经成功发出的分条」里的条目，其余原样保留
+//      到下次重试；进程/服务器重启后从 state 文件恢复。
+//   ⑩ 可观测：status() 给出待发条数、最早一条时间、上次发送时间、下次预计发送时间与原因。
+//
+// 分层（v3.550 #12）：纯判定（配置校验/静默/整点/窗口/触发/人话状态）全部在
+// scripts/xbk-batch-pure.js（无 IO，可进变异矩阵 batch-pure 段）；本文件只做 IO 编排
+// （读写配置与状态、文件锁、发送、CLI）。纯函数在本文件底部按原导出面转发，调用方无需改。
+//
+// 状态与配置（默认都在缓存目录，可用环境变量改写）：
+//   batch.config.json  —— 用户配置（CLI --set / 控制台 API 写；原子写）
+//   batch.state.json   —— 运行状态（攒的条目、窗口起点、上次发送、夜间补发标记、lastGoodConfig）
+//   batch.lock         —— 发送/入队临界区（O_EXCL + 持有者 token；持有者进程仍存活即不回收）
+// 环境变量：XBK_BATCH_DIR / XBK_BATCH_CONFIG / XBK_BATCH_SEND_MODULE / XBK_BATCH_SEND_INTERVAL_MS
+//
+// 退出码（CLI）：0 成功或无事可做；1 未预期异常；2 配置/用法错误；3 发送失败（条目已保留，可重试）。
+const fs = require('node:fs')
+const path = require('node:path')
+const Digest = require('./xbk-digest')
+const Pure = require('./xbk-batch-pure')
+const { writeAtomic, readSafeTextResult } = require('../xbk_storage')
+const { summarizeError } = require('../xbk_failure_policy')
+
+const {
+  SCHEMA,
+  LIMITS,
+  DEFAULTS,
+  QUIET_START_HOUR,
+  QUIET_END_HOUR,
+  parseIntValue,
+  validateConfig,
+  quietInfo,
+  shanghaiClock,
+  hourlyOccurrenceAtOrAfter,
+  earlyWindowInfo,
+  earlyEnabled,
+  nextDeadline,
+  quietCarryDue,
+  evaluateDue,
+  nextSendAt,
+  formatTime,
+  formatTimeSec,
+  formatStatus,
+  reasonText,
+  parseSetArgs
+} = Pure
+
+const FILES = Object.freeze({
+  config: 'batch.config.json',
+  state: 'batch.state.json',
+  lock: 'batch.lock'
+})
+// 单条状态文件上限：攒批条目是接口原始对象，正常几百 KB；32 MiB 只拦「异常膨胀」而非正常规模。
+const STATE_MAX_BYTES = 32 * 1024 * 1024
+const CONFIG_MAX_BYTES = 64 * 1024
+// 锁的两个时间（v3.550 #4）：mtime 只用来判断「值不值得去看持有者」，不再单独决定回收——
+// 旧实现只要 mtime > 120s 就 unlink，一次跨 120s 的多分条发送会让第二个实例把锁抢走并再发一遍。
+// 现在回收必须同时满足「mtime 陈旧」与「持有者进程已不在（token 里的 pid + 启动时钟对不上）」；
+// 发送期间每 30s 刷新一次 mtime（心跳），即使平台读不到 /proc 也不会误判。
+const LOCK_STALE_MS = 120 * 1000
+const LOCK_HEARTBEAT_MS = 30 * 1000
+const DEFAULT_SEND_INTERVAL_MS = 3000
+const MAX_PENDING_WARN = 1000
+// 硬上限（v3.550 #13）：状态文件上限 32 MiB，单条 entry 约 1–2 KB ⇒ 5000 条约 5–10 MiB，
+// 留足余量。超过后不再入队（下轮接口重放仍会尝试），只告警——避免「一直攒到状态写不进去」。
+const MAX_PENDING = 5000
+
+// XBK_CACHE_DIR 相对路径只告警一次（与 MessageStore 的同名告警同口径）。
+let warnedRelativeCacheDir = false
+
+class BatchError extends Error {
+  constructor (message, exitCode = 2) {
+    super(message)
+    this.name = 'BatchError'
+    this.exitCode = exitCode
+  }
+}
+
+// ── 需求⑨：错误文本统一脱敏（v3.550 #10）──────────────────────────────────────
+// 批次层此前直接把 err.message 写进 state.lastError / 日志 / 告警：sender 抛出的
+// `appToken=AT_SECRET_123&token=TKN_SECRET_456` 会明文落盘（--status 可见、跨重启可见）。
+// 统一走 xbk_failure_policy.summarizeError：它做 key=value / bearer 脱敏、去控制字符并按
+// MAX_FAILURE_MESSAGE_CHARS 截断，与仓库其它失败路径同一口径（不另写一份正则）。
+function safeErrorMessage (err) {
+  try {
+    const info = summarizeError(err)
+    if (info && typeof info.message === 'string' && info.message) return info.message
+  } catch (e) { /* summarizeError 自身异常时退回固定文案，绝不回吐原始错误对象 */ }
+  return '未知错误'
+}
+
+function itemKeyOf (item) {
+  if (!item || typeof item !== 'object') return ''
+  const raw = item.id !== undefined && item.id !== null && item.id !== '' ? item.id : item.key
+  return raw === undefined || raw === null ? '' : String(raw)
+}
+
+// 入队前把接口原始条目转成「归档条目」：{ key, addedAt, digest }。
+// digest 是 xbk-digest 的规范化条目——渲染时直接喂给 packChunks，保证与汇总推送同形。
+function toEntry (raw, baseUrl, addedAt) {
+  const digest = Digest.normalizeItem(raw, baseUrl)
+  if (!digest) return null
+  const key = String(digest.key || digest.id || '')
+  if (!key) return null
+  // digest 原样保存（含 key）：渲染侧 dedupeItems 依赖 key，删掉会让整批退化成「只保留第一条」。
+  return { key, addedAt, digest }
+}
+
+// ── 需求⑦：合集渲染（复用 xbk-digest，排版/分条逐字一致）───────────────────────
+function renderBatch (entries, { now = Date.now(), baseUrl = '' } = {}) {
+  // 条目可能来自旧状态（只有原始 item）：一律再规范化一次，幂等。
+  const digests = entries.map((entry) => {
+    if (entry && entry.digest && typeof entry.digest === 'object') return entry.digest
+    const digest = Digest.normalizeItem(entry, baseUrl)
+    return digest
+  }).filter(Boolean)
+  const items = Digest.sortItems(Digest.dedupeItems(digests))
+  const label = Digest.shanghaiDate(new Date(now))
+  const meta = { title: `线报汇总 · ${label}`, label, total: items.length, span: Digest.spanOf(items) }
+  const packed = Digest.packChunks(items, meta, {})
+  const titleOf = (index) => packed.count > 1 ? `${meta.title}（${index}/${packed.count}）` : meta.title
+  return {
+    label,
+    title: meta.title,
+    count: items.length,
+    messages: packed.count,
+    chunks: packed.chunks.map((chunk) => ({ ...chunk, sendTitle: titleOf(chunk.index) }))
+  }
+}
+
+// ── 文件存储（原子写、坏文件留证、锁）──────────────────────────────────────────
+// openNonBlocking（v3.550 #13）：状态/配置文件路径被换成 FIFO 时，裸 O_RDONLY 会同步阻塞等写者
+// （整轮挂死、无日志无退出码）；O_NONBLOCK 让 open 立刻 ENXIO ⇒ 判 unsafe 并走坏文件分支。
+function readJsonFile (filePath, maxBytes) {
+  const read = readSafeTextResult(filePath, maxBytes, { openNonBlocking: true })
+  if (read.status === 'missing') return { status: 'missing' }
+  if (read.status !== 'ok') return { status: read.status, error: read.error || read.reason || read.status, text: read.text }
+  let parsed
+  try {
+    parsed = JSON.parse(read.text)
+  } catch (err) {
+    return { status: 'invalid', error: err.message, text: read.text }
+  }
+  return { status: 'ok', value: parsed, text: read.text }
+}
+
+// 坏文件留证：只写**有内容**的副本（v3.550 #13）。tooLarge/unsafe/replaced 时 read.text 是 null，
+// 旧实现用空文本写一份 .corrupt —— 既救不回任何条目，又让「已留证」的日志成为假象。
+// 调用方按 status 决定是否可继续（tooLarge 直接 fail-closed，见 readState）。
+function quarantine (filePath, text, nowMs) {
+  if (typeof text !== 'string' || text === '') return ''
+  try {
+    fs.writeFileSync(`${filePath}.corrupt-${nowMs}`, text, { mode: 0o600 })
+    return `${filePath}.corrupt-${nowMs}`
+  } catch (e) {
+    return ''
+  }
+}
+
+// ── 文件锁：O_EXCL + 持有者 token（v3.550 #4）──────────────────────────────────
+// token = `<pid>:<进程启动时钟>`（Linux 读 /proc/<pid>/stat 的 starttime，防 PID 复用），
+// 与 xbk_app.js 的运行锁同一口径。规则：
+//   · 拿到锁 → 写 token；
+//   · 撞锁 → 只有「mtime 超过 LOCK_STALE_MS **且** 持有者进程已不在」才回收；
+//   · 回收用 rename 认领（不是 stat 后直接 unlink），认领后复检 token 归属，避免把别人刚建的新锁删掉；
+//   · 释放时读回内容必须是自己的 token，否则只关 fd、保留别人的锁；
+//   · 发送期间每 LOCK_HEARTBEAT_MS 刷新 mtime（心跳），长时间发送不会被误判陈旧。
+function processStartTimeOf (pid) {
+  if (process.platform !== 'linux') return null
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+    const close = stat.lastIndexOf(')')
+    if (close < 0) return null
+    // 字段 22（starttime）；`)` 之后从字段 3 起，故索引 19。
+    const fields = stat.slice(close + 2).split(' ')
+    const start = fields[19]
+    return /^\d+$/.test(start || '') ? start : null
+  } catch (e) {
+    return null
+  }
+}
+
+function lockTokenOf () {
+  const start = processStartTimeOf(process.pid)
+  return `${process.pid}:${start === null ? '' : start}`
+}
+
+// 读锁 token 一律走 readSafeTextResult + openNonBlocking：锁路径被换成 FIFO 时，
+// 裸 readFileSync 会同步等写者把整轮挂死；O_NONBLOCK 让它立刻 ENXIO ⇒ 读不到 ⇒ 保守当 busy。
+function readLockToken (lockPath) {
+  try {
+    const read = readSafeTextResult(lockPath, 4096, { openNonBlocking: true })
+    if (read.status !== 'ok' || typeof read.text !== 'string') return null
+    return read.text.trim()
+  } catch (e) {
+    return null
+  }
+}
+
+function lockHolderAlive (lockPath) {
+  const token = readLockToken(lockPath)
+  if (token === null) return true // 读不到内容：保守当作仍被持有，绝不回收（宁可 busy 也不重复发送）
+  const parts = token.split(':')
+  const pid = Number(parts[0])
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false // 内容不是合法 token：视为残留
+  let alive
+  try {
+    process.kill(pid, 0)
+    alive = true
+  } catch (e) {
+    alive = e && e.code === 'EPERM' // EPERM = 存在但无权限；ESRCH = 不存在
+  }
+  if (!alive) return false
+  const expectedStart = parts[1]
+  if (!expectedStart || !/^\d+$/.test(expectedStart)) return true
+  const actualStart = processStartTimeOf(pid)
+  return actualStart === null || actualStart === expectedStart
+}
+
+function acquireLock (lockPath, log = null) {
+  const token = lockTokenOf()
+  const tryCreate = () => {
+    const fd = fs.openSync(lockPath, 'wx', 0o600)
+    try { fs.writeSync(fd, token) } catch (e) { /* 锁内容仅供排查与归属校验 */ }
+    return fd
+  }
+  try {
+    return { ok: true, fd: tryCreate(), token }
+  } catch (err) {
+    if (!err || err.code !== 'EEXIST') return { ok: false, reason: 'open', error: err }
+  }
+  let mtime = 0
+  try { mtime = fs.statSync(lockPath).mtimeMs } catch (e) { mtime = 0 }
+  const stale = mtime > 0 && Date.now() - mtime > LOCK_STALE_MS
+  if (!stale || lockHolderAlive(lockPath)) return { ok: false, reason: 'busy' }
+  // 原子认领：先 rename 走，再复检认领到的文件里是不是「已经死掉的那个持有者」。
+  const claimPath = `${lockPath}.reclaim-${process.pid}-${Date.now()}`
+  try {
+    fs.renameSync(lockPath, claimPath)
+  } catch (e) {
+    return { ok: false, reason: 'busy' }
+  }
+  try {
+    if (lockHolderAlive(claimPath)) {
+      // 认领到的其实是别人新建的活锁：原样搬回去（搬不回时保留 claim 文件，里面是活 token）。
+      try { fs.renameSync(claimPath, lockPath) } catch (e) { /* 保留 claim 文件供人工排查 */ }
+      return { ok: false, reason: 'busy' }
+    }
+    fs.unlinkSync(claimPath)
+  } catch (e) {
+    try { fs.unlinkSync(claimPath) } catch (ignored) { /* 已删除 */ }
+    return { ok: false, reason: 'busy' }
+  }
+  try {
+    return { ok: true, fd: tryCreate(), token, tookStale: true }
+  } catch (e2) {
+    if (log) log(`⚠️ 攒批锁回收后重新获取失败：${safeErrorMessage(e2)}`)
+    return { ok: false, reason: e2 && e2.code === 'EEXIST' ? 'busy' : 'reopen', error: e2 }
+  }
+}
+
+// 释放：只有锁文件内容仍是本次的 token 才 unlink（被别人回收/接管时保留对方的锁）。
+function releaseLock (lockPath, fd, token) {
+  try { if (typeof fd === 'number') fs.closeSync(fd) } catch (e) { /* 已关闭 */ }
+  const current = readLockToken(lockPath)
+  const owned = current !== null && typeof token === 'string' && token !== '' && current === token
+  if (!owned) return false
+  try {
+    fs.unlinkSync(lockPath)
+    return true
+  } catch (e) {
+    return false
+  }
+}
+
+// 心跳：只在锁仍属于自己时 touch（改 mtime），别人的锁一个字节都不动。
+function refreshLock (lockPath, token) {
+  const current = readLockToken(lockPath)
+  if (current === null || current !== token) return false
+  try {
+    const now = new Date()
+    fs.utimesSync(lockPath, now, now)
+    return true
+  } catch (e) {
+    return false
+  }
+}
+
+// ── 状态（磁盘契约）────────────────────────────────────────────────────────────
+function emptyState () {
+  return {
+    schema: SCHEMA,
+    updatedAt: 0,
+    windowStart: 0,
+    lastSentAt: 0,
+    lastSentCount: 0,
+    lastFlush: null,
+    lastError: null,
+    quietSuppressed: false,
+    lastGoodConfig: null,
+    items: []
+  }
+}
+
+function normalizeState (raw) {
+  const base = emptyState()
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { state: base, repaired: raw !== undefined && raw !== null }
+  const state = {
+    schema: SCHEMA,
+    updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
+    windowStart: Number.isFinite(raw.windowStart) && raw.windowStart > 0 ? raw.windowStart : 0,
+    lastSentAt: Number.isFinite(raw.lastSentAt) && raw.lastSentAt > 0 ? raw.lastSentAt : 0,
+    lastSentCount: Number.isSafeInteger(raw.lastSentCount) && raw.lastSentCount >= 0 ? raw.lastSentCount : 0,
+    lastFlush: raw.lastFlush && typeof raw.lastFlush === 'object' && !Array.isArray(raw.lastFlush) ? raw.lastFlush : null,
+    lastError: raw.lastError && typeof raw.lastError === 'object' && !Array.isArray(raw.lastError) ? raw.lastError : null,
+    quietSuppressed: raw.quietSuppressed === true,
+    lastEarlyAt: Number.isFinite(raw.lastEarlyAt) && raw.lastEarlyAt > 0 ? raw.lastEarlyAt : 0,
+    lastGoodConfig: raw.lastGoodConfig && typeof raw.lastGoodConfig === 'object' && !Array.isArray(raw.lastGoodConfig)
+      ? raw.lastGoodConfig
+      : null,
+    items: []
+  }
+  // 旧状态里可能存着未脱敏的 lastError（v3.550 #10 之前写入的）：读的时候就抹掉，
+  // 保证 --status / 日志无论读的是新状态还是老状态都不回吐明文。
+  if (state.lastError && typeof state.lastError.message === 'string') {
+    state.lastError = { ...state.lastError, message: safeErrorMessage(new Error(state.lastError.message)) }
+  }
+  let repaired = false
+  if (Array.isArray(raw.items)) {
+    for (const entry of raw.items) {
+      if (!entry || typeof entry !== 'object') { repaired = true; continue }
+      if (!entry.key || !entry.digest || typeof entry.digest !== 'object') { repaired = true; continue }
+      state.items.push(entry)
+    }
+  } else if (raw.items !== undefined) {
+    repaired = true
+  }
+  return { state, repaired }
+}
+
+// ── 运行时：配置 + 状态 + 触发/发送 ────────────────────────────────────────────
+// deps: { dir, fs?, now?, send?, log?, env?, sendIntervalMs?, sleep? }
+function createRuntime (deps = {}) {
+  const env = deps.env || process.env
+  const log = typeof deps.log === 'function' ? deps.log : () => {}
+  const now = typeof deps.now === 'function' ? deps.now : () => Date.now()
+  const dir = deps.dir || resolveDir(env)
+  const configPath = deps.configPath || env.XBK_BATCH_CONFIG || path.join(dir, FILES.config)
+  const statePath = path.join(dir, FILES.state)
+  const lockPath = path.join(dir, FILES.lock)
+  const send = deps.send || null
+  const sendIntervalMs = Number.isFinite(deps.sendIntervalMs)
+    ? Math.max(0, deps.sendIntervalMs)
+    : resolveSendInterval(env)
+  const sleep = deps.sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
+
+  let configCache = null // { sig, read }
+
+  function readConfig () {
+    let stat = null
+    try { stat = fs.statSync(configPath) } catch (e) { stat = null }
+    const sig = stat ? `${stat.mtimeMs}:${stat.size}:${stat.ino}` : 'missing'
+    if (configCache && configCache.sig === sig) return configCache.read
+    const read = readJsonFile(configPath, CONFIG_MAX_BYTES)
+    let result
+    if (read.status === 'missing') {
+      result = { status: 'missing', ok: false, config: null, errors: ['配置文件不存在（默认关闭）'], explicitDisabled: true }
+    } else if (read.status !== 'ok') {
+      result = { status: read.status, ok: false, config: null, errors: [`配置文件不可读（${read.error || read.status}）`], explicitDisabled: false }
+    } else {
+      const validated = validateConfig(read.value)
+      // 用户在文件里显式写了布尔 false：读路径必须优先尊重关闭（v3.550 #5）。
+      const explicitDisabled = Boolean(read.value && typeof read.value === 'object' && !Array.isArray(read.value) && read.value.enabled === false)
+      result = { status: 'ok', ok: validated.ok, config: validated.config, errors: validated.errors, explicitDisabled }
+    }
+    configCache = { sig, read: result }
+    return result
+  }
+
+  function readState () {
+    const read = readJsonFile(statePath, STATE_MAX_BYTES)
+    if (read.status === 'missing') return { state: emptyState(), status: 'missing' }
+    if (read.status !== 'ok') {
+      // 坏状态不能静默丢。但 tooLarge 是**不可恢复**的：内容没读出来（read.text === null），
+      // 既留不了证，也不能用空状态继续写盘——下一次 writeState 会把整份待发条目覆盖掉。
+      // 故 tooLarge 直接 fail-closed（fatal），由调用方拒绝任何写入，把原文件完整留给人工处理。
+      const kept = quarantine(statePath, read.text, now())
+      const fatal = read.status === 'tooLarge'
+      log(`⚠️ 攒批状态文件${fatal ? '过大（超出 32 MiB 上限）' : `损坏（${read.error || read.status}）`}` +
+        `${kept ? `，已保留副本 ${kept}` : ''}，${fatal ? '本轮拒绝写入（保护原文件）' : '本轮从空状态继续'}`)
+      return { state: emptyState(), status: read.status, quarantine: kept, fatal }
+    }
+    const { state, repaired } = normalizeState(read.value)
+    if (repaired) log('⚠️ 攒批状态文件字段异常，已按可识别部分修复（坏条目已丢弃）')
+    return { state, status: 'ok', repaired, fatal: false }
+  }
+
+  function ensureDir () {
+    try { fs.mkdirSync(dir, { recursive: true }) } catch (e) { /* 已存在或权限问题：写盘会给出真实错误 */ }
+  }
+
+  function writeState (state) {
+    state.schema = SCHEMA
+    state.updatedAt = now()
+    ensureDir()
+    const ok = writeAtomic(statePath, JSON.stringify(state), '攒批状态')
+    if (!ok) log('⚠️ 攒批状态落盘失败（本轮改动只在内存里，重启会丢）')
+    return ok
+  }
+
+  // 生效配置（v3.550 #5）：
+  //   · 配置文件**不存在** ⇒ enabled:false（默认关闭）。绝不回退 lastGoodConfig——删配置不能变成「继续发」；
+  //   · 合法 ⇒ 用文件里的值；
+  //   · 非法但文件里显式 enabled:false ⇒ 仍按关闭生效（其它字段坏不把开关顶开）；
+  //   · 其余非法 ⇒ 回落 lastGoodConfig；再没有就全关（安全默认）。
+  // 返回值带 source/errors，调用方（状态接口/日志）必须把这些错误显示出来——需求②「不得静默生效」。
+  function effectiveConfig (state) {
+    const read = readConfig()
+    const lastGood = state && state.lastGoodConfig
+    const disabledBase = { ...DEFAULTS, ...(lastGood || {}), enabled: false }
+    if (read.status === 'missing') {
+      return { config: { ...DEFAULTS, enabled: false }, source: 'defaults', errors: [], fileStatus: 'missing' }
+    }
+    if (read.ok) return { config: read.config, source: 'file', errors: [], fileStatus: 'ok' }
+    if (read.explicitDisabled) {
+      return { config: disabledBase, source: 'file-disabled', errors: read.errors, fileStatus: read.status }
+    }
+    return {
+      config: lastGood ? { ...DEFAULTS, ...lastGood } : { ...DEFAULTS, enabled: false },
+      source: lastGood ? 'last-good' : 'defaults',
+      errors: read.errors,
+      fileStatus: read.status
+    }
+  }
+
+  function rememberConfig (state, config) {
+    const current = state.lastGoodConfig
+    if (current && current.enabled === config.enabled && current.timeEnabled === config.timeEnabled &&
+      current.timeMinutes === config.timeMinutes && current.countEnabled === config.countEnabled &&
+      current.count === config.count && current.hourlyEnabled === config.hourlyEnabled &&
+      current.hourlyMinute === config.hourlyMinute && current.hourlySecond === config.hourlySecond &&
+      current.earlyStartMinute === config.earlyStartMinute && current.earlyEndMinute === config.earlyEndMinute) return false
+    state.lastGoodConfig = {
+      enabled: config.enabled,
+      timeEnabled: config.timeEnabled,
+      timeMinutes: config.timeMinutes,
+      countEnabled: config.countEnabled,
+      count: config.count,
+      hourlyEnabled: config.hourlyEnabled,
+      hourlyMinute: config.hourlyMinute,
+      hourlySecond: config.hourlySecond,
+      earlyStartMinute: config.earlyStartMinute,
+      earlyEndMinute: config.earlyEndMinute
+    }
+    return true
+  }
+
+  // 临界区：拿锁 → 读状态 → 交给 fn(state)（可返回 { result, write }）→ 需要时落盘 → 放锁。
+  // v3.550 #2：落盘失败必须 fail-closed —— 返回 ok:false / persisted:false，调用方（xbk_app）
+  // 据此不写判重缓存、不计 success、下轮重试；旧实现返回 ok:true，条目只存在内存里，重启即丢。
+  function withState (fn) {
+    const lock = acquireLock(lockPath, log)
+    if (!lock.ok) return { ok: false, busy: lock.reason === 'busy', lock }
+    try {
+      const read = readState()
+      if (read.fatal) return { ok: false, persisted: false, fatal: true, status: read.status, state: read.state }
+      const state = read.state
+      const outcome = fn(state, now()) || {}
+      if (outcome.write === false) return { ok: true, wrote: false, state, status: read.status, result: outcome.result }
+      const wrote = writeState(state)
+      if (!wrote) return { ok: false, persisted: false, wrote: false, state, status: read.status, result: outcome.result }
+      return { ok: true, wrote: true, state, status: read.status, result: outcome.result }
+    } finally {
+      releaseLock(lockPath, lock.fd, lock.token)
+    }
+  }
+
+  // 需求⑨：入队（先写盘再算「受理成功」）。同一 key 只入队一次（跨轮重复抓到也不会重复攒）。
+  function enqueue (items, { baseUrl = '' } = {}) {
+    const list = Array.isArray(items) ? items : []
+    if (list.length === 0) return { ok: true, added: 0, pending: null, skipped: 0 }
+    return withState((state, nowMs) => {
+      const seen = new Set(state.items.map((entry) => entry.key))
+      let added = 0
+      let skipped = 0
+      let capped = 0
+      for (const raw of list) {
+        if (state.items.length >= MAX_PENDING) { capped += 1; continue }
+        const entry = toEntry(raw, baseUrl, nowMs)
+        if (!entry) { skipped += 1; continue }
+        if (seen.has(entry.key)) { skipped += 1; continue }
+        seen.add(entry.key)
+        state.items.push(entry)
+        added += 1
+      }
+      if (added > 0 && state.windowStart === 0) state.windowStart = nowMs
+      if (added > 0 && quietInfo(nowMs).inQuiet) state.quietSuppressed = true
+      const cfg = effectiveConfig(state)
+      rememberConfig(state, cfg.config)
+      if (added > 0) log(`📥 攒批 +${added} 条（待发 ${state.items.length} 条，窗口起点 ${formatTime(state.windowStart)}）`)
+      if (state.items.length > MAX_PENDING_WARN) {
+        log(`⚠️ 攒批待发 ${state.items.length} 条（超过 ${MAX_PENDING_WARN} 条；分条发送会自动拆成多条消息）`)
+      }
+      if (capped > 0) {
+        log(`⚠️ 攒批待发已达硬上限 ${MAX_PENDING} 条：本轮 ${capped} 条未入队（条目不丢，下轮接口重放时再试）`)
+      }
+      return { result: { ok: true, added, skipped, capped, pending: state.items.length, windowStart: state.windowStart } }
+    })
+  }
+
+  async function sendChunks (rendered) {
+    const sentIndexes = []
+    if (typeof send !== 'function') {
+      const err = new BatchError('没有可用的发送函数（send 未注入，CLI 请检查推送模块）', 3)
+      return { sentIndexes, error: err }
+    }
+    try {
+      for (const chunk of rendered.chunks) {
+        if (chunk.index > 1 && sendIntervalMs > 0) await sleep(sendIntervalMs)
+        await send(chunk.sendTitle, chunk.html)
+        sentIndexes.push(chunk.index)
+      }
+      return { sentIndexes, error: null }
+    } catch (err) {
+      return { sentIndexes, error: err }
+    }
+  }
+
+  // 需求⑥/⑨：发送的**临界区内部**实现（调用方已持锁、已读状态）。
+  // manual=true 时忽略静默窗口（用户主动行为）与总开关/触发条件。
+  // 失败语义：只移除「已成功发出的分条」里的条目，其余原样保留；绝不整批丢弃、绝不重发已成功部分。
+  async function flushLocked (state, nowMs, { manual = false, reason = 'manual' } = {}) {
+    const cfg = effectiveConfig(state)
+    if (!cfg.config.enabled && !manual) return { sent: false, reason: 'disabled' }
+    if (state.items.length === 0) return { sent: false, reason: 'empty' }
+    if (!manual && quietInfo(nowMs).inQuiet) {
+      if (!state.quietSuppressed) {
+        state.quietSuppressed = true
+        writeState(state)
+      }
+      return { sent: false, reason: 'quiet' }
+    }
+    const rendered = renderBatch(state.items, { now: nowMs })
+    if (rendered.count === 0) return { sent: false, reason: 'empty' }
+    const outcome = await sendChunks(rendered)
+    const done = new Set()
+    for (const chunk of rendered.chunks) {
+      if (!outcome.sentIndexes.includes(chunk.index)) continue
+      for (const item of chunk.items) done.add(String(item.id || item.key))
+    }
+    state.items = state.items.filter((entry) => !done.has(entry.key))
+    if (outcome.error) {
+      // v3.550 #10：lastError / 日志一律脱敏后写（sender 的异常里常带 appToken/token）。
+      const message = safeErrorMessage(outcome.error)
+      state.lastError = { at: nowMs, message, reason, sentChunks: outcome.sentIndexes.length, messages: rendered.messages }
+      state.lastAttemptAt = nowMs
+      writeState(state)
+      if (outcome.sentIndexes.length > 0) {
+        log(`⚠️ 攒批发到第 ${outcome.sentIndexes.length}/${rendered.messages} 条消息失败：${message}；已发出的 ${done.size} 条不再重发，剩余 ${state.items.length} 条下次重试`)
+      } else {
+        log(`⚠️ 攒批发送失败（${state.items.length} 条保留，下次重试）：${message}`)
+      }
+      return {
+        sent: false,
+        error: outcome.error,
+        message,
+        count: rendered.count,
+        messages: rendered.messages,
+        sentMessages: outcome.sentIndexes.length,
+        sentCount: done.size,
+        remaining: state.items.length,
+        pending: state.items.length,
+        reason
+      }
+    }
+    // 全部成功：清零（需求⑤）。只移除「确实渲染进已发分条」的条目——
+    // 万一渲染侧漏掉了某条（键不一致/归一化丢字段），它必须留下重试，不能被一句「成功」清空。
+    if (state.items.length > 0) {
+      log(`⚠️ 攒批发送成功但仍有 ${state.items.length} 条未进入任何分条（键不一致），保留待下次重试：${state.items.slice(0, 3).map((entry) => entry.key).join(',')}`)
+    } else {
+      state.windowStart = 0
+    }
+    // 需求⑫②：窗口内的这次成功释放记在 lastEarlyAt 上——同一窗口不再发第二次；
+    // 只有「整批都发完」才算释放（部分成功留下的条目仍要按失败语义立刻重试）。
+    if (state.items.length === 0 && earlyEnabled(cfg.config)) {
+      const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute)
+      if (!win.disabled && win.active) state.lastEarlyAt = win.openAt
+    }
+    state.lastSentAt = nowMs
+    state.lastSentCount = done.size
+    state.lastFlush = { at: nowMs, count: state.lastSentCount, messages: rendered.messages, reason }
+    state.lastError = null
+    state.quietSuppressed = false
+    const persisted = writeState(state)
+    log(`📤 攒批已发：${state.lastSentCount} 条线报 / ${rendered.messages} 条消息（原因 ${reasonText(reason)}）`)
+    if (!persisted) log('⚠️ 攒批已发出但状态清零未落盘：下次检查可能重发同一批（请检查磁盘/权限）')
+    return {
+      sent: true,
+      count: state.lastSentCount,
+      messages: rendered.messages,
+      reason,
+      title: rendered.title,
+      persisted,
+      pending: 0
+    }
+  }
+
+  // 发送/入队共用的临界区外壳：拿锁 → 心跳 → 执行 → 停心跳 → 按 token 释放。
+  async function runLocked (fn) {
+    const lock = acquireLock(lockPath, log)
+    if (!lock.ok) return { sent: false, busy: lock.reason === 'busy', reason: 'busy', error: null }
+    const beat = setInterval(() => { refreshLock(lockPath, lock.token) }, LOCK_HEARTBEAT_MS)
+    if (typeof beat.unref === 'function') beat.unref()
+    try {
+      return await fn()
+    } finally {
+      clearInterval(beat)
+      releaseLock(lockPath, lock.fd, lock.token)
+    }
+  }
+
+  async function flush ({ manual = false, reason = 'manual' } = {}) {
+    return runLocked(async () => {
+      const read = readState()
+      if (read.fatal) return { sent: false, reason: 'state-unreadable', fatal: true, pending: null }
+      const nowMs = now()
+      const result = await flushLocked(read.state, nowMs, { manual, reason })
+      return { ...result, due: reason }
+    })
+  }
+
+  async function maybeFlush () {
+    return runLocked(async () => {
+      const read = readState()
+      if (read.fatal) return { sent: false, reason: 'state-unreadable', fatal: true, pending: null }
+      const state = read.state
+      const nowMs = now()
+      const cfg = effectiveConfig(state)
+      const due = evaluateDue({ state, config: cfg.config, nowMs })
+      if (!due.due) {
+        // 静默期内「本该发」的批次打上补发标记（07:00 之后第一轮补发）；顺带记住 lastGoodConfig。
+        let changed = rememberConfig(state, cfg.config)
+        if (due.reason === 'quiet' && state.items.length > 0 && !state.quietSuppressed) {
+          state.quietSuppressed = true
+          changed = true
+        }
+        if (changed) writeState(state)
+        return { sent: false, reason: due.reason, pending: state.items.length }
+      }
+      if (rememberConfig(state, cfg.config)) writeState(state)
+      const result = await flushLocked(state, nowMs, { reason: due.reason })
+      return { ...result, due: due.reason }
+    })
+  }
+
+  // 快速判据：配置**明确关闭**时不必读状态文件（每 5 s 一轮的常驻运行不该为攒批读盘）。
+  // 缺失配置 = 关闭（v3.550 #5）；非法配置里显式 enabled:false 也算关闭；其余交给
+  // status()/maybeFlush 走完整判定（可能靠 lastGood 继续攒批）。
+  function isDisabled () {
+    const read = readConfig()
+    if (read.status === 'missing') return true
+    if (read.status !== 'ok' || !read.ok) return read.explicitDisabled === true
+    return read.config.enabled === false
+  }
+
+  // 需求⑩：可观测。纯读（不写盘），任何时刻都能安全调用。
+  function status () {
+    const read = readState()
+    const state = read.state
+    const cfg = effectiveConfig(state)
+    const nowMs = now()
+    const quiet = quietInfo(nowMs)
+    const next = nextSendAt({ state, config: cfg.config, nowMs })
+    const pending = state.items.length
+    const addedTimes = state.items.map((entry) => entry.addedAt).filter((at) => Number.isFinite(at) && at > 0)
+    return {
+      enabled: !!cfg.config.enabled,
+      config: {
+        timeEnabled: cfg.config.timeEnabled,
+        timeMinutes: cfg.config.timeMinutes,
+        countEnabled: cfg.config.countEnabled,
+        count: cfg.config.count,
+        hourlyEnabled: cfg.config.hourlyEnabled,
+        hourlyMinute: cfg.config.hourlyMinute,
+        hourlySecond: cfg.config.hourlySecond,
+        earlyStartMinute: cfg.config.earlyStartMinute,
+        earlyEndMinute: cfg.config.earlyEndMinute,
+        earlyEnabled: earlyEnabled(cfg.config)
+      },
+      configSource: cfg.source,
+      configErrors: cfg.errors,
+      pending,
+      oldestAt: addedTimes.length ? Math.min(...addedTimes) : null,
+      newestAt: addedTimes.length ? Math.max(...addedTimes) : null,
+      windowStart: state.windowStart || null,
+      lastSentAt: state.lastSentAt || null,
+      lastSentCount: state.lastSentCount || 0,
+      lastFlush: state.lastFlush,
+      lastError: state.lastError,
+      quietSuppressed: state.quietSuppressed === true,
+      lastEarlyAt: state.lastEarlyAt || null,
+      earlyWindow: (() => {
+        if (!earlyEnabled(cfg.config)) return { enabled: false, active: false, openAt: null, closeAt: null }
+        const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute)
+        return { enabled: !win.disabled, active: win.active, openAt: win.openAt || null, closeAt: win.closeAt || null }
+      })(),
+      quiet: { inQuiet: quiet.inQuiet, endsAt: quiet.todayEndsAt },
+      nextSendAt: next ? next.at : null,
+      nextReason: next ? next.reason : 'empty',
+      stateFile: statePath,
+      configFile: configPath,
+      stateStatus: read.status,
+      stateFatal: read.fatal === true
+    }
+  }
+
+  // 配置写入：先校验全部字段，任何一项非法 ⇒ 不落盘、返回逐项错误（需求②「保持原配置」）。
+  // 基线选择（v3.550 #5）：配置缺失时从 DEFAULTS 起（enabled:false）——不能拿 lastGoodConfig
+  // 当基线，否则「删了配置再 --set count=30」会悄悄把攒批重新打开。
+  function writeConfig (patch) {
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return { ok: false, errors: ['配置必须是 JSON 对象'] }
+    }
+    const currentRead = readConfig()
+    const lastGood = readState().state.lastGoodConfig
+    let base
+    if (currentRead.status === 'missing') base = { ...DEFAULTS }
+    else if (currentRead.ok) base = configFromInput(currentRead.config)
+    else if (currentRead.explicitDisabled) base = { ...DEFAULTS, ...(lastGood || {}), enabled: false }
+    else base = configFromInput(lastGood || DEFAULTS)
+    const merged = { ...base, ...configFromInput(patch) }
+    const validated = validateConfig(merged)
+    if (!validated.ok) return { ok: false, errors: validated.errors, config: null }
+    const payload = { schema: SCHEMA, ...validated.config, updatedAt: now() }
+    ensureDir()
+    const ok = writeAtomic(configPath, JSON.stringify(payload, null, 2), '攒批配置')
+    if (!ok) return { ok: false, errors: [`配置落盘失败（${configPath}）`], config: null }
+    configCache = null
+    return { ok: true, config: validated.config, errors: [] }
+  }
+
+  return {
+    dir,
+    configPath,
+    statePath,
+    lockPath,
+    readConfig,
+    readState,
+    effectiveConfig,
+    isDisabled,
+    status,
+    enqueue,
+    flush,
+    maybeFlush,
+    writeConfig,
+    render: (entries, opts) => renderBatch(entries, opts)
+  }
+}
+
+// readConfig 的 config 已带 schema/updatedAt，写回时只保留可编辑字段（与 Pure.configFromInput 同口径）。
+function configFromInput (input) {
+  return Pure.configFromInput(input)
+}
+
+// 缓存目录（v3.550 #11）：必须与 xbk_app 的 MessageStore.cacheDir 同口径，否则 CLI 写的配置
+// 运行侧读不到（生产 systemd 用 XBK_CACHE_DIR=/home/ubuntu/xbk-prod-cache，CLI 旧实现却落到
+// <仓库>/xianbaoku_cache ⇒ --status 永远显示「未配置」、--set 写完也不生效）。
+//   1) XBK_BATCH_DIR（攒批专用，显式覆盖一切）；
+//   2) XBK_CACHE_DIR（与 MessageStore 一致：**只采纳绝对路径**，相对路径告警并忽略）；
+//   3) <仓库>/xianbaoku_cache（并行 worker 用 xianbaoku_cache_p<XBK_PARALLEL_ID>，与 MessageStore 的
+//      非法值回退目录同名）。
+function resolveDir (env = process.env) {
+  if (env.XBK_BATCH_DIR) return path.resolve(env.XBK_BATCH_DIR)
+  const cache = typeof env.XBK_CACHE_DIR === 'string' ? env.XBK_CACHE_DIR.trim() : ''
+  if (cache) {
+    if (path.isAbsolute(cache)) return path.resolve(cache)
+    if (!warnedRelativeCacheDir) {
+      warnedRelativeCacheDir = true
+      process.stderr.write(`⚠️ XBK_CACHE_DIR 不是绝对路径（${cache}），已忽略；攒批目录按仓库默认解析\n`)
+    }
+  }
+  const parallel = env.XBK_PARALLEL_ID ? `xianbaoku_cache_p${env.XBK_PARALLEL_ID}` : 'xianbaoku_cache'
+  return path.join(__dirname, '..', parallel)
+}
+
+function resolveSendInterval (env = process.env) {
+  const raw = env.XBK_BATCH_SEND_INTERVAL_MS
+  if (raw === undefined || raw === null || raw === '') return DEFAULT_SEND_INTERVAL_MS
+  const value = Number(raw)
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : DEFAULT_SEND_INTERVAL_MS
+}
+
+// ── 发送模块（可注入；CLI 默认 xbk_sendNotify_slim，测试用替身）─────────────────
+function loadSender (env = process.env) {
+  const target = env.XBK_BATCH_SEND_MODULE || path.join(__dirname, '..', 'xbk_sendNotify_slim.js')
+  let mod
+  try {
+    mod = require(target) // nosemgrep（发送模块注入点：默认本仓根，测试/自检才换实现）
+  } catch (err) {
+    throw new BatchError(`推送模块加载失败（${target}）：${safeErrorMessage(err)}`, 3)
+  }
+  if (!mod || typeof mod.sendNotify !== 'function') {
+    throw new BatchError(`推送模块没有导出 sendNotify：${target}`, 3)
+  }
+  return (title, html) => mod.sendNotify(title, html)
+}
+
+// ── CLI ───────────────────────────────────────────────────────────────────────
+const USAGE = `线报攒批推送（xbk-batch）
+
+用法：
+  node scripts/xbk-batch.js --status [--json]        查看配置、待发条数、最早一条、上次/下次发送
+  node scripts/xbk-batch.js --flush-now [--preview]  立刻把攒的发掉（用户主动行为，不受夜间静默限制）
+  node scripts/xbk-batch.js --tick [--json]          到点就发（建议 cron 每分钟一次，负责 07:00 补发）
+  node scripts/xbk-batch.js --config [--json]        查看当前生效配置与校验错误
+  node scripts/xbk-batch.js --set k=v[,k=v...]       修改配置（全部合法才落盘，非法时逐项报错且保持原配置）
+
+配置项（默认值）：
+  enabled=false        总开关；false = 完全回到逐条立即推送
+  timeEnabled=true     是否启用「时间」触发
+  timeMinutes=10       时间阈值：1–120 的整数（分钟）
+  countEnabled=true    是否启用「条数」触发
+  count=20             条数阈值：5–50 的整数（条）
+  hourlyEnabled=false  是否启用「整点定点」触发（每小时的第几分第几秒）
+  hourlyMinute=0       整点定时的分：0–59 的整数（0 = 整点）
+  hourlySecond=0       整点定时的秒：0–59 的整数（0 = 0 秒）
+  earlyStartMinute=55  提前释放窗口起点（A）：0–59 的整数（每小时 A 分立刻发一次）
+  earlyEndMinute=10    提前释放窗口终点（B）：0–59 的整数（下一小时 B 分恢复；A=B 关闭该功能）
+
+环境变量：
+  XBK_BATCH_DIR                 状态/配置目录（默认读 XBK_CACHE_DIR 的绝对路径，否则 <仓库>/xianbaoku_cache）
+  XBK_BATCH_CONFIG              配置文件路径（默认 <XBK_BATCH_DIR>/batch.config.json）
+  XBK_BATCH_SEND_MODULE         推送模块路径（默认 <仓库>/xbk_sendNotify_slim.js）
+  XBK_BATCH_SEND_INTERVAL_MS    多条消息之间的间隔（默认 3000 ms）
+
+夜间静默固定 02:00–07:00（北京时间）：这 5 小时一条都不发，07:00 第一次检查时补发。
+生产部署请显式带 XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache（与 systemd 的 XBK_CACHE_DIR 同一个目录）。
+`
+
+function printJson (value) {
+  process.stdout.write(JSON.stringify(value) + '\n')
+}
+
+async function main (argv = process.argv.slice(2), env = process.env) {
+  const has = (flag) => argv.includes(flag)
+  const valueOf = (flag) => {
+    const at = argv.indexOf(flag)
+    return at >= 0 ? argv[at + 1] : undefined
+  }
+  const runtime = createRuntime({
+    dir: resolveDir(env),
+    env,
+    log: (line) => process.stderr.write(line + '\n')
+  })
+  try {
+    if (argv.length === 0 || has('--help') || has('-h')) {
+      process.stdout.write(USAGE)
+      return 0
+    }
+    if (has('--config')) {
+      const read = runtime.readConfig()
+      if (has('--json')) { printJson(read); return read.ok ? 0 : 2 }
+      const st = runtime.status()
+      process.stdout.write(`配置文件：${runtime.configPath}\n${formatStatus(st)}\n`)
+      return st.configErrors.length ? 2 : 0
+    }
+    if (has('--set')) {
+      const parsed = parseSetArgs(valueOf('--set'))
+      if (parsed.errors.length) {
+        process.stderr.write(parsed.errors.join('\n') + '\n')
+        return 2
+      }
+      const written = runtime.writeConfig(parsed.patch)
+      if (!written.ok) {
+        process.stderr.write('配置未修改（保持原配置）：\n' + written.errors.map((e) => `  ❌ ${e}`).join('\n') + '\n')
+        process.stderr.write(USAGE)
+        return 2
+      }
+      process.stdout.write(`✅ 配置已保存：${runtime.configPath}\n${formatStatus(runtime.status())}\n`)
+      return 0
+    }
+    if (has('--status')) {
+      const st = runtime.status()
+      if (has('--json')) { printJson(st); return 0 }
+      process.stdout.write(formatStatus(st) + '\n')
+      return 0
+    }
+    if (has('--flush-now')) {
+      if (has('--preview')) {
+        const read = runtime.readState()
+        const rendered = renderBatch(read.state.items, { now: Date.now() })
+        printJson({ preview: true, pending: read.state.items.length, messages: rendered.messages, title: rendered.title, chunks: rendered.chunks.map((c) => ({ index: c.index, count: c.items.length, bytes: c.bytes, chars: c.chars })) })
+        return 0
+      }
+      const withSender = createRuntime({ dir: resolveDir(env), env, log: (line) => process.stderr.write(line + '\n'), send: loadSender(env) })
+      const result = await withSender.flush({ manual: true, reason: 'manual' })
+      if (result.busy) { process.stderr.write('另一处正在发送，本次未发（条目仍在）\n'); return 0 }
+      if (result.fatal) { process.stderr.write('攒批状态文件过大/无法安全读取：本次拒绝写入（请人工检查 batch.state.json）\n'); return 1 }
+      if (result.reason === 'empty') { process.stdout.write('没有待发线报，未发送。\n'); return 0 }
+      if (result.error) {
+        process.stderr.write(`攒批发送失败：${result.message}（已发 ${result.sentCount || 0} 条，剩余 ${result.remaining} 条待重试）\n`)
+        return 3
+      }
+      process.stdout.write(`已发送：${result.count} 条线报 / ${result.messages} 条消息\n`)
+      return 0
+    }
+    if (has('--tick')) {
+      const st = runtime.status()
+      if (st.stateFatal) {
+        process.stderr.write('攒批状态文件过大/无法安全读取：本轮拒绝写入（请人工检查 batch.state.json）\n')
+        return 1
+      }
+      if (!st.enabled || st.pending === 0) {
+        if (has('--json')) printJson({ sent: false, reason: st.enabled ? 'empty' : 'disabled', pending: st.pending, configErrors: st.configErrors })
+        else process.stdout.write(`未发送：${st.enabled ? '没有待发线报' : '攒批已关闭'}${st.configErrors.length ? `（配置不合法：${st.configErrors.join('；')}）` : ''}\n`)
+        return st.configErrors.length ? 2 : 0
+      }
+      const withSender = createRuntime({ dir: resolveDir(env), env, log: (line) => process.stderr.write(line + '\n'), send: loadSender(env) })
+      const result = await withSender.maybeFlush()
+      if (has('--json')) { printJson(result); return result.error ? 3 : 0 }
+      if (result.sent) process.stdout.write(`已发送：${result.count} 条 / ${result.messages} 条消息（${reasonText(result.reason)}）\n`)
+      else process.stdout.write(`未发送：${reasonText(result.reason)}${result.pending !== undefined ? `（待发 ${result.pending} 条）` : ''}\n`)
+      return result.error ? 3 : 0
+    }
+    process.stderr.write(`未知参数：${argv.join(' ')}\n\n${USAGE}`)
+    return 2
+  } catch (err) {
+    const code = err instanceof BatchError ? err.exitCode : 1
+    process.stderr.write(`xbk-batch 失败（退出码 ${code}）：${safeErrorMessage(err)}\n`)
+    return code
+  }
+}
+
+if (require.main === module) {
+  process.stdout.on('error', (err) => {
+    if (err && err.code === 'EPIPE') process.exit(0)
+    throw err
+  })
+  main().then((code) => { process.exitCode = code }).catch((err) => {
+    process.stderr.write(`xbk-batch 未捕获失败：${safeErrorMessage(err)}\n`)
+    process.exitCode = 1
+  })
+}
+
+module.exports = {
+  SCHEMA,
+  LIMITS,
+  DEFAULTS,
+  FILES,
+  QUIET_START_HOUR,
+  QUIET_END_HOUR,
+  DEFAULT_SEND_INTERVAL_MS,
+  MAX_PENDING,
+  BatchError,
+  parseIntValue,
+  validateConfig,
+  quietInfo,
+  shanghaiClock,
+  hourlyOccurrenceAtOrAfter,
+  earlyWindowInfo,
+  earlyEnabled,
+  nextDeadline,
+  quietCarryDue,
+  evaluateDue,
+  nextSendAt,
+  emptyState,
+  normalizeState,
+  toEntry,
+  itemKeyOf,
+  renderBatch,
+  createRuntime,
+  resolveDir,
+  resolveSendInterval,
+  loadSender,
+  formatTime,
+  formatTimeSec,
+  formatStatus,
+  reasonText,
+  parseSetArgs,
+  safeErrorMessage,
+  lockTokenOf,
+  lockHolderAlive,
+  acquireLock,
+  releaseLock,
+  refreshLock,
+  main,
+  USAGE
+}

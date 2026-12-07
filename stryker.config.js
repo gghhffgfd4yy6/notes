@@ -57,7 +57,10 @@ module.exports = {
     // v3.284：scripts/console.js 网页控制台（readStatus/formatStatus 复用 + spawn 编排）。
     // 被 require 的 scripts/status.js 在其加载链上 ⇒ 与 status.js 同理列入 mutate 目标，
     // 避免「加载链上的生产文件零变异覆盖」（同 F-01 口径）。
-    'scripts/console.js'
+    'scripts/console.js',
+    // v3.550（三路复审第 12 条）：攒批的纯判定层单独成模块，进 CI 矩阵 batch-pure 段；
+    // 这里同步列入本地 mutate 全集（校验 0.6 要求两处文件集完全一致）。
+    'scripts/xbk-batch-pure.js'
   ],
   coverageAnalysis: 'off',
   // 纯 JS 项目无需类型检查注入。CI run #120 根因：ranges 行数元校验

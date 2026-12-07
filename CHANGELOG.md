@@ -3036,3 +3036,99 @@ push.json 拉取改条件请求（g1）：内容未修改（304）的轮次整�
   - S9383：`main().then(...)` 与异步用例汇总 IIFE 各补 `.catch`（不再留悬空拒绝）；S7773：3 处 `parseInt` → `Number.parseInt`。
   - Codacy：`test_digest.js` 按本仓「测试夹具整文件登记」口径进 `.codacy.yml`（12 条 pathtraversal 全是 mkdtemp 私有目录 + 字面量文件名，1 条 non-literal RegExp 是 safeRe 替身）；`scripts/xbk-digest.js` 的令牌只读、`--preview-out` 落盘、推送模块注入点三处按行级 `// nosemgrep（理由）` 登记。
 - **测试（`TZ=UTC`）**：`test_digest.js` 89/89 全绿（例数与 v3.548 相同，只改判据实现与 2 条正向对照）。
+
+## v3.549
+
+新增 `scripts/xbk-batch.js`（线报攒批推送）：过滤通过后不再立刻单条推送，先攒着（原子落盘），
+达到条件再发一条合集；`enabled=false`（默认）时逐条推送路径一行未改。需求与验收见 `xbk-batch-spec.md`，
+用法/配置/部署见 `XBK_BATCH.md`，契约见 `SYSTEM_CONTRACT.md`「线报攒批（xbk-batch）」。
+
+- **三种触发，各自可单独启用，组合时谁先到就发**：
+  - 间隔：`timeMinutes` 1–120 整数分钟，从本批第一条入队起算（后续入队不把计时往后推）；
+  - 条数：`count` 5–50 整数条；
+  - **整点定点（主用法）**：`hourlyMinute` 0–59、`hourlySecond` 0–59 整数，如「45 分 0 秒」= 每小时 45:00:00
+    把这一小时攒的全部合成合集发出。**只开定点、把间隔与条数都关掉**是合法配置：其它两个条件完全不参与，
+    到点没攒到东西就不发；09:46 才来的条目赶不上 09:45，等 10:45；进程在 09:45 没运行、09:47 起来时补发一次（不跳过这一小时）。
+- **提前释放窗口（第 12 条，默认开启 A=55 / B=10）**：每小时 A 分（09:55:00）不管间隔/条数/整点是否满足，
+  立刻把当前攒的全部发出（只有 1 条也发）；从 A 到「下一小时 B 分」（10:10）之间不再因三条规则发第二次；
+  过 B 恢复正常并**重新计时、重新计数**（窗口里进来的条目从 B 起算；被窗口吞掉的整点排到下一个整点，不会过点补发）。
+  窗口长度 `(B−A+60)%60` 分钟（`A=10,B=55` ⇒ 同小时 45 分钟，`A=59,B=0` ⇒ 1 分钟）；**A=B 视为无窗口、功能不生效**
+  （不死锁、不重复发送）。静默 02:00–07:00 优先：窗口落在静默里也不发，07:00 补发，且这次补发算「本窗口已释放」。
+  窗口内失败不写 `lastEarlyAt`，同一窗口内下一次检查立刻重试。
+- **输入合法性**：只接受纯整数（数字或纯数字串）。负数/小数/`2/3`/`5/10`/`1e5`/`0x10`/带符号/任何空格/越界一律非法
+  （间隔与条数从 1 / 5 起，整点定时的分与秒从 0 起）；错误逐项写明字段与合法范围。
+  `--set` 全合法才原子写入，任一项非法 ⇒ 一条都不写、配置保持原样；配置文件被手改成非法值时沿用
+  `batch.state.json.lastGoodConfig`（没有则退化为全关），不会被坏配置静默打开或关掉。
+  三个触发全关 + `enabled=false` 属合法「完全关闭」；`enabled=true` 且三个全关属非法（永远发不出去）。
+- **夜间静默 02:00–07:00（Asia/Shanghai，与宿主 TZ 无关）**：这 5 小时一条都不发（间隔/条数/整点满足也不发，
+  整点落在静默里的 02:30…06:30 一律跳过）；07:00 之后第一次检查补发夜里攒的并清零。手动 `--flush-now` 不受限制。
+- **空批不发 / 发完清零**：待发为 0 时不构造「暂无」消息；全部发送成功后条目清空、窗口起点归零。
+- **合集内容不降级**：直接复用 `xbk-digest` 的 `normalizeItem/dedupeItems/sortItems/packChunks/verifyPack`——
+  完整卡片（时间·分类·价格/标题/正文/打开原文）、标题正文去重、分类截短、无裸 URL、双预算（65,023 B / 38,500 字）
+  按整条分条。`test_batch.js` 用「同一批条目必须产出与 `packChunks` 逐字相同的 HTML」锁死这一点。
+- **不丢**：入队成功 = 条目已原子落盘（`batch.state.json`，写临时文件 + fsync + rename）；发送失败时**只移除
+  已成功发出的分条里的条目**，其余保留重试（180 条切 4 条消息、第 2 条失败：只丢已发的 52 条，重试后 180 条各出现一次）；
+  进程/服务器重启后从状态文件恢复；同一身份重复入队只算一次。坏状态先把原文留 `batch.state.json.corrupt-<ts>` 再继续。
+- **失败之后的语义（显式锁定）**：条数触发失败 ⇒ 条目全留、计数条件仍成立，下一次检查（约 1 分钟）直接重试，
+  不需要「攒到 60 条」；间隔触发失败 ⇒ `windowStart` 不推进不归零，仍判「时间到」；整点定点失败 ⇒ **不标记这一小时已发**
+  （不写 `lastSentAt`/`lastFlush`），同一小时内立刻重试，绝不干等到下一个小时；部分成功 ⇒ 只移除已成功分条的条目、
+  不重发不遗漏；失败后重启 ⇒ 条目/窗口/`lastError` 都在状态文件里、条件仍成立并照常重试；只有全部成功才清零。
+- **不做退避（有意为之）**：没有加 1/2/5/10 分钟递增的隐藏退避——用户口径是「下一次检查就重试」。代价是通道长故障时
+  会按检查频率撞接口（常驻约 5 s/轮，cron 1 分钟/轮）；缓解是失败告警限频（30 分钟一条）+ 可用 cron 控制频率 +
+  可 `--set enabled=false` 暂关（条目保留）。若将来要退避，应在检查侧按连续失败次数跳过，而不是挪 `windowStart`。
+- **可观测**：`--status [--json]` 给出待发条数、最早一条时间、上次发送时间与条数、下次预计发送时间与原因
+  （时间到/条数到/整点定时到/静默结束补发/等待触发条件，整点模式精确到秒）、夜间静默状态、上次失败原因与配置错误。
+- **接线（xbk_app.js）**：`_runLocked` 在抓取**之前**调用 `_runBatchTick`（304 轮也要能 07:00 补发与整点到点）；
+  `_runPush` 首行调用 `_runBatchPush`——关闭时返回 false，原顺序/并行/间隔/模板/失败语义与日志完全不变；
+  开启时先 `_preparePush`（沿用 maxPerRun 截断与身份键）、入队、把受理条目写进判重缓存（下轮不再抓同一批），
+  再按触发条件发送。入队失败不写缓存、按失败收尾（退出码非 0，下轮重试）；临界区被另一处占用时先等 3 s，
+  仍占用则本轮跳过（不写缓存、不假报失败）；发送失败另发一条限频告警并写 run.log ERROR。
+- **测试（`TZ=UTC`）**：`test_batch.js` 66 例 —— 数字边界（合法/非法/范围文案）、整点定时的分/秒边界（0/59 合法，
+  60/`-1`/`1.5`/`5/10` 被拒并写明 0–59）、只开定点的主用法（09:44:59 不发、09:45:00 发并清零、09:46 之后等 10:45、
+  到点空批不发、02:30 静默不发而 07:00 补发、三条件同开谁先到、跨小时跨日时刻计算）、默认值与未知字段、
+  非法配置不落盘且回落 lastGoodConfig、组合语义（只时间/只条数/谁先到/窗口起点）、静默（01:59 不发、
+  02:00–06:59 够条数也不发、07:00 补发并清零、静默内手动可发）、空批不发、发完清零、合集与 xbk-digest 同 HTML、
+  外观不降级、200 条双预算分条守恒、关闭开关（运行时 disabled + 应用分支返回 false + 三个触发全关时交回逐条）、
+  失败不丢（整批重试全发、多分条中途失败）、失败之后语义 5 例（条数条件仍成立下一次就重试、`windowStart` 只在成功后归零、
+  整点失败不标记这一小时且同小时重试、部分成功只丢已发段、失败后重启条目与窗口原样）、重启不丢、坏状态留证、入队幂等、状态四项、
+  `xbk_app` 集成缝（入队写判重缓存/到阈值即发/只开定点也接管/dry-run 零写入）、CLI 端到端
+  （`--set`/`--status`/`--flush-now`/`--tick`、非法 `--set` 退出 2 且配置不变、发送失败退出 3 且条目保留，全部注入
+  `test_support/batch-fake-sender.js` 替身，不发真实消息）。
+- **登记**：套件进 `test_suites.js` 与 `stryker.tap.config.js`（非 integration/mutationSkip）；`scripts/xbk-batch.js`
+  与因它进入运行链的 `scripts/xbk-digest.js` 都在 `scripts/check-mutation-ranges.js` 的 `MUTATION_EXEMPT` 显式登记
+  （零变异覆盖的已知缺口，理由与调用方覆盖写在表里）。`xbk_function_v3.js` 版本头新增一行 ⇒ `v3-entry` 行段 1-842 → 1-843。
+- **回退**：`node scripts/xbk-batch.js --set enabled=false`（或删 `batch.config.json`）即回到逐条立即推送；
+  不涉及过滤规则、单条模板与缓存格式，回退不需要迁移数据。
+
+## v3.550
+
+xbk-batch 三路复审 13 条 must-fix（同一 worktree 追加提交，每条都有「旧码红、新码绿」回归）。
+
+- **07:00 补发跨重启可用（#1）**：不再依赖运行期标记 `quietSuppressed`（它只在进程于 02:00–07:00 跑过且有待发条目时才置位）。
+  改为 `quietCarryDue`：待发条目里最早 `addedAt` 早于当天 07:00 就补发。复现：01:00 入队 3 条、整夜不跑、07:00 第一轮，
+  旧码 `{sent:false,reason:'waiting',pending:3}`，新码 `{sent:true,reason:'quiet-end',pending:0}`。
+- **落盘失败 fail-closed（#2）**：`withState` 写盘失败返回 `ok:false`/`persisted:false`；`xbk_app` 据此不写 `pushedKeys`、
+  不计 `push.success`、按失败收尾。旧码 enqueue 返回 `ok:true` ⇒ 条目只在内存里，重启后 `pending=0`。
+- **拿不到锁不得假报成功（#3）**：6×500 ms 重试后仍 busy ⇒ 计失败、`ctx.errors` 记一条、`_setPendingWork(['batch-lock-busy'])`
+  ⇒ 下一轮 `_forceFullFetch`、`_isTrustedNotModified` 为 false，不会因 304 跳过。
+- **锁不会重复发送（#4）**：`batch.lock` 改为 `pid:进程启动时钟` token；只有 mtime 陈旧**且**持有者进程已不在才回收
+  （rename 认领 + 复检），发送期间每 30 s 刷新 mtime，释放只删自己的 token。回归：发送中把 mtime 拨老 10 分钟，第二实例仍 busy。
+- **关闭开关不被绕过（#5）**：配置文件缺失 ⇒ 一律 `enabled:false`（不回退 `lastGoodConfig` 的 `enabled:true`）；
+  文件里显式 `enabled:false` 时其它字段非法也按关闭生效（`configSource='file-disabled'`）；修正 `validateConfig` 注释。
+- **测试时钟确定（#6）**：`_batchRuntime()` 注入 `this._batchNow`（闭包转发）。集成用例固定 03:00 CST：03:00 不发、07:00 补发。
+- **状态人话（#7/#8）**：只开条数未达标写「攒满 20 条才发（当前 7 条，还差 13 条）」；关闭但队列非空写
+  「这 7 条不会自动发送：用 --flush-now 手动发，或重新开启」，`下次预计` 写「—（攒批已关闭）」。
+- **文档主用法（#9）**：`XBK_BATCH.md` / `README.md` 的只开定点命令补 `earlyStartMinute=earlyEndMinute`（否则默认 :55 窗口
+  会在 :45 之外再发一次），并加「照文档命令每小时仅一次（09:45 发、09:55 不发）」用例。所有 `--set`/cron 示例带
+  `XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache`。
+- **批次层脱敏（#10）**：`lastError`/日志/告警统一走 `xbk_failure_policy.summarizeError`；`normalizeState` 对旧状态里的
+  `lastError.message` 读时再抹一次。回归断言 `appToken=AT_SECRET_123&token=TKN_SECRET_456` 不出现在状态文件/日志/`--status`。
+- **缓存目录同口径（#11）**：`resolveDir` = `XBK_BATCH_DIR` > `XBK_CACHE_DIR`（只认绝对路径）> 仓库默认
+  `xianbaoku_cache(_p<id>)`，与 `MessageStore.cacheDir` 一致；CLI 与运行时同目录集成用例。
+- **变异覆盖（#12）**：纯判定（配置校验/静默/整点与提前释放窗口/触发判定/下次预计/人话状态）拆到
+  `scripts/xbk-batch-pure.js`，新增 `batch-pure` 变异段（TAP 档 perTest，`EXPECTED_SEGMENTS` 同步）；`scripts/xbk-batch.js`
+  只剩 IO 编排，继续在 `MUTATION_EXEMPT` 登记为已知缺口。
+- **状态读取悬崖（#13）**：`readJsonFile` 传 `openNonBlocking:true`（FIFO 不阻塞）；状态 >32 MiB 时 fail-closed
+  （不写空 `.corrupt`、不用空状态覆盖原文件）；待发硬上限 5000 条。
+- **测试**：`test_batch.js` 66 → 86 例（新增 20 例：16 条 must-fix 回归 + 4 条边界/上限）。`v3-entry` 行段 1-843 → 1-844
+  （版本头新增一行）。

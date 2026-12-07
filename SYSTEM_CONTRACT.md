@@ -157,6 +157,51 @@
   5 = 推送失败；0 = 成功或预览。0 条不是失败，带 `--send` 也不发空消息。
 - **令牌**：只用于 `Authorization` 头，不打印、不写日志、不进出错信息。
 
+## 线报攒批（xbk-batch）
+
+`scripts/xbk-batch.js` 的对外契约（实现细节与配置表见 `XBK_BATCH.md`）：
+
+- **开关**：`batch.config.json` 的 `enabled` 默认 `false`。关闭时运行入口完全不进入攒批分支——逐条推送的
+  顺序/并行/间隔/模板/失败语义与日志逐字不变（需求第 8 条）。
+- **触发**：`timeMinutes` 1–120 整数分钟（从本批第一条入队起算）、`count` 5–50 整数条、整点定点
+  `hourlyMinute` / `hourlySecond`（各 0–59 整数，每小时的第几分第几秒）；`timeEnabled` / `countEnabled` /
+  `hourlyEnabled` 各自可关，开多个时「谁先到就发」；只开定点时其它两个条件完全不参与（到点发这一小时攒的，
+  没攒到就不发）。另有提前释放窗口 `earlyStartMinute`（A，默认 55）/ `earlyEndMinute`（B，默认 10）：
+  A 分到点不管其它规则立刻发（1 条也发），A→下一小时 B 之间不再发第二次，过 B 重新计时计数；A=B 表示关闭窗口。
+  三条触发都关、窗口也关（A=B）且 `enabled=true` 属非法配置；同样条件下 `enabled=false` 属合法的「完全关闭」。
+- **输入**：只接受纯整数（数字或纯数字串；间隔与条数从 1/5 起，整点定时的分与秒从 0 起）。
+  负数/小数/`2/3`/`5/10`/`1e5`/带符号/带空格/越界一律非法；
+  非法时逐项返回原因（含合法范围），**配置不落盘、不生效**；配置文件被手改成非法值时沿用上一次合法配置
+  （`batch.state.json.lastGoodConfig`），没有则退化为全关（安全默认）。
+  **关闭开关优先（v3.550）**：配置文件**不存在** ⇒ 一律按 `enabled=false` 处理（不得回退到
+  `lastGoodConfig` 的 `enabled:true`）；文件里显式写 `enabled:false` 时，其它字段再非法也按关闭生效，
+  不整份回退成开启。
+- **窗口失败语义**：窗口内发送失败不写 `lastEarlyAt`（不标记本窗口已释放），同一窗口内下一次检查立刻重试。
+- **夜间静默**：02:00–07:00（Asia/Shanghai，固定 5 小时）一条都不发（条数满足、整点到点、窗口开启也不例外）；
+  07:00 之后第一次检查补发夜里攒的并清零；手动发送（`--flush-now`）不受限制。
+  补发判据是**数据本身**（待发条目里最早一条的 `addedAt` 早于当天 07:00），不依赖「静默期进程跑过」的
+  运行期标记 ⇒ 服务器整夜没跑、重启后第一轮同样补发。
+- **空批不发 / 发完清零**：待发为 0 时不构造消息；全部发送成功后条目清空、`windowStart` 归零。
+- **内容**：复用 `scripts/xbk-digest.js` 的 `normalizeItem` / `dedupeItems` / `sortItems` / `packChunks` /
+  `verifyPack`——排版、条目字段、双预算分条（65,023 字节 / 38,500 字符）与「线报时段汇总」逐字一致。
+- **不丢**：入队成功 = 条目已原子落盘（落盘失败返回 `ok:false`/`persisted:false`，调用方不得写判重缓存、
+  不得计成功）；发送失败时只移除「已成功发出的分条」里的条目，其余保留重试；
+  进程/服务器重启后从 `batch.state.json` 恢复；同一身份重复入队只算一次。
+  状态文件超过 32 MiB 上限时 **fail-closed**（不写空 `.corrupt` 副本、不用空状态覆盖原文件），
+  待发条目原样留给人工处理。
+- **可观测**：`--status [--json]` 给出待发条数、最早一条时间、上次发送时间与条数、下次预计发送时间与原因、
+  配置错误、上次失败原因。只开条数且未达阈值时「下次预计」写成「攒满 N 条才发（当前 X 条，还差 Y 条）」；
+  关闭但队列非空时明确写出「不会自动发送」与 `--flush-now` / 重新开启两条出路。
+  状态/配置/锁三个文件都在缓存目录（`batch.state.json` / `batch.config.json` / `batch.lock`）。
+- **缓存目录**：CLI 与运行入口同口径——`XBK_BATCH_DIR` > `XBK_CACHE_DIR`（只认绝对路径）> 仓库默认
+  `xianbaoku_cache`；生产 systemd 用 `XBK_CACHE_DIR=/home/ubuntu/xbk-prod-cache`，cron/CLI 示例必须显式带
+  `XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache`。
+- **临界区**：`batch.lock` 为 `O_EXCL` + 持有者 token（`pid:进程启动时钟`）；只有 mtime 陈旧**且**持有者进程
+  已不在才回收，发送期间每 30 s 刷新 mtime；释放只删自己的 token。拿不到锁的入队按失败处理并登记待办
+  （下一轮强制全量重抓），不得假报成功。
+- **退出码**：0 成功或无事可做；1 未预期异常；2 配置/用法错误（配置不变）；3 发送失败（条目保留）。
+- **发送模块**：默认 `<仓库>/xbk_sendNotify_slim.js`，`XBK_BATCH_SEND_MODULE` 可注入替身（测试不发真实消息）。
+
 ## 修改检查
 
 - 改判重、缓存、过滤、推送、网络、配置或文件存储：补针对性测试并运行 `npm run check`（= lint → 版本闸门 → 变异行段校验 → 静态扫描 → 源码文本断言（`check:assert-style`）→ 文档行长 → `npm test`；pre-commit 同序，静态扫描 v3.280 起第 4 道、源码文本断言 v3.444 起第 5 道、文档行长 v3.281 引入且 v3.444 起为第 6 道——道数是**当前位置**，与「引入版本」不是一回事：文档行长闸 v3.281–v3.443 一直在第 5 道）。
@@ -165,9 +210,9 @@
 - 变异 runner 的挂死判据是**连续静默 + 总上限**双轨：`run_mutation.js` 中 stdout 或 stderr 每收到数据都会重置 `MUTATION_IDLE_MS`（默认 180s）静默计时器；持续无输出达到该值才触发 kill，总上限 `MUTATION_TIMEOUT`（默认 600s；**必须严格大于静默线**，否则静默线永不先到）仍是硬兜底，不能因为抬高静默线而删除。两条线最终都由子进程 `close` 的真实退出结果结算，慢但持续输出的测试不得被误判为 timeout。 **本地入口 fail-closed**（用户指示 2026-10-16/17）：`npm run test:mutation`（`scripts/local-mutation-guard.js`）与 `node run_mutation.js` 默认拒绝执行并 exit 1，仅 `XBK_ALLOW_LOCAL_MUTATION=1` 显式放行；变异分数与存活清单的判据只在 CI。
 - `commit-msg` 要求原始提交消息第二行是空行，注释行不能替代；Git 的 `--cleanup` 命令行覆盖值不会传给钩子，故不按配置推断清理模式。首行类型前缀和 100 字符上限仍同时生效。
 - 改 `xbk_function_v3.js` / `xbk_sendNotify_slim.js` 等带行段的文件：同步重拆 `.github/workflows/mutation.yml` 行段并跑 `node scripts/check-mutation-ranges.js`。
-- 改 CI 变异运行方式：`mutation.yml` 的矩阵按段选 runner（`config` 字段）——28 段 `stryker.tap.config.js`（TAP + `coverageAnalysis:'perTest'`，报告落 stryker 默认 `reports/mutation/`；PR-1 时 15 段，`scripts/console.js` 拆 12 段后 +12、新增 `filter-store` 后 +1），**`v3-entry` / `storage` / `qinglong-push` / `check-deps` 四段留 `stryker.config.js`**（command）。矩阵共 32 段（28 TAP + 4 command）。触发面：仅 **main 上改动本工作流的 push、手动 dispatch 与每日两次定时**，**不接 `pull_request`**（PR 只跑 `test.yml` 的完整门禁，变异本体不占评审时间）。`storage` 的原因：TAP 档下「变异体导致被测进程崩溃」（`xbk_storage.js` 的 `fd = -1` 哨兵被 UnaryOperator 改成 `+1` ⇒ finally 里 `closeSync(1)` 关掉 stdout）会被 tap-runner 记为 **RuntimeError** 而非 Killed，是该 runner 的语义损失，不得用 shim 包装 `closeSync` 掩盖。
+- 改 CI 变异运行方式：`mutation.yml` 的矩阵按段选 runner（`config` 字段）——30 段 `stryker.tap.config.js`（TAP + `coverageAnalysis:'perTest'`，报告落 stryker 默认 `reports/mutation/`；PR-1 时 15 段，`scripts/console.js` 拆 12 段后 +12、新增 `filter-store` 后 +1），**`v3-entry` / `storage` / `qinglong-push` / `check-deps` 四段留 `stryker.config.js`**（command）。矩阵共 34 段（30 TAP + 4 command；v3.550 新增 `batch-pure`）。触发面：仅 **main 上改动本工作流的 push、手动 dispatch 与每日两次定时**，**不接 `pull_request`**（PR 只跑 `test.yml` 的完整门禁，变异本体不占评审时间）。`storage` 的原因：TAP 档下「变异体导致被测进程崩溃」（`xbk_storage.js` 的 `fd = -1` 哨兵被 UnaryOperator 改成 `+1` ⇒ finally 里 `closeSync(1)` 关掉 stdout）会被 tap-runner 记为 **RuntimeError** 而非 Killed，是该 runner 的语义损失，不得用 shim 包装 `closeSync` 掩盖。
   - `v3-entry` / `qinglong-push` / `check-deps` 是同一条独立根因：变异目标只在**子进程**里被执行（`test_utils_pure.js:449` 的 `execFileSync(node,['-e',fallbackProbe])` 在子进程里 `require('./xbk_function_v3')` 且断言只读子进程 stdout、`test_qinglong_utils.js` spawn `qinglong/xbk_push.js --status`、`test_check_deps.js` spawn `scripts/check-deps.js`），而覆盖 hook 只预加载在被 tap-runner spawn 的测试进程里 ⇒ 父进程无覆盖 ⇒ perTest 判 NoCoverage 且**不运行任何测试**，击杀静默丢失（A5 逐变异体 replay 实测：`v3-entry` **19** 个＝15 NoCoverage + 4 Survived，`qinglong-push` **15**，`check-deps` **3**）。
-  - 这 4 段 score 因此与其余 28 段**不同口径**（未覆盖计入 Survived 而非 NoCoverage），跨段比较必须排除。改 tap 配置或矩阵时同步 `test_ci_skip_suites.js` 的缓存 key 断言并跑 `node scripts/check-mutation-ranges.js`（矩阵解析器允许条目有额外字段）。
+  - 这 4 段 score 因此与其余 30 段**不同口径**（未覆盖计入 Survived 而非 NoCoverage），跨段比较必须排除。改 tap 配置或矩阵时同步 `test_ci_skip_suites.js` 的缓存 key 断言并跑 `node scripts/check-mutation-ranges.js`（矩阵解析器允许条目有额外字段）。
   - **变异超时治理**（v3.361）：`console-part1..12` 的单次等待上限压到 **60s**——矩阵的 `timeout_ms` 下发、由「变异测试」步骤经 CLI `--timeoutMS` 覆盖配置里的 300000ms（不进缓存身份、不需要一次性全量重跑），其余 20 段仍 **300s**。它只改「等多久算超时」，**不改判据**：`Timeout` 仍计入 detected（`分数` = (被杀 + 超时) / 全部变异体），改的是「慢但通过」被记成超时的比例，读分必须与 `真挂死` / `上限触发` 两列一起看。测试侧根因是**收尾泄漏**而不是 await 不回包：`test_console.js` 的 server 在 `listen` 时单点登记、`finally` 里统一收割，并给每条用例挂看门狗——断言提前失败时不得留下监听句柄把事件循环钉住（否则进程打印完汇总也不退出，tap-runner 只能等满上限才杀，单段空等数小时）。段 job 的 fail-closed 守卫（`scripts/mutation-guard.js`）在剥离 `statusReason` **之前**按前缀分类，把 `timeout-stats.json` 写进报告同目录（固定文件名、**先断链再写**，避免跟随符号链接改写链接目标）并随 artifact 上传；日报按 `超时上限` / `真挂死` / `上限触发` 分列，第三类「其他超时」在 `超时` 格里注明，取证缺失或与报告计数不符显示 `—`（不得读作 0）。
   - **变异日报固定一条跟踪 issue**（v3.388）：日报不再每天新建 issue，`scripts/mutation-report.js` 的 `postIssue()` 把当日正文作为评论追加进标题 `🧬 变异测试日报（持续更新）` 的那一条：不存在则创建、存在则 `POST /issues/{n}/comments`、被关闭（`state=closed`）则先 `PATCH state=open` 再追加。**不变量**：① 该标题必须永不匹配 `DAILY_REPORT_TITLE_RE`（`^🧬 变异测试日报 (\d{4}-\d{2}-\d{2})$`，由 `test_mutation_report.js` 双向锁定：跟踪标题不匹配、正则仍匹配按日标题），`findClosableDailyIssues` 另有显式判等兜底，历史清理**不得**关闭跟踪 issue；② 同日去重只看 `<!-- mutation-daily:YYYY-MM-DD -->` 标记（上海自然日）：先看跟踪 issue 的**初始 body**（第一天日报就写在里面，那时还没有评论），再按 `since=<当日 00:00（上海）的 UTC 时刻>` 只拉**当日起**的评论——GitHub 评论列表默认按 id **升序**，仅 `per_page=100` 拿到的是最旧 100 条，累计过百后去重会静默失效；命中则跳过并保持 `{number, html_url, skipped: true}` 返回值形态；③ 只读链路（列表 / 评论查询）失败一律 fail-open（`warn` 后照常发布，去重失败不得吞掉当天日报），写入链路（建 issue / 追评）失败照旧抛错让 job 变红；④ 四个请求各自带 `AbortSignal` 超时，远端响应体不打印、不拼进错误消息（S5145，只记状态码）。列表查询失败时退化回按日标题新建一条，由下一次运行的清理逻辑收掉。
 - 增删 `test_*.js` 或改 `test.yml` 显式步骤：同步 `test_suites.js` 与 `SKIP_SUITES`（由 `test_suite_registry.js`、`test_ci_skip_suites.js` 对账）。

@@ -27,6 +27,7 @@ const SPECIAL_SEGMENTS = {
   'scripts/check-deps.js': ['check-deps'],
   'scripts/status.js': ['status'],
   'scripts/console.js': ['console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13'],
+  'scripts/xbk-batch-pure.js': ['batch-pure'],
   'xbk_filter_store.js': ['filter-store']
 }
 // 拆段边界固定（与 mutation.yml 真实矩阵一致），终点随文件增长自动跟随。
@@ -40,7 +41,9 @@ function buildYml (overrides = {}) {
     'qinglong/xbk_push.js',
     'scripts/check-deps.js',
     'scripts/status.js',
-    'scripts/console.js'
+    'scripts/console.js',
+    // v3.550：攒批纯判定层（与真实矩阵 batch-pure 段同名），否则夹具会把它当「运行链未覆盖」。
+    'scripts/xbk-batch-pure.js'
   ]
   const matrix = productionFiles.map(f => {
     const full = path.join(ROOT, f)
@@ -71,7 +74,8 @@ function buildFullFileYml (omit = null) {
     'qinglong/xbk_push.js',
     'scripts/check-deps.js',
     'scripts/status.js',
-    'scripts/console.js'
+    'scripts/console.js',
+    'scripts/xbk-batch-pure.js'
   ].filter(f => f !== omit)
   const matrix = productionFiles.map(f => {
     const names = SPECIAL_SEGMENTS[f] || [f.replace(/^xbk_/, '').replace(/\.js$/, '').replace(/_/g, '-')]

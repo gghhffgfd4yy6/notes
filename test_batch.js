@@ -1,0 +1,1843 @@
+#!/usr/bin/env node
+'use strict'
+// scripts/xbk-batch.js 与 xbk_app 集成缝的套件（线报攒批推送）。
+//
+// 覆盖重点（与 xbk-batch-spec.md 的验收条目一一对应）：
+//   ① 数字边界：时间 1/2/120 合法、0/121/1.5/-5/'2/3' 非法；条数 5/50 合法、4/51/0/2.5 非法；
+//      非法时逐项可读原因（含合法范围）且配置不变。
+//   ② 组合语义：只开时间 / 只开条数 / 两个都开（谁先到就发）。
+//   ③ 静默：01:59 不发、02:00–06:59 不发（条数已够也不发）、07:00 补发夜里攒的并清零。
+//   ④ 空批不发；⑤ 发完清零；⑥ 手动立即发（不受静默限制）。
+//   ⑦ 合集排版与 xbk-digest 逐字一致（同一份条目渲染结果相同）+ 双预算分条守恒。
+//   ⑧ 关闭开关：enabled=false 时运行时不发送，且 xbk_app 的攒批分支返回 false（走原逐条路径）。
+//   ⑨ 失败不丢（整批失败 / 多分条中途失败都只丢「已发出」的部分）、重启不丢（同一目录新实例恢复）。
+//   ⑩ 可观测：待发条数、最早一条、上次发送、下次预计发送与原因。
+//
+// 全部判据落在可执行行为上：不读生产源码文本做断言，不访问网络，不碰生产缓存目录。
+const assert = require('node:assert')
+const fs = require('node:fs')
+const path = require('node:path')
+const { execFile, execFileSync } = require('node:child_process')
+
+const Batch = require('./scripts/xbk-batch.js')
+const Digest = require('./scripts/xbk-digest.js')
+const { createApp } = require('./xbk_app.js')
+
+const CLI = path.join(__dirname, 'scripts', 'xbk-batch.js')
+const BASE = 'https://new.ixbk.net'
+// 固定时钟：2026-12-07（周一）各时刻，全部为 UTC 毫秒；北京时间 = UTC+8。
+const T = (h, m = 0, s = 0) => Date.UTC(2026, 11, 7, h - 8, m, s)
+const T0129 = T(1, 29)
+const T0159 = T(1, 59)
+const T0200 = T(2, 0)
+const T0359 = T(3, 59)
+const T0659 = T(6, 59)
+const T0700 = T(7, 0)
+const T0900 = T(9, 0)
+const T0910 = T(9, 10)
+
+let passed = 0
+let failed = 0
+const failures = []
+
+function check (name, fn) {
+  try {
+    fn()
+    passed += 1
+  } catch (e) {
+    failed += 1
+    failures.push(`${name} :: ${e.message}`)
+  }
+}
+
+const asyncCases = []
+function checkAsync (name, fn) {
+  asyncCases.push({ name, fn })
+}
+
+// ---------------- 夹具 ----------------
+function mkRaw (id, over = {}) {
+  return {
+    id,
+    title: `线报 ${id} 9.9元包邮`,
+    content: `正文 ${id}`,
+    datetime: '2026-12-07',
+    shorttime: '09:00',
+    shijianchuo: Math.floor(T0900 / 1000) + id,
+    catename: '酷安',
+    price: '9.9',
+    url: `/kuan/${id}.html`,
+    ...over
+  }
+}
+
+function tmpDir () {
+  return fs.mkdtempSync(path.join(__dirname, '.tmp-batch-'))
+}
+
+function mkRuntime (dir, { now = () => T0900, sender, config } = {}) {
+  const sent = []
+  const logs = []
+  const runtime = Batch.createRuntime({
+    dir,
+    env: {},
+    now,
+    log: (line) => logs.push(line),
+    send: sender === undefined
+      ? async (title, html) => { sent.push({ title, html }) }
+      : sender
+  })
+  if (config) {
+    const written = runtime.writeConfig(config)
+    assert.ok(written.ok, `夹具配置写入失败：${JSON.stringify(written.errors)}`)
+  }
+  return { runtime, sent, logs, dir }
+}
+
+function readConfigText (dir) {
+  return fs.readFileSync(path.join(dir, 'batch.config.json'), 'utf8')
+}
+
+function cleanup (dir) {
+  try { fs.rmSync(dir, { recursive: true, force: true }) } catch (e) { /* 已删 */ }
+}
+
+// ---------------- ① 数字边界 ----------------
+check('① 时间边界：1/2/120 合法，0/121/1.5/-5/"2/3"/"1e5"/" 5"/"+5" 非法', () => {
+  for (const value of [1, 2, 120, '1', '120']) {
+    const read = Batch.parseIntValue(value, 'timeMinutes', Batch.LIMITS.timeMinutes)
+    assert.ok(read.ok, `${JSON.stringify(value)} 应合法`)
+    assert.strictEqual(read.value, Number(value))
+  }
+  for (const value of [0, 121, 1.5, -5, '2/3', '1e5', ' 5', '5 ', '+5', '0x10', '', null, true, {}]) {
+    const read = Batch.parseIntValue(value, 'timeMinutes', Batch.LIMITS.timeMinutes)
+    assert.ok(!read.ok, `${JSON.stringify(value)} 应非法`)
+    assert.ok(/1–120/.test(read.error), `错误应写明合法范围，实际：${read.error}`)
+  }
+})
+
+check('① 条数边界：5/50 合法，4/51/0/2.5 非法', () => {
+  for (const value of [5, 50, '5', '50']) {
+    assert.ok(Batch.parseIntValue(value, 'count', Batch.LIMITS.count).ok, `${JSON.stringify(value)} 应合法`)
+  }
+  for (const value of [4, 51, 0, 2.5, '4', '51', '2/3']) {
+    const read = Batch.parseIntValue(value, 'count', Batch.LIMITS.count)
+    assert.ok(!read.ok, `${JSON.stringify(value)} 应非法`)
+    assert.ok(/5–50/.test(read.error), `错误应写明合法范围，实际：${read.error}`)
+  }
+})
+
+check('① 整数以外的数字一律非法：NaN/Infinity/极大值不算纯正整数', () => {
+  for (const value of [NaN, Infinity, Number.MAX_SAFE_INTEGER, '99999999999999999999']) {
+    assert.ok(!Batch.parseIntValue(value, 'timeMinutes', Batch.LIMITS.timeMinutes).ok, `${value} 应非法`)
+  }
+})
+
+check('① 配置整体：非法时不返回可用配置，逐项列出原因', () => {
+  const bad = Batch.validateConfig({ enabled: true, timeEnabled: true, timeMinutes: 0, countEnabled: true, count: 3 })
+  assert.strictEqual(bad.ok, false)
+  assert.strictEqual(bad.errors.length, 2)
+  assert.ok(bad.errors.some((e) => /timeMinutes/.test(e)))
+  assert.ok(bad.errors.some((e) => /count/.test(e)))
+})
+
+check('① 配置整体：两个触发都关掉且 enabled=true 是非法配置（永远不会发送）', () => {
+  const bad = Batch.validateConfig({ enabled: true, timeEnabled: false, countEnabled: false, earlyStartMinute: 30, earlyEndMinute: 30 })
+  assert.strictEqual(bad.ok, false)
+  assert.ok(/至少需要启用一个触发条件/.test(bad.errors.join('')))
+})
+
+check('① 未知配置项按错误处理（拼错字段不会被静默忽略）', () => {
+  const bad = Batch.validateConfig({ enabled: true, timeEnable: true, timeMinutes: 5 })
+  assert.strictEqual(bad.ok, false)
+  assert.ok(/未知配置项/.test(bad.errors.join('')))
+})
+
+check('① 默认值：关闭、时间 10 分钟、条数 20 条、整点定时关（分/秒 0）', () => {
+  assert.deepStrictEqual({ ...Batch.DEFAULTS }, {
+    enabled: false,
+    timeEnabled: true,
+    timeMinutes: 10,
+    countEnabled: true,
+    count: 20,
+    hourlyEnabled: false,
+    hourlyMinute: 0,
+    hourlySecond: 0,
+    earlyStartMinute: 55,
+    earlyEndMinute: 10
+  })
+  const cfg = Batch.validateConfig({ done: undefined })
+  assert.strictEqual(cfg.ok, false) // done 是未知项
+  const empty = Batch.validateConfig({})
+  assert.strictEqual(empty.ok, true)
+  assert.strictEqual(empty.config.enabled, false)
+  assert.strictEqual(empty.config.timeMinutes, 10)
+  assert.strictEqual(empty.config.count, 20)
+})
+
+check('① 非法配置写入被拒绝且文件保持原样（保持原配置）', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { config: { enabled: true, timeEnabled: true, timeMinutes: 5, countEnabled: true, count: 10 } })
+    const before = readConfigText(dir)
+    for (const patch of [{ timeMinutes: 0 }, { timeMinutes: 121 }, { count: 4 }, { count: 51 }, { timeMinutes: 1.5 }, { count: '2/3' }]) {
+      const written = runtime.writeConfig(patch)
+      assert.strictEqual(written.ok, false, `${JSON.stringify(patch)} 应被拒绝`)
+      assert.ok(written.errors.length > 0)
+      assert.strictEqual(readConfigText(dir), before, '非法写入不得改动配置文件')
+    }
+    // 生效配置仍是原来的合法配置
+    const st = runtime.status()
+    assert.strictEqual(st.enabled, true)
+    assert.strictEqual(st.config.timeMinutes, 5)
+    assert.strictEqual(st.configErrors.length, 0)
+  } finally { cleanup(dir) }
+})
+
+check('① 配置文件被手改成非法值：不静默生效，回落到上一次合法配置并报错', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { config: { enabled: true, timeEnabled: true, timeMinutes: 7, countEnabled: false, count: 20 } })
+    assert.strictEqual(runtime.enqueue([mkRaw(1), mkRaw(2)]).ok, true) // 让状态里记住 lastGoodConfig
+    fs.writeFileSync(path.join(dir, 'batch.config.json'), JSON.stringify({ enabled: true, timeEnabled: true, timeMinutes: 0, countEnabled: false }))
+    const st = runtime.status()
+    assert.strictEqual(st.enabled, true, '非法配置不得把开关关掉')
+    assert.strictEqual(st.config.timeMinutes, 7, '应沿用上一次合法配置')
+    assert.strictEqual(st.configSource, 'last-good')
+    assert.ok(st.configErrors.some((e) => /timeMinutes/.test(e)))
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ② 组合语义 ----------------
+// 纯触发判定的用例把「提前释放窗口」显式关掉（A=B），窗口本身另有专门用例。
+const cfgOf = (over) => ({ ...Batch.DEFAULTS, enabled: true, earlyStartMinute: 55, earlyEndMinute: 55, ...over })
+const stateOf = (count, over = {}) => ({ ...Batch.emptyState(), items: new Array(count).fill(null).map((_, i) => ({ key: `k${i}`, addedAt: T0900, digest: {} })), windowStart: T0900, ...over })
+
+check('② 只开时间：条数早已超过阈值也不发（条数不参与判定），时间到才发', () => {
+  const config = cfgOf({ countEnabled: false, timeMinutes: 5 })
+  const state = stateOf(30)
+  assert.strictEqual(Batch.evaluateDue({ state, config, nowMs: T0900 + 4 * 60000 }).due, false)
+  const due = Batch.evaluateDue({ state, config, nowMs: T0900 + 5 * 60000 })
+  assert.deepStrictEqual(due, { due: true, reason: 'time' })
+})
+
+check('② 只开条数：时间过去多久都不发（时间不参与判定），条数到才发', () => {
+  const config = cfgOf({ timeEnabled: false, count: 5 })
+  assert.strictEqual(Batch.evaluateDue({ state: stateOf(4), config, nowMs: T0900 + 120 * 60000 }).due, false)
+  const due = Batch.evaluateDue({ state: stateOf(5), config, nowMs: T0900 })
+  assert.deepStrictEqual(due, { due: true, reason: 'count' })
+})
+
+check('② 两个都开：谁先到就发（条数先到按条数，时间先到按时间）', () => {
+  const config = cfgOf({ timeMinutes: 10, count: 5 })
+  assert.deepStrictEqual(Batch.evaluateDue({ state: stateOf(5), config, nowMs: T0900 + 60000 }), { due: true, reason: 'count' })
+  assert.deepStrictEqual(Batch.evaluateDue({ state: stateOf(3), config, nowMs: T0900 + 10 * 60000 }), { due: true, reason: 'time' })
+  assert.strictEqual(Batch.evaluateDue({ state: stateOf(4), config, nowMs: T0900 + 9 * 60000 }).due, false)
+})
+
+check('② 窗口起点=第一条入队时间：后加入的条目不会把计时往后推', () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T0900
+    const { runtime } = mkRuntime(dir, { now: () => NOW, config: { enabled: true, timeEnabled: true, timeMinutes: 1, countEnabled: false } })
+    runtime.enqueue([mkRaw(1)])
+    const start = runtime.status().windowStart
+    NOW = T0900 + 30000
+    runtime.enqueue([mkRaw(2)])
+    assert.strictEqual(runtime.status().windowStart, start)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ③ 夜间静默 ----------------
+check('③ 静默窗口边界：02:00:00 起、07:00:00 止（上海时间，与宿主 TZ 无关）', () => {
+  assert.strictEqual(Batch.quietInfo(T0159).inQuiet, false)
+  assert.strictEqual(Batch.quietInfo(T0200).inQuiet, true)
+  assert.strictEqual(Batch.quietInfo(T(6, 59, 59)).inQuiet, true)
+  assert.strictEqual(Batch.quietInfo(T0700).inQuiet, false)
+  const quiet = Batch.quietInfo(T0359)
+  assert.strictEqual(quiet.todayEndsAt, T0700)
+  assert.strictEqual(Batch.quietInfo(T0129).inQuiet, false)
+})
+
+check('③ 01:59 未到条数阈值不发；02:00 已够条数也不发（静默优先于条数）', () => {
+  const config = cfgOf({ timeEnabled: false, count: 5 })
+  assert.strictEqual(Batch.evaluateDue({ state: stateOf(4), config, nowMs: T0159 }).due, false)
+  assert.deepStrictEqual(Batch.evaluateDue({ state: stateOf(9), config, nowMs: T0200 }), { due: false, reason: 'quiet' })
+  assert.strictEqual(Batch.evaluateDue({ state: stateOf(9), config, nowMs: T0659 }).due, false)
+})
+
+checkAsync('③ 02:00–06:59 一条都不发；07:00 补发夜里攒的并清零（时间/条数都满足也不提前）', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T0200
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: { enabled: true, timeEnabled: true, timeMinutes: 1, countEnabled: true, count: 5 } })
+    runtime.enqueue([mkRaw(1), mkRaw(2), mkRaw(3), mkRaw(4), mkRaw(5), mkRaw(6)])
+    for (const now of [T0200, T(3, 30), T0659]) {
+      NOW = now
+      const result = await runtime.maybeFlush()
+      assert.strictEqual(result.sent, false, `${Batch.formatTime(now)} 不应发送`)
+      assert.strictEqual(result.reason, 'quiet')
+    }
+    assert.strictEqual(sent.length, 0)
+    const before = runtime.status()
+    assert.strictEqual(before.pending, 6)
+    assert.strictEqual(before.nextSendAt, T0700, '下次预计必须是 07:00')
+    assert.strictEqual(before.nextReason, 'quiet-end')
+
+    NOW = T0700
+    const result = await runtime.maybeFlush()
+    assert.strictEqual(result.sent, true, '07:00 必须补发')
+    assert.strictEqual(result.reason, 'quiet-end')
+    assert.strictEqual(result.count, 6)
+    assert.strictEqual(sent.length, 1)
+    const after = runtime.status()
+    assert.strictEqual(after.pending, 0)
+    assert.strictEqual(after.lastSentAt, T0700)
+    assert.strictEqual(after.quietSuppressed, false)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('③ 静默内手动发送不受限制（用户主动行为）', async () => {
+  const dir = tmpDir()
+  try {
+    const { runtime, sent } = mkRuntime(dir, { now: () => T0359, config: { enabled: true, timeEnabled: false, countEnabled: true, count: 10 } })
+    runtime.enqueue([mkRaw(1), mkRaw(2)])
+    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+    const manual = await runtime.flush({ manual: true })
+    assert.strictEqual(manual.sent, true)
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ④⑤⑥ ----------------
+checkAsync('④ 空批不发：没有待发条目时到点也不调用发送（不构造「暂无」消息）', async () => {
+  const dir = tmpDir()
+  try {
+    let calls = 0
+    const { runtime } = mkRuntime(dir, { now: () => T0900, sender: async () => { calls += 1 }, config: { enabled: true, timeEnabled: true, timeMinutes: 1, countEnabled: true, count: 5 } })
+    assert.deepStrictEqual(await runtime.maybeFlush(), { sent: false, reason: 'empty', pending: 0 })
+    assert.strictEqual((await runtime.flush()).reason, 'empty')
+    assert.strictEqual(calls, 0, '空批不得发送任何消息')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑤⑥ 发完清零 + 手动立即发：计时和计数都归零，下一条重新起窗口', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T0900
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: { enabled: true, timeEnabled: true, timeMinutes: 30, countEnabled: true, count: 50, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    runtime.enqueue([mkRaw(1), mkRaw(2), mkRaw(3)])
+    const first = await runtime.flush({ manual: true })
+    assert.strictEqual(first.sent, true)
+    assert.strictEqual(first.count, 3)
+    let st = runtime.status()
+    assert.strictEqual(st.pending, 0)
+    assert.strictEqual(st.windowStart, null, '发完 windowStart 必须归零')
+    assert.strictEqual(st.lastSentAt, T0900)
+    assert.strictEqual(st.lastSentCount, 3)
+
+    NOW = T0910
+    runtime.enqueue([mkRaw(4)])
+    st = runtime.status()
+    assert.strictEqual(st.pending, 1)
+    assert.strictEqual(st.windowStart, T0910, '新一批从这一条的时间重新计时')
+    assert.strictEqual(st.nextSendAt, T0910 + 30 * 60000)
+    assert.strictEqual(st.nextReason, 'time')
+    assert.strictEqual(sent.length, 1)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑦ 排版与分条 ----------------
+check('⑦ 合集排版与 xbk-digest 逐字一致（同一批条目 → 同一份 HTML）', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir)
+    const raws = [mkRaw(11), mkRaw(12, { title: '另一条 19.9元', catename: '微博线报-线报活动-淘宝', price: '19.9', url: 'https://example.com/a?x=1' }), mkRaw(13, { content: '' })]
+    runtime.enqueue(raws, { baseUrl: BASE })
+    const state = runtime.readState().state
+    const rendered = Batch.renderBatch(state.items, { now: T0900 })
+
+    const normalized = Digest.sortItems(Digest.dedupeItems(raws.map((raw) => Digest.normalizeItem(raw, BASE))))
+    const packed = Digest.packChunks(normalized, { title: '线报汇总 · 2026-12-07', label: '2026-12-07', total: normalized.length, span: Digest.spanOf(normalized) })
+    assert.strictEqual(rendered.messages, packed.count)
+    assert.deepStrictEqual(rendered.chunks.map((c) => c.html), packed.chunks.map((c) => c.html))
+    assert.strictEqual(rendered.title, '线报汇总 · 2026-12-07')
+  } finally { cleanup(dir) }
+})
+
+check('⑦ 外观不降级：时间/分类/价格/正文/「打开原文 ›」都在，且没有裸 URL', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir)
+    runtime.enqueue([mkRaw(21)], { baseUrl: BASE })
+    const html = Batch.renderBatch(runtime.readState().state.items, { now: T0900 }).chunks[0].html
+    assert.ok(/09:00/.test(html), '缺时间')
+    assert.ok(/酷安/.test(html), '缺分类')
+    assert.ok(/¥\s*9\.9|9\.9/.test(html), '缺价格')
+    assert.ok(/正文 21/.test(html), '缺正文')
+    assert.ok(/打开原文 ›/.test(html), '缺原文入口')
+    assert.ok(html.includes(`href="${BASE}/kuan/21.html"`), '链接应拼成绝对地址')
+    assert.ok(!/>\s*https?:\/\//.test(html.replace(/<a [^>]*>/g, '')), '正文里不得出现裸 URL')
+  } finally { cleanup(dir) }
+})
+
+check('⑦ 分条守恒：200 条按整条切分，Σ条数==200、每条不超双预算、无重复', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir)
+    const raws = []
+    for (let i = 0; i < 200; i++) {
+      raws.push(mkRaw(1000 + i, { content: `第 ${i} 条正文 `.repeat(20) }))
+    }
+    runtime.enqueue(raws, { baseUrl: BASE })
+    const rendered = Batch.renderBatch(runtime.readState().state.items, { now: T0900 })
+    assert.ok(rendered.messages > 1, `200 条应切多条，实际 ${rendered.messages}`)
+    const total = rendered.chunks.reduce((sum, c) => sum + c.items.length, 0)
+    assert.strictEqual(total, 200)
+    const keys = new Set()
+    for (const chunk of rendered.chunks) {
+      assert.ok(chunk.bytes <= Digest.PACK_LIMIT, `第 ${chunk.index} 条字节超限 ${chunk.bytes}`)
+      assert.ok(chunk.chars <= Digest.CHAR_LIMIT, `第 ${chunk.index} 条字符超限 ${chunk.chars}`)
+      for (const item of chunk.items) {
+        assert.ok(!keys.has(item.key), `条目 ${item.key} 重复出现`)
+        keys.add(item.key)
+      }
+    }
+    assert.strictEqual(keys.size, 200)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑨b 失败之后（用户补的硬验收：失败不推进、不清零、立刻重试）----------------
+checkAsync('⑨b-1 条数触发发送失败：条目全留、计数条件仍成立，下一次检查（+60 s）立刻重试，不需要攒到 60 条', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T0900
+    let fail = true
+    const sent = []
+    const sender = async (title, html) => { if (fail) throw new Error('通道 502'); sent.push(html) }
+    const { runtime } = mkRuntime(dir, { now: () => NOW, sender, config: { enabled: true, timeEnabled: false, countEnabled: true, count: 30, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    runtime.enqueue(new Array(30).fill(null).map((_, i) => mkRaw(3000 + i)), { baseUrl: BASE })
+    const windowBefore = runtime.status().windowStart
+    const first = await runtime.flush({ reason: 'count' })
+    assert.strictEqual(first.sent, false)
+    assert.strictEqual(runtime.status().pending, 30, '失败后 30 条一条都不能少')
+    assert.strictEqual(runtime.status().windowStart, windowBefore, '失败不推进窗口')
+    assert.strictEqual(runtime.status().lastSentAt, null, '失败不算「已发送」')
+
+    NOW = T0900 + 60000
+    const cfg30 = runtime.effectiveConfig(runtime.readState().state).config
+    assert.deepStrictEqual(Batch.evaluateDue({ state: runtime.readState().state, config: cfg30, nowMs: NOW }), { due: true, reason: 'count' })
+    fail = false
+    const retry = await runtime.maybeFlush()
+    assert.strictEqual(retry.sent, true, '条件仍成立 ⇒ 下一次检查必须直接重试')
+    assert.strictEqual(retry.count, 30)
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑨b-2 计时窗口只在发送成功后归零：失败时 windowStart 原样，成功后才变 0', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T0900
+    let fail = true
+    const { runtime } = mkRuntime(dir, { now: () => NOW, sender: async () => { if (fail) throw new Error('超时') }, config: { enabled: true, timeEnabled: true, timeMinutes: 10, countEnabled: false, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    runtime.enqueue([mkRaw(3101), mkRaw(3102)], { baseUrl: BASE })
+    const start = runtime.status().windowStart
+    assert.strictEqual(start, T0900)
+    NOW = T0910
+    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+    assert.strictEqual(runtime.status().windowStart, T0900, '失败不得归零/推进 windowStart')
+    // 窗口一直是 09:00 ⇒ 09:11 仍判「时间到」，立刻重试
+    NOW = T(9, 11)
+    const cfg = runtime.effectiveConfig(runtime.readState().state).config
+    assert.deepStrictEqual(Batch.evaluateDue({ state: runtime.readState().state, config: cfg, nowMs: NOW }), { due: true, reason: 'time' })
+    fail = false
+    assert.strictEqual((await runtime.maybeFlush()).sent, true)
+    assert.strictEqual(runtime.status().windowStart, null, '成功后才归零')
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑨b-3 整点定点发送失败：不标记这一小时已发，下一次检查立刻重试，绝不干等到下一个小时', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 10)
+    let fail = true
+    const sent = []
+    const sender = async (title, html) => { if (fail) throw new Error('gateway timeout'); sent.push(html) }
+    const { runtime } = mkRuntime(dir, { now: () => NOW, sender, config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    runtime.enqueue([mkRaw(3201), mkRaw(3202)], { baseUrl: BASE })
+    NOW = T0945
+    const failed = await runtime.maybeFlush()
+    assert.strictEqual(failed.sent, false)
+    assert.strictEqual(failed.reason, 'hourly')
+    assert.strictEqual(runtime.status().pending, 2)
+    assert.strictEqual(runtime.status().lastSentAt, null, '失败不得写「已发送」')
+    assert.strictEqual(runtime.status().lastFlush, null, '失败不得留下成功记录（不能拿它当「这一小时已发」）')
+    // 同一小时内（09:45:30）就必须再试，而不是等 10:45
+    NOW = T(9, 45, 30)
+    const st = runtime.status()
+    assert.strictEqual(st.nextReason, 'hourly')
+    assert.ok(st.nextSendAt <= NOW, `失败后下次预计必须是「现在/已过点」，实际 ${Batch.formatTimeSec(st.nextSendAt)}`)
+    fail = false
+    const retry = await runtime.maybeFlush()
+    assert.strictEqual(retry.sent, true)
+    assert.strictEqual(retry.reason, 'hourly')
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(runtime.status().pending, 0)
+    // 成功之后才轮到下一个小时
+    NOW = T(9, 50)
+    runtime.enqueue([mkRaw(3203)])
+    assert.strictEqual(runtime.status().nextSendAt, T(10, 45))
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑨b-4 部分成功：只移除已成功分条的条目，剩余保留重试；窗口与计数条件都不推进', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T0900
+    let failAt = -1
+    const calls = []
+    const sender = async (title, html) => { const i = calls.length + 1; if (i === failAt) throw new Error('第二条消息失败'); calls.push(html) }
+    const { runtime } = mkRuntime(dir, { now: () => NOW, sender, config: { enabled: true, timeEnabled: true, timeMinutes: 10, countEnabled: true, count: 50, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    const raws = []
+    for (let i = 0; i < 180; i++) raws.push(mkRaw(3300 + i, { content: `长正文 ${i} `.repeat(40) }))
+    runtime.enqueue(raws, { baseUrl: BASE })
+    const start = runtime.status().windowStart
+    const total = Batch.renderBatch(runtime.readState().state.items, { now: NOW })
+    assert.ok(total.messages >= 3)
+    const firstChunk = total.chunks[0].items.length
+    failAt = 2
+    const failed = await runtime.flush({ reason: 'count' })
+    assert.strictEqual(failed.sent, false)
+    assert.strictEqual(failed.sentMessages, 1)
+    const st = runtime.status()
+    assert.strictEqual(st.pending, 180 - firstChunk)
+    assert.strictEqual(st.windowStart, start, '部分成功也不推进窗口')
+    assert.strictEqual(st.lastSentAt, null)
+    // 计数条件仍成立（剩余 > 50）⇒ 立刻重试；重试不再发已成功的部分
+    failAt = -1
+    NOW = T0900 + 60000
+    const cfg = runtime.effectiveConfig(runtime.readState().state).config
+    assert.strictEqual(Batch.evaluateDue({ state: runtime.readState().state, config: cfg, nowMs: NOW }).reason, 'count')
+    const retry = await runtime.maybeFlush()
+    assert.strictEqual(retry.sent, true)
+    assert.strictEqual(runtime.status().pending, 0)
+    const all = calls.join('')
+    for (let i = 0; i < 180; i++) {
+      const hits = (all.match(new RegExp(`线报 ${3300 + i} 9\\.9元包邮`, 'g')) || []).length
+      assert.strictEqual(hits, 1, `条目 ${3300 + i} 应恰好出现一次，实际 ${hits}`)
+    }
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑨b-5 失败后重启：新实例读到的条目与窗口原样，条件仍成立并照常重试', async () => {
+  const dir = tmpDir()
+  try {
+    const fail = true
+    const first = mkRuntime(dir, { now: () => T0900, sender: async () => { if (fail) throw new Error('断网') }, config: { enabled: true, timeEnabled: true, timeMinutes: 5, countEnabled: false, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    first.runtime.enqueue([mkRaw(3401), mkRaw(3402), mkRaw(3403)], { baseUrl: BASE })
+    const start = first.runtime.status().windowStart
+    assert.strictEqual((await first.runtime.flush({ reason: 'time' })).sent, false)
+    assert.strictEqual(first.runtime.status().pending, 3)
+
+    // 模拟进程重启：只有磁盘状态
+    const second = mkRuntime(dir, { now: () => T(9, 11) })
+    const st = second.runtime.status()
+    assert.strictEqual(st.pending, 3, '重启后失败留下的条目必须还在')
+    assert.strictEqual(st.windowStart, start, '重启后窗口不推进')
+    assert.ok(st.lastError && /断网/.test(st.lastError.message), '失败原因也要能跨重启看到')
+    assert.strictEqual(st.nextReason, 'time')
+    const retry = await second.runtime.maybeFlush()
+    assert.strictEqual(retry.sent, true)
+    assert.strictEqual(retry.count, 3)
+    assert.strictEqual(second.sent.length, 1)
+    assert.strictEqual(second.runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑪ 每小时定点（新增第 11 条；验收第 10 条）----------------
+const T0944 = T(9, 44, 59)
+const T0945 = T(9, 45, 0)
+
+check('⑪ 分/秒边界：0 与 59 合法；60/-1/1.5/2.5/5-10/空串/布尔 非法且写明 0–59', () => {
+  for (const field of ['hourlyMinute', 'hourlySecond']) {
+    for (const value of [0, 59, '0', '59', '30']) {
+      const read = Batch.parseIntValue(value, field, Batch.LIMITS[field])
+      assert.ok(read.ok, `${field}=${JSON.stringify(value)} 应合法`)
+      assert.strictEqual(read.value, Number(value))
+    }
+    for (const value of [60, -1, 1.5, 2.5, '5/10', '60', '-1', '1.5', '', null, true, {}]) {
+      const read = Batch.parseIntValue(value, field, Batch.LIMITS[field])
+      assert.ok(!read.ok, `${field}=${JSON.stringify(value)} 应非法`)
+      assert.ok(/0–59/.test(read.error), `${field} 的错误应写明 0–59，实际：${read.error}`)
+    }
+  }
+})
+
+check('⑪ 配置整体：分 60 / 秒 60 / 负数 / 小数 / 分数 都被拒，逐项报原因', () => {
+  const cases = [
+    { hourlyMinute: 60 }, { hourlyMinute: -1 }, { hourlyMinute: 1.5 }, { hourlyMinute: '5/10' },
+    { hourlySecond: 60 }, { hourlySecond: -1 }, { hourlySecond: 1.5 }, { hourlySecond: '5/10' }
+  ]
+  for (const patch of cases) {
+    const read = Batch.validateConfig({ enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, ...patch })
+    assert.strictEqual(read.ok, false, JSON.stringify(patch))
+    assert.ok(read.errors.some((e) => /0–59/.test(e)), JSON.stringify(read.errors))
+  }
+  // 只开定点（主用法）是合法配置
+  const ok = Batch.validateConfig({ enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0 })
+  assert.strictEqual(ok.ok, true, JSON.stringify(ok.errors))
+  assert.deepStrictEqual(
+    { t: ok.config.timeEnabled, c: ok.config.countEnabled, h: ok.config.hourlyEnabled, m: ok.config.hourlyMinute, sec: ok.config.hourlySecond },
+    { t: false, c: false, h: true, m: 45, sec: 0 }
+  )
+})
+
+check('⑪ 定点时刻计算：不早于起点的第一个 mm:ss（含刚好等于、跨小时、跨日）', () => {
+  assert.strictEqual(Batch.hourlyOccurrenceAtOrAfter(T(9, 45, 0), 45, 0), T(9, 45, 0), '刚好到点应就地命中')
+  assert.strictEqual(Batch.hourlyOccurrenceAtOrAfter(T(9, 10), 45, 0), T(9, 45, 0))
+  assert.strictEqual(Batch.hourlyOccurrenceAtOrAfter(T(9, 46), 45, 0), T(10, 45, 0), '这个点过了就顺延到下一个小时')
+  assert.strictEqual(Batch.hourlyOccurrenceAtOrAfter(T(9, 45, 1), 45, 0), T(10, 45, 0))
+  assert.strictEqual(Batch.hourlyOccurrenceAtOrAfter(T(23, 50), 45, 0), Date.UTC(2026, 11, 7, 16, 45, 0), '跨日：次日 00:45')
+  assert.strictEqual(Batch.hourlyOccurrenceAtOrAfter(T(9, 0), 0, 59), T(9, 0, 59), '秒也参与比较')
+})
+
+check('⑪ 只开定点（主用法）：间隔与条数都关，只有到点才发，其它条件完全不参与', () => {
+  const config = { ...Batch.DEFAULTS, enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 55, earlyEndMinute: 55 }
+  // 攒了 40 条、已经过去 12 小时，都不该触发（条数/间隔都关着）
+  assert.strictEqual(Batch.evaluateDue({ state: stateOf(40), config, nowMs: T0944 }).due, false)
+  assert.deepStrictEqual(Batch.evaluateDue({ state: stateOf(40), config, nowMs: T0945 }), { due: true, reason: 'hourly' })
+  assert.strictEqual(Batch.nextSendAt({ state: stateOf(1), config, nowMs: T(9, 10) }).at, T0945)
+})
+
+checkAsync('⑪ 只开定点：09:45:00 把这一小时攒的合成一条发出并清零；09:46 之后入队的等 10:45', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 10)
+    const { runtime, sent } = mkRuntime(dir, {
+      now: () => NOW,
+      config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 55, earlyEndMinute: 55 }
+    })
+    runtime.enqueue([mkRaw(701), mkRaw(702), mkRaw(703)], { baseUrl: BASE })
+    NOW = T0944
+    assert.strictEqual((await runtime.maybeFlush()).sent, false, '09:44:59 不能发')
+    assert.strictEqual(runtime.status().nextSendAt, T0945)
+    assert.strictEqual(runtime.status().nextReason, 'hourly')
+
+    NOW = T0945
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true)
+    assert.strictEqual(fired.reason, 'hourly')
+    assert.strictEqual(fired.count, 3)
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual((sent[0].html.match(/打开原文/g) || []).length, 3, '3 条应在同一条合集里')
+    assert.strictEqual(runtime.status().pending, 0)
+    assert.strictEqual(runtime.status().windowStart, null)
+
+    NOW = T(9, 46)
+    runtime.enqueue([mkRaw(704)])
+    assert.strictEqual(runtime.status().nextSendAt, T(10, 45), '错过本小时的点就等下一个小时')
+    assert.strictEqual(runtime.status().nextReason, 'hourly')
+    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑪ 到点没攒到条目就不发（没东西可发不构造消息）', async () => {
+  const dir = tmpDir()
+  try {
+    let calls = 0
+    const { runtime } = mkRuntime(dir, {
+      now: () => T0945,
+      sender: async () => { calls += 1 },
+      config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 55, earlyEndMinute: 55 }
+    })
+    assert.deepStrictEqual(await runtime.maybeFlush(), { sent: false, reason: 'empty', pending: 0 })
+    assert.strictEqual(calls, 0)
+    assert.strictEqual(runtime.status().nextReason, 'empty')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑪ 静默约束：02:30 到点也不发，07:00 补发夜里攒的（定点仍然受 02:00–07:00 限制）', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(1, 50)
+    const { runtime, sent } = mkRuntime(dir, {
+      now: () => NOW,
+      config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 30, hourlySecond: 0 }
+    })
+    runtime.enqueue([mkRaw(801), mkRaw(802)], { baseUrl: BASE })
+    for (const now of [T(2, 30), T(3, 30), T(6, 59)]) {
+      NOW = now
+      const result = await runtime.maybeFlush()
+      assert.strictEqual(result.sent, false, `${Batch.formatTime(now)} 静默期不得发送`)
+      assert.strictEqual(result.reason, 'quiet')
+    }
+    assert.strictEqual(sent.length, 0)
+    assert.strictEqual(runtime.status().nextSendAt, T0700, '静默里下次预计必须是 07:00')
+    assert.strictEqual(runtime.status().nextReason, 'quiet-end')
+    NOW = T0700
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true)
+    assert.strictEqual(fired.reason, 'quiet-end')
+    assert.strictEqual(fired.count, 2)
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+check('⑪ 三条件同开：谁先到就发（条数先到 / 间隔先到 / 定点先到）', () => {
+  const config = { ...Batch.DEFAULTS, enabled: true, timeEnabled: true, timeMinutes: 30, countEnabled: true, count: 5, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 55, earlyEndMinute: 55 }
+  // 条数先到：09:10 就有 5 条，间隔要 09:30、定点要 09:45
+  assert.deepStrictEqual(Batch.evaluateDue({ state: stateOf(5), config, nowMs: T(9, 10) }), { due: true, reason: 'count' })
+  // 间隔先到：2 条，09:30 到间隔（定点 09:45 还没到）
+  assert.deepStrictEqual(Batch.evaluateDue({ state: stateOf(2), config, nowMs: T(9, 30) }), { due: true, reason: 'time' })
+  // 定点先到：09:45 到定点时，间隔（09:30）其实也过了 —— 最早的那个是间隔，所以这里要先验证「间隔比定点晚」的组合
+  const laterInterval = { ...config, timeMinutes: 60 }
+  assert.deepStrictEqual(Batch.evaluateDue({ state: stateOf(2), config: laterInterval, nowMs: T0945 }), { due: true, reason: 'hourly' })
+  // 三个都到点时按最早的算：间隔 09:30 < 定点 09:45
+  assert.deepStrictEqual(Batch.evaluateDue({ state: stateOf(2), config, nowMs: T0945 }), { due: true, reason: 'time' })
+  // 都没到：不发
+  assert.strictEqual(Batch.evaluateDue({ state: stateOf(2), config, nowMs: T(9, 20) }).due, false)
+})
+
+check('⑪ 三个触发都关掉且 enabled=false：完全关闭是合法配置（回到逐条推送）', () => {
+  const read = Batch.validateConfig({ enabled: false, timeEnabled: false, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 30, earlyEndMinute: 30 })
+  assert.strictEqual(read.ok, true, JSON.stringify(read.errors))
+  assert.strictEqual(read.config.enabled, false)
+  // 但 enabled=true 且三个都关 → 非法（永远发不出去）
+  const bad = Batch.validateConfig({ enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 30, earlyEndMinute: 30 })
+  assert.strictEqual(bad.ok, false)
+  assert.ok(/至少需要启用一个触发条件/.test(bad.errors.join('')))
+  assert.ok(/hourlyEnabled/.test(bad.errors.join('')))
+})
+
+check('⑪ 人话状态：触发列表与「下次预计」都体现整点（精确到秒）', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, {
+      now: () => T(9, 10),
+      config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 55, earlyEndMinute: 55 }
+    })
+    runtime.enqueue([mkRaw(901)], { baseUrl: BASE })
+    const st = runtime.status()
+    assert.deepStrictEqual(
+      { h: st.config.hourlyEnabled, m: st.config.hourlyMinute, s: st.config.hourlySecond, at: st.nextSendAt, why: st.nextReason },
+      { h: true, m: 45, s: 0, at: T0945, why: 'hourly' }
+    )
+    const text = Batch.formatStatus(st)
+    assert.ok(/每小时 45 分 00 秒/.test(text), text)
+    assert.ok(/下次预计：2026-12-07 09:45:00（整点定时到）/.test(text), text)
+    assert.ok(/待发：1 条/.test(text))
+  } finally { cleanup(dir) }
+})
+
+check('⑪ CLI --set 支持整点三项；非法分/秒退出 2 且配置不变', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { config: { enabled: true, timeEnabled: true, timeMinutes: 5, countEnabled: false } })
+    const before = readConfigText(dir)
+    const parsed = Batch.parseSetArgs('hourlyEnabled=true,hourlyMinute=45,hourlySecond=0')
+    assert.deepStrictEqual(parsed, { patch: { hourlyEnabled: true, hourlyMinute: '45', hourlySecond: '0' }, errors: [] })
+    const applied = runtime.writeConfig(parsed.patch)
+    assert.strictEqual(applied.ok, true, JSON.stringify(applied.errors))
+    assert.strictEqual(runtime.status().config.hourlyMinute, 45)
+    for (const bad of ['hourlyMinute=60', 'hourlySecond=60', 'hourlyMinute=-1', 'hourlySecond=1.5', 'hourlyMinute=5/10']) {
+      const read = Batch.parseSetArgs(bad)
+      const write = runtime.writeConfig(read.patch || {})
+      assert.strictEqual(write.ok, false, bad)
+      assert.ok(/0–59/.test(write.errors.join('')), `${bad} → ${write.errors.join('')}`)
+    }
+    assert.strictEqual(runtime.status().config.hourlyMinute, 45, '非法写入不得改动配置')
+    assert.strictEqual(JSON.parse(readConfigText(dir)).hourlyMinute, 45)
+    assert.notStrictEqual(before, readConfigText(dir))
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑪ 应用分支：只开定点时 xbk_app 接管推送（入队但不发），关闭三项后交回逐条路径', async () => {
+  const dir = tmpDir()
+  try {
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T(9, 10), log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 55, earlyEndMinute: 55 })
+    const app = createApp(appDeps(dir))
+    app._batchNow = () => T(9, 10)
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+    const ctx = fakeCtx()
+    ctx.candidates = [mkRaw(1001), mkRaw(1002)]
+    assert.strictEqual(await bound._runBatchPush(ctx), true, '只开定点也必须接管（否则会又攒又逐条发）')
+    assert.strictEqual(runtime.status().pending, 2)
+    assert.strictEqual(ctx.push.success, 2)
+
+    runtime.writeConfig({ enabled: false, timeEnabled: false, countEnabled: false, hourlyEnabled: false })
+    app._batchRuntimeCache = null
+    const ctx2 = fakeCtx()
+    ctx2.candidates = [mkRaw(1003)]
+    assert.strictEqual(await bound._runBatchPush(ctx2), false, '全关后必须交回原逐条路径')
+    assert.strictEqual(runtime.status().pending, 2)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑫ 提前释放窗口（新增第 12 条；验收第 11 条）----------------
+const T0954 = T(9, 54, 59)
+const T0955 = T(9, 55, 0)
+const T1009 = T(10, 9, 59)
+const T1010 = T(10, 10, 0)
+const T1020 = T(10, 20, 0)
+const EARLY = { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 55, earlyEndMinute: 10 }
+
+check('⑫ A/B 边界：0 与 59 合法；60/-1/1.5/5-10/空串 非法且写明 0–59', () => {
+  for (const field of ['earlyStartMinute', 'earlyEndMinute']) {
+    for (const value of [0, 59, '0', '59', '55', '10']) {
+      const read = Batch.parseIntValue(value, field, Batch.LIMITS[field])
+      assert.ok(read.ok, `${field}=${JSON.stringify(value)} 应合法`)
+      assert.strictEqual(read.value, Number(value))
+    }
+    for (const value of [60, -1, 1.5, '5/10', '60', '-1', '1.5', '', null, true, {}]) {
+      const read = Batch.parseIntValue(value, field, Batch.LIMITS[field])
+      assert.ok(!read.ok, `${field}=${JSON.stringify(value)} 应非法`)
+      assert.ok(/0–59/.test(read.error), `${field} 的错误应写明 0–59，实际：${read.error}`)
+    }
+  }
+  const ok = Batch.validateConfig({ ...EARLY, earlyStartMinute: 0, earlyEndMinute: 59 })
+  assert.strictEqual(ok.ok, true, JSON.stringify(ok.errors))
+  const bad = Batch.validateConfig({ ...EARLY, earlyStartMinute: 60, earlyEndMinute: -1 })
+  assert.strictEqual(bad.ok, false)
+  assert.strictEqual(bad.errors.filter((e) => /0–59/.test(e)).length, 2, JSON.stringify(bad.errors))
+})
+
+check('⑫ 窗口计算：A=55/B=10 ⇒ 09:55–10:10；A=59/B=0 ⇒ 1 分钟；A=0/B=59 ⇒ 同小时 59 分钟；A=B ⇒ 关闭', () => {
+  const win = Batch.earlyWindowInfo(T0955, 55, 10)
+  assert.strictEqual(win.disabled, false)
+  assert.strictEqual(win.active, true)
+  assert.strictEqual(win.openAt, T0955)
+  assert.strictEqual(win.closeAt, T1010)
+  assert.strictEqual(Batch.earlyWindowInfo(T0954, 55, 10).active, false)
+  assert.strictEqual(Batch.earlyWindowInfo(T1009, 55, 10).active, true)
+  assert.strictEqual(Batch.earlyWindowInfo(T1010, 55, 10).active, false)
+  assert.strictEqual(Batch.earlyWindowInfo(T(10, 20), 55, 10).prevCloseAt, T1010, '过点后最近一次恢复点是 10:10')
+  assert.strictEqual(Batch.earlyWindowInfo(T(9, 40), 55, 10).prevCloseAt, T(9, 10), '09:00 那个窗口在 09:10 结束')
+
+  const oneMin = Batch.earlyWindowInfo(T(9, 59, 30), 59, 0)
+  assert.strictEqual(oneMin.active, true)
+  assert.strictEqual(oneMin.openAt, T(9, 59))
+  assert.strictEqual(oneMin.closeAt, T(10, 0))
+  assert.strictEqual(Batch.earlyWindowInfo(T(10, 0), 59, 0).active, false)
+
+  const longWindow = Batch.earlyWindowInfo(T(9, 30), 0, 59)
+  assert.strictEqual(longWindow.active, true)
+  assert.strictEqual(longWindow.openAt, T(9, 0))
+  assert.strictEqual(longWindow.closeAt, T(9, 59))
+
+  assert.deepStrictEqual(Batch.earlyWindowInfo(T0955, 30, 30), { disabled: true, active: false, openAt: 0, closeAt: 0, prevCloseAt: 0 })
+  assert.strictEqual(Batch.earlyEnabled({ earlyStartMinute: 30, earlyEndMinute: 30 }), false)
+  assert.strictEqual(Batch.earlyEnabled({ earlyStartMinute: 55, earlyEndMinute: 10 }), true)
+})
+
+checkAsync('⑫① 到 A 分立刻发：间隔 120 分钟、条数 20 条都不满足，只有 1 条也发（09:54:59 不发 / 09:55:00 发）', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 54)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY, timeEnabled: true, timeMinutes: 120, countEnabled: true, count: 20 } })
+    runtime.enqueue([mkRaw(4001)], { baseUrl: BASE })
+    NOW = T0954
+    assert.strictEqual((await runtime.maybeFlush()).sent, false, '差 1 秒不能发')
+    assert.strictEqual(runtime.status().nextReason, 'early')
+    NOW = T0955
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true)
+    assert.strictEqual(fired.reason, 'early')
+    assert.strictEqual(fired.count, 1, '只有 1 条也要发')
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(runtime.status().pending, 0)
+    assert.strictEqual(runtime.status().lastEarlyAt, T0955)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑫② 窗口内不再发第二次：条数/间隔/整点都被压住（09:56 攒 30 条也不发），10:10 恢复后按条数发', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 54)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY, timeEnabled: true, timeMinutes: 1, countEnabled: true, count: 5, hourlyEnabled: true, hourlyMinute: 0, hourlySecond: 0 } })
+    runtime.enqueue([mkRaw(4101)], { baseUrl: BASE })
+    NOW = T0955
+    assert.strictEqual((await runtime.maybeFlush()).sent, true)
+    assert.strictEqual(sent.length, 1)
+    NOW = T(9, 56)
+    runtime.enqueue(new Array(30).fill(null).map((_, i) => mkRaw(4200 + i)), { baseUrl: BASE })
+    for (const now of [T(9, 57), T(10, 0), T(10, 5), T1009]) {
+      NOW = now
+      const r = await runtime.maybeFlush()
+      assert.strictEqual(r.sent, false, `${Batch.formatTimeSec(now)} 窗口内不得发送`)
+      assert.strictEqual(r.reason, 'early-wait')
+    }
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(runtime.status().pending, 30)
+    NOW = T1010
+    const resumed = await runtime.maybeFlush()
+    assert.strictEqual(resumed.sent, true, '过了 B 恢复正常：条数已满足就直接发')
+    assert.strictEqual(resumed.reason, 'count')
+    assert.strictEqual(resumed.count, 30)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑫③ 过 B 重新计时：窗口里进来的条目从 B 起算，而不是用旧的入队时间（09:57 入队 → 10:20 才到间隔）', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 54)
+    const { runtime } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY, timeEnabled: true, timeMinutes: 10, countEnabled: false } })
+    runtime.enqueue([mkRaw(4301)], { baseUrl: BASE })
+    NOW = T0955
+    assert.strictEqual((await runtime.maybeFlush()).sent, true)
+    NOW = T(9, 57)
+    runtime.enqueue([mkRaw(4302)], { baseUrl: BASE })
+    const windowStart = runtime.status().windowStart
+    assert.strictEqual(windowStart, T(9, 57))
+    NOW = T1010
+    assert.strictEqual((await runtime.maybeFlush()).sent, false, '09:57 + 10 分钟 还没到（要等 10:20）')
+    assert.strictEqual(runtime.status().nextSendAt, T1020)
+    assert.strictEqual(runtime.status().nextReason, 'time')
+    NOW = T1020
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true)
+    assert.strictEqual(fired.reason, 'time')
+    assert.strictEqual(fired.count, 1)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑫④ A=B 视为无窗口：不提前发、不压规则、不死锁、不重复发', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 54)
+    const off = { ...EARLY, earlyStartMinute: 30, earlyEndMinute: 30, timeEnabled: true, timeMinutes: 10, countEnabled: false }
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: off })
+    runtime.enqueue([mkRaw(4401)], { baseUrl: BASE })
+    NOW = T(9, 55)
+    assert.strictEqual((await runtime.maybeFlush()).sent, false, 'A=B 时 09:55 什么也不做')
+    assert.strictEqual(runtime.status().earlyWindow.enabled, false)
+    assert.strictEqual(runtime.status().nextReason, 'time')
+    NOW = T(10, 4)
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true, '按普通间隔触发（09:54 + 10 分钟 = 10:04）')
+    assert.strictEqual(fired.reason, 'time')
+    assert.strictEqual(sent.length, 1, '只发一条，不重复')
+    // 连续调用不会卡住/重复
+    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+    assert.strictEqual(sent.length, 1)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑫⑤ 静默优先：02:55 窗口到点也不发，07:00 补发一次，同一窗口内不再发第二次', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(1, 50)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY, timeEnabled: true, timeMinutes: 60, countEnabled: true, count: 50 } })
+    runtime.enqueue([mkRaw(4501), mkRaw(4502)], { baseUrl: BASE })
+    for (const now of [T(2, 55), T(3, 0), T(4, 55), T(6, 59)]) {
+      NOW = now
+      const r = await runtime.maybeFlush()
+      assert.strictEqual(r.sent, false, `${Batch.formatTime(now)} 静默期不得发送`)
+      assert.strictEqual(r.reason, 'quiet')
+    }
+    assert.strictEqual(sent.length, 0)
+    assert.strictEqual(runtime.status().nextSendAt, T0700)
+    NOW = T0700
+    const fired = await runtime.maybeFlush()
+    assert.strictEqual(fired.sent, true)
+    assert.strictEqual(fired.reason, 'quiet-end')
+    assert.strictEqual(fired.count, 2)
+    // 07:00 仍在 06:55–07:10 窗口里：这一次补发已算「本窗口已释放」
+    assert.strictEqual(runtime.status().lastEarlyAt, T(6, 55))
+    NOW = T(7, 2)
+    runtime.enqueue([mkRaw(4503)], { baseUrl: BASE })
+    const r = await runtime.maybeFlush()
+    assert.strictEqual(r.sent, false)
+    assert.strictEqual(r.reason, 'early-wait')
+    assert.strictEqual(sent.length, 1)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑫ 窗口内发送失败：不标记已释放，同一窗口内下一次检查立刻重试', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 54)
+    let fail = true
+    const sent = []
+    const sender = async (title, html) => { if (fail) throw new Error('502'); sent.push(html) }
+    const { runtime } = mkRuntime(dir, { now: () => NOW, sender, config: { ...EARLY } })
+    runtime.enqueue([mkRaw(4601), mkRaw(4602)], { baseUrl: BASE })
+    NOW = T0955
+    const failed = await runtime.maybeFlush()
+    assert.strictEqual(failed.sent, false)
+    assert.strictEqual(runtime.status().pending, 2)
+    assert.strictEqual(runtime.status().lastEarlyAt, null, '失败不得标记本窗口已释放')
+    NOW = T(9, 55, 30)
+    assert.strictEqual(runtime.status().nextReason, 'early')
+    fail = false
+    const retry = await runtime.maybeFlush()
+    assert.strictEqual(retry.sent, true, '窗口内必须立刻重试')
+    assert.strictEqual(retry.reason, 'early')
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(runtime.status().lastEarlyAt, T0955)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑫ 窗口吞掉的整点不会在过点后补发：hourly=0、A=55/B=10，09:57 的条目等 11:00 而不是 10:10', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T(9, 54)
+    const { runtime } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY, hourlyEnabled: true, hourlyMinute: 0, hourlySecond: 0 } })
+    runtime.enqueue([mkRaw(4701)], { baseUrl: BASE })
+    NOW = T0955
+    assert.strictEqual((await runtime.maybeFlush()).sent, true)
+    NOW = T(9, 57)
+    runtime.enqueue([mkRaw(4702)], { baseUrl: BASE })
+    NOW = T1010
+    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+    // 10:00 的整点被窗口吞掉：整点这条触发线直接排到 11:00（不会在 10:10 补一次）
+    NOW = T(10, 15)
+    const cfg = runtime.effectiveConfig(runtime.readState().state).config
+    assert.deepStrictEqual(Batch.nextDeadline({ state: runtime.readState().state, config: cfg, nowMs: NOW }), { at: T(11, 0), reason: 'hourly' })
+    // 但「下次预计」比的是所有会发的事：10:55 的窗口开窗更早，所以显示 10:55（提前释放）
+    assert.strictEqual(runtime.status().nextSendAt, T(10, 55))
+    assert.strictEqual(runtime.status().nextReason, 'early')
+    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+  } finally { cleanup(dir) }
+})
+
+check('⑫ 状态与人话：窗口开/已释放两种原因，触发列表带上 A/B', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0955, config: { ...EARLY, timeEnabled: true, timeMinutes: 30 } })
+    runtime.enqueue([mkRaw(4801)], { baseUrl: BASE })
+    const st = runtime.status()
+    assert.deepStrictEqual(
+      { a: st.config.earlyStartMinute, b: st.config.earlyEndMinute, on: st.config.earlyEnabled, active: st.earlyWindow.active, why: st.nextReason },
+      { a: 55, b: 10, on: true, active: true, why: 'early' }
+    )
+    const text = Batch.formatStatus(st)
+    assert.ok(/每小时 55 分提前释放（10 分恢复）/.test(text), text)
+    assert.ok(/下次预计：.*（提前释放窗口开启）/.test(text), text)
+    assert.strictEqual(Batch.reasonText('early'), '提前释放窗口开启')
+    assert.strictEqual(Batch.reasonText('early-wait'), '窗口内已释放（等过点恢复）')
+  } finally { cleanup(dir) }
+})
+
+check('⑫ CLI --set 支持 A/B；非法值退出 2 且配置不变（写盘拒绝）', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { config: { enabled: true, timeEnabled: true, timeMinutes: 5, countEnabled: false } })
+    const parsed = Batch.parseSetArgs('earlyStartMinute=55,earlyEndMinute=10')
+    assert.deepStrictEqual(parsed, { patch: { earlyStartMinute: '55', earlyEndMinute: '10' }, errors: [] })
+    assert.strictEqual(runtime.writeConfig(parsed.patch).ok, true)
+    assert.strictEqual(runtime.status().config.earlyStartMinute, 55)
+    for (const bad of ['earlyStartMinute=60', 'earlyEndMinute=60', 'earlyStartMinute=-1', 'earlyEndMinute=1.5', 'earlyStartMinute=5/10']) {
+      const read = Batch.parseSetArgs(bad)
+      const write = runtime.writeConfig(read.patch || {})
+      assert.strictEqual(write.ok, false, bad)
+      assert.ok(/0–59/.test(write.errors.join('')), `${bad} → ${write.errors.join('')}`)
+    }
+    assert.strictEqual(runtime.status().config.earlyEndMinute, 10)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑧ 关闭开关 ----------------
+checkAsync('⑧ 关闭时运行时不发送：enabled=false 的 maybeFlush 直接返回 disabled', async () => {
+  const dir = tmpDir()
+  try {
+    let calls = 0
+    const { runtime } = mkRuntime(dir, { now: () => T0900, sender: async () => { calls += 1 }, config: { enabled: false } })
+    assert.strictEqual(runtime.isDisabled(), true)
+    const result = await runtime.maybeFlush()
+    assert.strictEqual(result.sent, false)
+    assert.strictEqual(result.reason, 'disabled')
+    assert.strictEqual(calls, 0)
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑧ xbk_app 的攒批分支：关闭 → 返回 false（原逐条路径接管），且不写请求状态', async () => {
+  const dir = tmpDir()
+  try {
+    const app = createApp(appDeps(dir))
+    app._batchNow = () => T0900
+    const ctx = fakeCtx()
+    app._batchRuntimeCache = null
+    const handled = await app._runBatchPush.call(Object.assign(Object.create(app), { _cacheDir: () => dir }), ctx)
+    assert.strictEqual(handled, false, '关闭时必须交回原逐条推送路径')
+    assert.strictEqual(ctx.push.success, 0)
+    assert.strictEqual(ctx.push.pushedKeys.size, 0)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑨ 失败不丢 / 重启不丢 ----------------
+checkAsync('⑨ 整批发送失败：条目全保留、记下原因，下次重试一次发全（不重复不遗漏）', async () => {
+  const dir = tmpDir()
+  try {
+    let fail = true
+    const sent = []
+    const sender = async (title, html) => {
+      if (fail) throw new Error('模拟通道故障')
+      sent.push({ title, html })
+    }
+    const { runtime, logs } = mkRuntime(dir, { now: () => T0900, sender, config: { enabled: true, timeEnabled: true, timeMinutes: 1, countEnabled: true, count: 5 } })
+    runtime.enqueue([mkRaw(1), mkRaw(2), mkRaw(3), mkRaw(4), mkRaw(5)], { baseUrl: BASE })
+    const first = await runtime.flush({ reason: 'count' })
+    assert.strictEqual(first.sent, false)
+    assert.ok(/模拟通道故障/.test(first.message))
+    let st = runtime.status()
+    assert.strictEqual(st.pending, 5, '失败后条目必须全部保留')
+    assert.ok(st.lastError && /模拟通道故障/.test(st.lastError.message))
+    assert.ok(logs.some((line) => /发送失败/.test(line)))
+
+    fail = false
+    const second = await runtime.flush({ reason: 'count' })
+    assert.strictEqual(second.sent, true)
+    st = runtime.status()
+    assert.strictEqual(st.pending, 0)
+    assert.strictEqual(st.lastError, null)
+    assert.strictEqual(sent.length, 1)
+    // 重试的那一条里必须 5 条都在
+    assert.strictEqual((sent[0].html.match(/打开原文/g) || []).length, 5)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑨ 多分条中途失败：只丢已发出的分条，剩余保留且不重发已成功部分', async () => {
+  const dir = tmpDir()
+  try {
+    let failAt = -1
+    const byMessage = []
+    const sender = async (title, html) => {
+      const index = byMessage.length + 1
+      if (index === failAt) throw new Error('第 2 条消息失败')
+      byMessage.push({ title, html })
+    }
+    const { runtime } = mkRuntime(dir, { now: () => T0900, sender, config: { enabled: true, timeEnabled: true, timeMinutes: 1, countEnabled: true, count: 50 } })
+    const raws = []
+    for (let i = 0; i < 180; i++) raws.push(mkRaw(2000 + i, { content: `长正文 ${i} `.repeat(40) }))
+    runtime.enqueue(raws, { baseUrl: BASE })
+    const before = runtime.status().pending
+    assert.ok(before >= 100, `夹具应攒够多条，实际 ${before}`)
+    const total = Batch.renderBatch(runtime.readState().state.items, { now: T0900 })
+    assert.ok(total.messages >= 2, `夹具应切出多条消息，实际 ${total.messages}`)
+    const firstChunkCount = total.chunks[0].items.length
+
+    failAt = 2
+    const failed = await runtime.flush({ reason: 'count' })
+    assert.strictEqual(failed.sent, false)
+    assert.strictEqual(failed.sentMessages, 1)
+    assert.strictEqual(failed.sentCount, firstChunkCount)
+    const remaining = runtime.status().pending
+    assert.strictEqual(remaining, before - firstChunkCount, '只移除已成功发出的那一条分条')
+
+    failAt = -1
+    const retried = await runtime.flush({ reason: 'count' })
+    assert.strictEqual(retried.sent, true)
+    assert.strictEqual(runtime.status().pending, 0)
+    // 两轮加起来恰好覆盖 every 条一次：按 id 收集两轮 HTML 里出现的条目
+    const allHtml = byMessage.map((m) => m.html).join('')
+    for (let i = 0; i < 180; i++) {
+      const id = 2000 + i
+      // 标题在一条卡片里只出现一次（URL 会出现两次：标题链接 + 「打开原文」），故按标题计数。
+      const hits = (allHtml.match(new RegExp(`线报 ${id} 9\\.9元包邮`, 'g')) || []).length
+      assert.strictEqual(hits, 1, `条目 ${id} 应恰好出现一次，实际 ${hits}`)
+    }
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑨ 重启不丢：同一目录换一个运行时实例，待发条目仍在并照常发出', async () => {
+  const dir = tmpDir()
+  try {
+    const first = mkRuntime(dir, { now: () => T0900, config: { enabled: true, timeEnabled: true, timeMinutes: 60, countEnabled: true, count: 50 } })
+    first.runtime.enqueue([mkRaw(31), mkRaw(32), mkRaw(33)], { baseUrl: BASE })
+    assert.strictEqual(first.runtime.status().pending, 3)
+    // 模拟进程重启：新实例、新内存，只有磁盘状态
+    const second = mkRuntime(dir, { now: () => T0900 })
+    const st = second.runtime.status()
+    assert.strictEqual(st.pending, 3, '重启后待发条目必须还在')
+    assert.strictEqual(st.oldestAt, T0900)
+    const result = await second.runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true)
+    assert.strictEqual(result.count, 3)
+    assert.strictEqual(second.sent.length, 1)
+    assert.strictEqual(mkRuntime(dir).runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑨ 状态文件损坏：留一份 .corrupt 副本，不崩溃，从空状态继续', async () => {
+  const dir = tmpDir()
+  try {
+    const { runtime, logs } = mkRuntime(dir, { now: () => T0900, config: { enabled: true } })
+    runtime.enqueue([mkRaw(41)])
+    fs.writeFileSync(path.join(dir, 'batch.state.json'), '{坏 JSON')
+    const st = runtime.status()
+    assert.strictEqual(st.pending, 0)
+    assert.ok(logs.some((line) => /状态文件损坏/.test(line)))
+    const kept = fs.readdirSync(dir).filter((name) => name.startsWith('batch.state.json.corrupt-'))
+    assert.strictEqual(kept.length, 1, '坏状态必须留证')
+  } finally { cleanup(dir) }
+})
+
+check('⑨ 入队幂等：同一批条目重复入队不会重复攒（跨轮接口重放也不会发两遍）', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900, config: { enabled: true } })
+    const raws = [mkRaw(51), mkRaw(52)]
+    assert.strictEqual(runtime.enqueue(raws, { baseUrl: BASE }).result.added, 2)
+    assert.strictEqual(runtime.enqueue(raws, { baseUrl: BASE }).result.added, 0)
+    assert.strictEqual(runtime.status().pending, 2)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑩ 可观测 ----------------
+checkAsync('⑩ 状态字段：待发条数、最早一条、上次发送、下次预计（时间/条数/静默三种原因）', async () => {
+  const dir = tmpDir()
+  try {
+    let NOW = T0900
+    const { runtime } = mkRuntime(dir, { now: () => NOW, config: { enabled: true, timeEnabled: true, timeMinutes: 5, countEnabled: true, count: 10, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    let st = runtime.status()
+    assert.strictEqual(st.enabled, true)
+    assert.strictEqual(st.pending, 0)
+    assert.strictEqual(st.oldestAt, null)
+    assert.strictEqual(st.lastSentAt, null)
+    assert.strictEqual(st.nextReason, 'empty')
+
+    runtime.enqueue([mkRaw(61), mkRaw(62)])
+    NOW = T0900 + 60000
+    runtime.enqueue([mkRaw(63)])
+    st = runtime.status()
+    assert.strictEqual(st.pending, 3)
+    assert.strictEqual(st.oldestAt, T0900)
+    assert.strictEqual(st.newestAt, T0900 + 60000)
+    assert.strictEqual(st.nextSendAt, T0900 + 5 * 60000)
+    assert.strictEqual(st.nextReason, 'time')
+
+    NOW = T0900 + 5 * 60000
+    assert.strictEqual(runtime.status().nextSendAt, NOW)
+    assert.strictEqual(runtime.status().nextReason, 'time')
+
+    runtime.enqueue(new Array(7).fill(null).map((_, i) => mkRaw(70 + i)))
+    assert.strictEqual(runtime.status().nextReason, 'count')
+    assert.strictEqual(runtime.status().nextSendAt, NOW)
+
+    await runtime.flush({ reason: 'count' })
+    st = runtime.status()
+    assert.strictEqual(st.pending, 0)
+    assert.ok(st.lastFlush && st.lastFlush.count === 10)
+  } finally { cleanup(dir) }
+})
+
+check('⑩ 人话状态行包含全部四项（条数/最早/上次/下次）', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900, config: { enabled: true, timeEnabled: true, timeMinutes: 5, countEnabled: false, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    runtime.enqueue([mkRaw(81)], { baseUrl: BASE })
+    const text = Batch.formatStatus(runtime.status())
+    assert.ok(/攒批：开启/.test(text))
+    assert.ok(/每 5 分钟/.test(text))
+    assert.ok(/待发：1 条 · 最早 2026-12-07 09:00/.test(text))
+    assert.ok(/上次发送：从未发送/.test(text))
+    assert.ok(/下次预计：2026-12-07 09:05（时间到）/.test(text))
+  } finally { cleanup(dir) }
+})
+
+// ---------------- xbk_app 集成缝 ----------------
+const appDeps = (cacheDir, send) => ({
+  Config: { cache: { dir: cacheDir }, timing: { pushInterval: 0, finalWait: 0 }, push: { mode: 'sequential', titleMax: 100, contentMax: 3000, maxPerRun: 100 }, template: { title: '{标题}', content: '{Html内容}' }, filter: { pingbitime: '5' }, keyword: { zkt_gjc: '' }, alert: { enabled: false } },
+  Utils: {
+    num: (v, d) => (Number.isFinite(Number(v)) ? Number(v) : d),
+    safeText: (v, d) => (typeof v === 'string' ? v : d),
+    safeGet: (o, k) => (o ? o[k] : undefined),
+    safeErrorText: (e, d) => (e && e.message ? e.message : d),
+    getMessageIdentity: (m) => ({ key: String(m.id) }),
+    safeObjectCopy: (o) => ({ ...o }),
+    sanitizeSurrogates: (s) => s,
+    truncateUtf16: (s) => s,
+    safeUrl: (u) => (typeof u === 'string' ? u : ''),
+    decodeHtmlEntities: (s) => s
+  },
+  Formatter: {
+    tuisong_replace: () => '',
+    fitTrailingCopyTag: (s) => s,
+    stripEmptyCopyTag: (s) => s
+  },
+  RuleEngine: {},
+  FilterEngine: {},
+  MessageStore: { cacheDir },
+  FilterStore: {},
+  Network: {},
+  Pusher: { send: send || (async () => ({})) },
+  fs: require('node:fs'),
+  path: require('node:path'),
+  crypto: require('node:crypto'),
+  readSafeTextResult: () => ({ status: 'missing' }),
+  writeAtomic: () => true,
+  isRegularOrMissing: () => true,
+  STATE_TEXT_MAX_BYTES: 65536,
+  DEFAULT_MAX_SIZE: 1000,
+  summarizeError: (e) => ({ message: (e && e.message) || String(e) }),
+  PROFILE3: false,
+  PROFILE3_BOOT_MARKS: [],
+  prewarmDns: async () => ({}),
+  prewarmTls: async () => ({}),
+  getNotify: async () => ({}),
+  PKG_VERSION: 'test',
+  trimTrailingSlashes: (s) => String(s).replace(/\/+$/, ''),
+  compileUserRegex: () => null,
+  clearUserRegexCache: () => {}
+})
+
+function fakeCtx () {
+  const starts = []
+  return {
+    config: { domain: BASE, timing: { finalWait: 0 }, push: { mode: 'sequential', maxPerRun: 100 }, template: { title: '{标题}', content: '{Html内容}' } },
+    dryRun: false,
+    errors: [],
+    candidates: [],
+    newMessages: [],
+    counters: { dedup: 0, filtered: 0, truncated: 0 },
+    runStart: Date.now() - 10,
+    push: { started: true, startTime: Date.now(), pushedKeys: new Set(), truncatedKeys: new Set(), results: [], success: 0 },
+    timings: {},
+    checkpoint: (name) => starts.push(name),
+    preview: () => false
+  }
+}
+
+checkAsync('集成：攒批开启时 xbk_app 入队并写判重缓存，未到阈值不发（push.success 按「已受理」计）', async () => {
+  const dir = tmpDir()
+  try {
+    const app = createApp(appDeps(dir))
+    app._batchNow = () => T0900
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: true, timeMinutes: 30, countEnabled: true, count: 50, earlyStartMinute: 55, earlyEndMinute: 55 })
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+    const ctx = fakeCtx()
+    ctx.candidates = [mkRaw(101), mkRaw(102)]
+    const handled = await bound._runBatchPush(ctx)
+    assert.strictEqual(handled, true, '开启时必须接管推送阶段')
+    assert.strictEqual(ctx.push.success, 2, '已受理的条目按成功计（否则会触发「推送全部失败」告警）')
+    assert.deepStrictEqual([...ctx.push.pushedKeys].sort(), ['101', '102'], '受理的条目必须写进判重缓存')
+    assert.deepStrictEqual(ctx.errors, [])
+    assert.strictEqual(runtime.status().pending, 2, '未到阈值只攒不发')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('集成：攒批开启且条数到阈值 → 这一轮就发一条合集', async () => {
+  const dir = tmpDir()
+  try {
+    const sent = []
+    const app = createApp(appDeps(dir, async (title, html) => { sent.push({ t: title, h: html }) }))
+    app._batchNow = () => T0900
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async (t, h) => { sent.push({ t, h }) } })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 55, earlyEndMinute: 55 })
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+    const ctx = fakeCtx()
+    ctx.candidates = new Array(5).fill(null).map((_, i) => mkRaw(200 + i))
+    const handled = await bound._runBatchPush(ctx)
+    assert.strictEqual(handled, true)
+    assert.strictEqual(sent.length, 1, '条数到阈值应发一条合集')
+    assert.strictEqual((sent[0].h.match(/打开原文/g) || []).length, 5)
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('集成：dry-run 不入队、不发（状态零变化）', async () => {
+  const dir = tmpDir()
+  try {
+    let calls = 0
+    const app = createApp(appDeps(dir))
+    app._batchNow = () => T0900
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => { calls += 1 } })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 55, earlyEndMinute: 55 })
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+    const ctx = fakeCtx()
+    ctx.dryRun = true
+    ctx.candidates = new Array(9).fill(null).map((_, i) => mkRaw(300 + i))
+    const handled = await bound._runBatchPush(ctx)
+    assert.strictEqual(handled, true)
+    assert.strictEqual(calls, 0)
+    assert.strictEqual(runtime.status().pending, 0, 'dry-run 不得写攒批状态')
+  } finally { cleanup(dir) }
+})
+
+// ---------------- CLI ----------------
+function runCli (args, env, timeout = 30000) {
+  // 继承环境要清理：宿主可能已经导出了 XBK_BATCH_DIR / XBK_BATCH_CONFIG（本机实测有），
+  // 那会让「用 XBK_CACHE_DIR 指定目录」的用例被静默改道，跑出与生产不符的结论。
+  const inherited = { ...process.env }
+  delete inherited.XBK_BATCH_DIR
+  delete inherited.XBK_BATCH_CONFIG
+  return new Promise((resolve) => {
+    execFile(process.execPath, [CLI, ...args], { env: { ...inherited, ...env }, timeout }, (error, stdout, stderr) => {
+      resolve({ code: error && typeof error.code === 'number' ? error.code : 0, stdout: String(stdout), stderr: String(stderr) })
+    })
+  })
+}
+
+checkAsync('CLI：--status --json 输出机器可读状态；--set 非法值退出 2 且配置不变', async () => {
+  const dir = tmpDir()
+  try {
+    const env = { XBK_BATCH_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
+    const set = await runCli(['--set', 'enabled=true,timeEnabled=true,timeMinutes=5,countEnabled=true,count=10'], env)
+    assert.strictEqual(set.code, 0, set.stderr)
+    const before = readConfigText(dir)
+    const bad = await runCli(['--set', 'timeMinutes=0'], env)
+    assert.strictEqual(bad.code, 2)
+    assert.ok(/1–120/.test(bad.stderr), `应说明合法范围，实际：${bad.stderr}`)
+    assert.strictEqual(readConfigText(dir), before, '非法 --set 不得改动配置')
+    const bad2 = await runCli(['--set', 'count=2.5'], env)
+    assert.strictEqual(bad2.code, 2)
+    const status = await runCli(['--status', '--json'], env)
+    assert.strictEqual(status.code, 0, status.stderr)
+    const parsed = JSON.parse(status.stdout)
+    assert.strictEqual(parsed.enabled, true)
+    assert.strictEqual(parsed.config.timeMinutes, 5)
+    assert.strictEqual(parsed.pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('CLI：--flush-now 通过注入的推送模块发出一条（不碰真实通道），发完清零', async () => {
+  const dir = tmpDir()
+  try {
+    const inbox = path.join(dir, 'sent.ndjson')
+    const env = { XBK_BATCH_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js'), XBK_BATCH_FAKE_OUT: inbox }
+    await runCli(['--set', 'enabled=true,timeEnabled=true,timeMinutes=60,countEnabled=false'], env)
+    // 直接写状态（CLI 没有入队命令；攒批由运行入口完成）
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {} })
+    runtime.enqueue([mkRaw(401), mkRaw(402)], { baseUrl: BASE })
+    const flush = await runCli(['--flush-now'], env)
+    assert.strictEqual(flush.code, 0, flush.stderr)
+    assert.ok(/已发送：2 条/.test(flush.stdout), flush.stdout)
+    const lines = fs.readFileSync(inbox, 'utf8').trim().split('\n')
+    assert.strictEqual(lines.length, 1)
+    const record = JSON.parse(lines[0])
+    assert.strictEqual((record.html.match(/打开原文/g) || []).length, 2)
+    assert.ok(/线报汇总/.test(record.title))
+    assert.strictEqual(Batch.createRuntime({ dir, env: {}, log: () => {} }).status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('CLI：--tick 关闭时不加载推送模块、退出 0；空批不发', async () => {
+  const dir = tmpDir()
+  try {
+    const env = { XBK_BATCH_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(dir, 'does-not-exist.js') }
+    await runCli(['--set', 'enabled=false'], env)
+    const off = await runCli(['--tick'], env)
+    assert.strictEqual(off.code, 0, off.stderr)
+    assert.ok(/攒批已关闭/.test(off.stdout), off.stdout)
+    await runCli(['--set', 'enabled=true,timeEnabled=true,timeMinutes=1,countEnabled=false'], env)
+    const empty = await runCli(['--tick'], env)
+    assert.strictEqual(empty.code, 0, empty.stderr)
+    assert.ok(/没有待发线报/.test(empty.stdout), empty.stdout)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('CLI：发送失败退出 3，条目保留（下次还能发）', async () => {
+  const dir = tmpDir()
+  try {
+    const env = {
+      XBK_BATCH_DIR: dir,
+      XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js'),
+      XBK_BATCH_FAKE_FAIL: '1'
+    }
+    await runCli(['--set', 'enabled=true,timeEnabled=true,timeMinutes=60,countEnabled=false'], env)
+    Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {} }).enqueue([mkRaw(501)], { baseUrl: BASE })
+    const flush = await runCli(['--flush-now'], env)
+    assert.strictEqual(flush.code, 3, flush.stdout + flush.stderr)
+    assert.strictEqual(Batch.createRuntime({ dir, env: {}, log: () => {} }).status().pending, 1)
+  } finally { cleanup(dir) }
+})
+
+// ============================================================
+// v3.550 三路复审 must-fix 回归（每条都先红后绿：旧实现的实际输出见提交说明）
+// ============================================================
+
+// ---------------- ① 07:00 补发不依赖运行期标记 ----------------
+checkAsync('① 07:00 补发不依赖运行期标记：整夜没跑（跨重启、无 quietSuppressed）也补发夜里攒的', async () => {
+  const dir = tmpDir()
+  try {
+    // 01:00 入队后进程就停了：中间不跑任何 maybeFlush，state.quietSuppressed 从未被置 true。
+    const first = Batch.createRuntime({ dir, env: {}, now: () => T(1, 0), log: () => {}, send: async () => {} })
+    first.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 50, earlyStartMinute: 0, earlyEndMinute: 0 })
+    assert.strictEqual(first.enqueue([mkRaw(1), mkRaw(2), mkRaw(3)], { baseUrl: BASE }).ok, true)
+    assert.strictEqual(first.status().quietSuppressed, false, '整夜没跑 ⇒ 不应有运行期标记')
+    // 07:00 新实例（等价于重启）第一次检查就必须补发
+    const sent = []
+    const second = Batch.createRuntime({ dir, env: {}, now: () => T0700, log: () => {}, send: async (t, h) => { sent.push({ t, h }) } })
+    const result = await second.maybeFlush()
+    assert.strictEqual(result.sent, true, '跨重启后 07:00 必须补发')
+    assert.strictEqual(result.reason, 'quiet-end')
+    assert.strictEqual(result.pending, 0)
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(second.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+check('① 补发判据：最早一条早于今天 07:00 才补发；07:00 之后入队的不触发', () => {
+  const config = cfgOf({ timeEnabled: false, count: 50 })
+  const night = { ...Batch.emptyState(), items: [{ key: 'a', addedAt: T(6, 30), digest: {} }], windowStart: T(6, 30) }
+  assert.strictEqual(Batch.evaluateDue({ state: night, config, nowMs: T0700 }).reason, 'quiet-end')
+  const morning = { ...Batch.emptyState(), items: [{ key: 'b', addedAt: T(7, 30), digest: {} }], windowStart: T(7, 30) }
+  assert.strictEqual(Batch.evaluateDue({ state: morning, config, nowMs: T(8, 0) }).reason, 'waiting')
+  assert.strictEqual(Batch.evaluateDue({ state: night, config, nowMs: T(6, 59) }).reason, 'quiet')
+})
+
+// ---------------- ② 落盘失败 fail-closed ----------------
+checkAsync('② 状态落盘失败 fail-closed：enqueue 返回 ok:false/persisted:false，app 不写判重缓存、不计 success', async () => {
+  const dir = tmpDir()
+  try {
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: true, timeMinutes: 30, countEnabled: true, count: 50, earlyStartMinute: 0, earlyEndMinute: 0 })
+    fs.mkdirSync(path.join(dir, 'batch.state.json')) // 写入必失败（模拟 ENOSPC / 路径被占位）
+    const queued = runtime.enqueue([mkRaw(1), mkRaw(2)], { baseUrl: BASE })
+    assert.strictEqual(queued.ok, false, '落盘失败不得返回 ok:true')
+    assert.strictEqual(queued.persisted, false)
+    assert.strictEqual(queued.wrote, false)
+
+    const app = createApp(appDeps(dir))
+    app._batchNow = () => T0900
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+    const ctx = fakeCtx()
+    ctx.candidates = [mkRaw(1), mkRaw(2)]
+    assert.strictEqual(await bound._runBatchPush(ctx), true)
+    assert.deepStrictEqual([...ctx.push.pushedKeys], [], '没落盘就不能写判重缓存（否则这批再也抓不回来）')
+    assert.strictEqual(ctx.push.success, 0, '没受理就不能计成功')
+    assert.strictEqual(ctx.errors.length, 1, '必须按失败收尾（下一轮重试）')
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ③ 拿不到锁不得假报成功 ----------------
+checkAsync('③ 入队拿不到锁：busy 计失败 + 登记 pendingWork（下一轮强制全量，不会 304 跳过）', async () => {
+  const dir = tmpDir()
+  try {
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: true, timeMinutes: 30, countEnabled: true, count: 50, earlyStartMinute: 0, earlyEndMinute: 0 })
+    const holder = Batch.acquireLock(runtime.lockPath)
+    assert.strictEqual(holder.ok, true, '夹具必须先拿到锁')
+    const app = createApp(appDeps(dir))
+    app._batchNow = () => T0900
+    app._conditionalFetch = { url: '', etag: 'x', lastModified: null, body: [] }
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+    const ctx = fakeCtx()
+    ctx.candidates = [mkRaw(11), mkRaw(12)]
+    const started = Date.now()
+    assert.strictEqual(await bound._runBatchPush(ctx), true)
+    const waited = Date.now() - started
+    assert.ok(waited >= 2500, `必须真的重试 6 次（每次 500 ms），实际等了 ${waited} ms`)
+    Batch.releaseLock(runtime.lockPath, holder.fd, holder.token)
+    assert.deepStrictEqual([...ctx.push.pushedKeys], [])
+    assert.strictEqual(ctx.push.success, 0, 'busy 不得假报成功')
+    assert.strictEqual(ctx.errors.length, 1)
+    assert.ok(bound._pendingWork.includes('batch-lock-busy'), '必须登记待办，下一轮才会重抓')
+    assert.strictEqual(bound._forceFullFetch, true)
+    assert.strictEqual(bound._isTrustedNotModified({ etag: 'x' }), false, '有待办时下一轮不得信 304')
+    assert.strictEqual(runtime.status().pending, 0, '本轮确实没入队')
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ④ 锁的陈旧判定不得重复发送 ----------------
+checkAsync('④ 锁：发送 >120 s（mtime 陈旧）但持有者仍存活 ⇒ 第二实例必须 busy，不重发', async () => {
+  const dir = tmpDir()
+  try {
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    let calls = 0
+    const NOW = T0900
+    const a = Batch.createRuntime({ dir, env: {}, now: () => NOW, log: () => {}, send: async () => { calls += 1; await gate } })
+    a.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    a.enqueue([mkRaw(1), mkRaw(2), mkRaw(3), mkRaw(4), mkRaw(5)], { baseUrl: BASE })
+    const b = Batch.createRuntime({ dir, env: {}, now: () => NOW, log: () => {}, send: async () => { calls += 100 } })
+    const pendingFlush = a.maybeFlush()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    // 模拟「已经发了 10 分钟」：把锁 mtime 拨老。旧实现只看 mtime 就会回收 ⇒ 两个实例各发一次。
+    const old = new Date(Date.now() - 10 * 60 * 1000)
+    fs.utimesSync(a.lockPath, old, old)
+    const second = await b.maybeFlush()
+    assert.strictEqual(second.busy, true, '持有者进程还活着 ⇒ 第二实例必须 busy')
+    assert.strictEqual(second.sent, false)
+    release()
+    const first = await pendingFlush
+    assert.strictEqual(first.sent, true)
+    assert.strictEqual(calls, 1, '只允许发一次')
+  } finally { cleanup(dir) }
+})
+
+check('④ 锁的归属：释放只删自己的 token；死持有者的陈旧锁才可回收', () => {
+  const dir = tmpDir()
+  try {
+    const lockPath = path.join(dir, 'batch.lock')
+    const held = Batch.acquireLock(lockPath)
+    assert.strictEqual(held.ok, true)
+    assert.strictEqual(Batch.lockHolderAlive(lockPath), true)
+    assert.strictEqual(Batch.refreshLock(lockPath, 'not-my-token'), false, '别人的 token 不得刷新')
+    fs.writeFileSync(lockPath, '999999:0') // 模拟被接管
+    assert.strictEqual(Batch.releaseLock(lockPath, held.fd, held.token), false)
+    assert.strictEqual(fs.existsSync(lockPath), true, '不是自己的锁不得 unlink')
+    const old = new Date(Date.now() - 10 * 60 * 1000)
+    fs.utimesSync(lockPath, old, old)
+    const reclaimed = Batch.acquireLock(lockPath)
+    assert.strictEqual(reclaimed.ok, true, '死持有者 + 陈旧 mtime 必须可回收')
+    assert.strictEqual(reclaimed.tookStale, true)
+    Batch.releaseLock(lockPath, reclaimed.fd, reclaimed.token)
+    assert.strictEqual(fs.existsSync(lockPath), false)
+  } finally { cleanup(dir) }
+})
+
+check('④ 锁：活持有者 + 陈旧 mtime 不得回收（同一进程的 token 也算活）', () => {
+  const dir = tmpDir()
+  try {
+    const lockPath = path.join(dir, 'batch.lock')
+    const held = Batch.acquireLock(lockPath)
+    assert.strictEqual(held.ok, true)
+    const old = new Date(Date.now() - 10 * 60 * 1000)
+    fs.utimesSync(lockPath, old, old)
+    assert.strictEqual(Batch.lockHolderAlive(lockPath), true)
+    const again = Batch.acquireLock(lockPath)
+    assert.strictEqual(again.ok, false)
+    assert.strictEqual(again.reason, 'busy')
+    Batch.releaseLock(lockPath, held.fd, held.token)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑤ 关闭开关不得被绕过 ----------------
+checkAsync('⑤ 配置缺失 = 关闭：即使 lastGoodConfig 是开启也不继续发（删配置不得重新打开）', async () => {
+  const dir = tmpDir()
+  try {
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([mkRaw(1), mkRaw(2), mkRaw(3), mkRaw(4), mkRaw(5)], { baseUrl: BASE })
+    fs.unlinkSync(path.join(dir, 'batch.config.json'))
+    const st = runtime.status()
+    assert.strictEqual(st.enabled, false, '缺配置必须按关闭处理')
+    assert.strictEqual(st.pending, 5, '条目仍在')
+    assert.strictEqual(runtime.isDisabled(), true)
+    const result = await runtime.maybeFlush()
+    assert.strictEqual(result.sent, false)
+    assert.strictEqual(result.reason, 'disabled')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑤ enabled:false + 其它字段非法：按关闭生效，绝不整份回退成开启', async () => {
+  const dir = tmpDir()
+  try {
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([mkRaw(1), mkRaw(2), mkRaw(3), mkRaw(4), mkRaw(5)], { baseUrl: BASE })
+    fs.writeFileSync(path.join(dir, 'batch.config.json'), JSON.stringify({ enabled: false, timeMinutes: 0, count: 999 }))
+    const st = runtime.status()
+    assert.strictEqual(st.enabled, false, '显式关闭优先于「其它字段非法」')
+    assert.strictEqual(st.configSource, 'file-disabled')
+    assert.ok(st.configErrors.length > 0, '错误仍要逐条显示，不得静默')
+    assert.strictEqual(runtime.isDisabled(), true)
+    assert.strictEqual((await runtime.maybeFlush()).reason, 'disabled')
+    assert.strictEqual(runtime.status().pending, 5)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑥ 测试时钟确定（03:00 CST） ----------------
+checkAsync('⑥ app 集成：03:00 CST 确定性静默不发；同一 runtime 推进到 07:00 补发', async () => {
+  const dir = tmpDir()
+  try {
+    let nowMs = T(1, 0)
+    const sent = []
+    const app = createApp(appDeps(dir, async (t, h) => { sent.push({ t, h }) }))
+    app._batchNow = () => nowMs
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => nowMs, log: () => {}, send: async (t, h) => { sent.push({ t, h }) } })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([mkRaw(1), mkRaw(2), mkRaw(3), mkRaw(4), mkRaw(5)], { baseUrl: BASE })
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+    nowMs = T(3, 0)
+    const ctx = fakeCtx()
+    assert.strictEqual(await bound._runBatchPush(ctx), true)
+    assert.strictEqual(sent.length, 0, '03:00 不得发送（哪怕条数已满足）')
+    assert.strictEqual(runtime.status().pending, 5)
+    nowMs = T0700
+    const ctx2 = fakeCtx()
+    assert.strictEqual(await bound._runBatchPush(ctx2), true)
+    assert.strictEqual(sent.length, 1, '07:00 必须补发')
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑦ --status 漏英文 token ----------------
+check('⑦ 只开条数未达标：状态写人话「攒满 20 条才发（当前 7 条，还差 13 条）」，不出现 waiting-count', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { config: { enabled: true, timeEnabled: false, countEnabled: true, count: 20, earlyStartMinute: 0, earlyEndMinute: 0 } })
+    runtime.enqueue(new Array(7).fill(null).map((_, i) => mkRaw(900 + i)), { baseUrl: BASE })
+    const text = Batch.formatStatus(runtime.status())
+    assert.ok(!/waiting-count/.test(text), text)
+    assert.ok(/攒满 20 条才发（当前 7 条，还差 13 条）/.test(text), text)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑧ 关闭但队列非空时状态自相矛盾 ----------------
+check('⑧ 关闭但队列非空：明确「不会自动发送」+ 两条出路；下次预计写「—（攒批已关闭）」', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { config: { enabled: true, timeEnabled: false, countEnabled: true, count: 20, earlyStartMinute: 0, earlyEndMinute: 0 } })
+    runtime.enqueue(new Array(7).fill(null).map((_, i) => mkRaw(950 + i)), { baseUrl: BASE })
+    assert.strictEqual(runtime.writeConfig({ enabled: false }).ok, true)
+    const text = Batch.formatStatus(runtime.status())
+    assert.ok(/待发：7 条/.test(text), text)
+    assert.ok(/不会自动发送/.test(text), text)
+    assert.ok(/--flush-now/.test(text), text)
+    assert.ok(/--set enabled=true/.test(text), text)
+    assert.ok(/下次预计：—（攒批已关闭）/.test(text), text)
+    assert.ok(!/没有待发线报/.test(text), '关闭且有队列时不得自相矛盾')
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑨ 文档主用法不得每小时发两次 ----------------
+const DOC_HOURLY_ONLY = 'enabled=true,hourlyEnabled=true,hourlyMinute=45,hourlySecond=0,timeEnabled=false,countEnabled=false,earlyStartMinute=45,earlyEndMinute=45'
+checkAsync('⑨ 照文档主用法命令：每小时只发一次（:45 发，旧默认的 :55 不再放一次）', async () => {
+  const dir = tmpDir()
+  try {
+    const env = { XBK_BATCH_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
+    const set = await runCli(['--set', DOC_HOURLY_ONLY], env)
+    assert.strictEqual(set.code, 0, set.stderr)
+    let NOW = T(9, 10)
+    const sent = []
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => NOW, log: () => {}, send: async (t, h) => sent.push({ t, h }) })
+    const cfg = runtime.status().config
+    assert.strictEqual(cfg.earlyStartMinute, cfg.earlyEndMinute, '文档命令必须显式关掉提前释放窗口（否则每小时 :45 和 :55 各发一次）')
+    runtime.enqueue([mkRaw(1)], { baseUrl: BASE })
+    NOW = T(9, 45)
+    assert.strictEqual((await runtime.maybeFlush()).sent, true, '09:45 必须发')
+    NOW = T(9, 46) // 09:46 才来的条目赶不上 09:45（文档口径）
+    runtime.enqueue([mkRaw(2)], { baseUrl: BASE })
+    NOW = T(9, 55)
+    assert.strictEqual((await runtime.maybeFlush()).sent, false, '旧默认 A=55 会在这里多发一次')
+    assert.strictEqual(sent.length, 1)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑩ 批次层脱敏 ----------------
+checkAsync('⑩ 批次层脱敏：sender 抛 appToken/token，lastError/日志/状态都不含明文', async () => {
+  const dir = tmpDir()
+  try {
+    const logs = []
+    const runtime = Batch.createRuntime({
+      dir,
+      env: {},
+      now: () => T0900,
+      log: (line) => logs.push(line),
+      send: async () => { throw new Error('appToken=AT_SECRET_123&token=TKN_SECRET_456 boom') }
+    })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([mkRaw(1), mkRaw(2), mkRaw(3), mkRaw(4), mkRaw(5)], { baseUrl: BASE })
+    const result = await runtime.maybeFlush()
+    assert.strictEqual(result.sent, false)
+    // 读回的是状态 JSON（解析后断言对象字段，属于行为断言；不对源码文本做断言）。
+    const state = JSON.parse(fs.readFileSync(path.join(dir, 'batch.state.json'), 'utf8'))
+    const surfaces = { state: JSON.stringify(state), logs: logs.join('\n'), status: Batch.formatStatus(runtime.status()), message: result.message }
+    for (const [name, text] of Object.entries(surfaces)) {
+      assert.ok(!/AT_SECRET_123|TKN_SECRET_456/.test(text), `${name} 不得出现明文：${text.slice(0, 200)}`)
+    }
+    assert.ok(state.lastError.message.includes('appToken=***'), '脱敏要留下可读的字段名（方便定位是哪个凭据）')
+    assert.strictEqual(runtime.status().pending, 5)
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑪ CLI 与运行入口同缓存目录 ----------------
+check('⑪ 缓存目录口径：XBK_BATCH_DIR > XBK_CACHE_DIR（只认绝对路径）> 仓库默认', () => {
+  const dir = tmpDir()
+  try {
+    assert.strictEqual(Batch.resolveDir({ XBK_CACHE_DIR: dir }), path.resolve(dir))
+    assert.strictEqual(Batch.resolveDir({ XBK_BATCH_DIR: dir, XBK_CACHE_DIR: '/tmp/other' }), path.resolve(dir))
+    assert.strictEqual(Batch.resolveDir({ XBK_CACHE_DIR: 'relative/cache' }), path.join(__dirname, 'xianbaoku_cache'))
+    assert.strictEqual(Batch.resolveDir({ XBK_CACHE_DIR: 'relative/cache', XBK_PARALLEL_ID: '7' }), path.join(__dirname, 'xianbaoku_cache_p7'))
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑪ CLI 与运行时同目录：用 XBK_CACHE_DIR 写的配置/状态，CLI --status 能读到', async () => {
+  const dir = tmpDir()
+  try {
+    const env = { XBK_CACHE_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
+    const runtime = Batch.createRuntime({ dir: Batch.resolveDir(env), env, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: true, timeMinutes: 5, countEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([mkRaw(1)], { baseUrl: BASE })
+    const status = await runCli(['--status', '--json'], env)
+    assert.strictEqual(status.code, 0, status.stderr)
+    const parsed = JSON.parse(status.stdout)
+    assert.strictEqual(parsed.enabled, true)
+    assert.strictEqual(parsed.pending, 1)
+    assert.strictEqual(parsed.configFile, path.join(path.resolve(dir), 'batch.config.json'))
+  } finally { cleanup(dir) }
+})
+
+// ---------------- ⑫ 纯判定层可变异 ----------------
+check('⑫ 纯判定层单独成模块（batch-pure 段）：核心判据都在、可重复调用且不改入参', () => {
+  const Pure = require('./scripts/xbk-batch-pure.js')
+  for (const name of ['validateConfig', 'evaluateDue', 'nextDeadline', 'quietInfo', 'earlyWindowInfo', 'nextSendAt', 'quietCarryDue']) {
+    assert.strictEqual(typeof Pure[name], 'function', `${name} 必须在纯模块里（否则只能整文件豁免）`)
+  }
+  const cfg = Pure.validateConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 20 }).config
+  const state = { ...Batch.emptyState(), items: [{ key: 'a', addedAt: T0900, digest: {} }], windowStart: T0900 }
+  const snapshot = JSON.stringify(state)
+  assert.deepStrictEqual(Pure.evaluateDue({ state, config: cfg, nowMs: T(9, 30) }), Pure.evaluateDue({ state, config: cfg, nowMs: T(9, 30) }))
+  assert.strictEqual(JSON.stringify(state), snapshot, '纯函数不得修改入参')
+})
+
+// ---------------- ⑬ 状态读取/上限的悬崖 ----------------
+checkAsync('⑬ 状态文件过大：不写空 .corrupt、不覆盖原文件（fail-closed，条目留给人工）', async () => {
+  const dir = tmpDir()
+  try {
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    const statePath = path.join(dir, 'batch.state.json')
+    const big = 'x'.repeat(33 * 1024 * 1024)
+    fs.writeFileSync(statePath, big)
+    const queued = runtime.enqueue([mkRaw(1)], { baseUrl: BASE })
+    assert.strictEqual(queued.ok, false)
+    assert.strictEqual(queued.fatal, true)
+    assert.strictEqual(fs.statSync(statePath).size, big.length, '原文件必须原样保留（不得被空状态覆盖）')
+    assert.deepStrictEqual(fs.readdirSync(dir).filter((n) => n.includes('.corrupt-')), [], '读不出内容时不得写空的 .corrupt 副本')
+    assert.strictEqual(runtime.status().stateFatal, true)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑬ 状态路径被换成 FIFO：不阻塞（openNonBlocking），按坏文件处理', async () => {
+  const dir = tmpDir()
+  try {
+    execFileSync('mkfifo', [path.join(dir, 'batch.state.json')])
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    const started = Date.now()
+    const st = runtime.status()
+    assert.ok(Date.now() - started < 5000, 'FIFO 不得阻塞读取')
+    assert.strictEqual(st.stateStatus, 'unsafe')
+  } finally { cleanup(dir) }
+})
+
+check('⑬ 待发硬上限存在（避免无限增长把状态文件撑爆）', () => {
+  assert.ok(Number.isSafeInteger(Batch.MAX_PENDING), 'MAX_PENDING 必须是整数')
+  assert.ok(Batch.MAX_PENDING >= 1000, '硬上限要明显高于日常攒批量')
+})
+
+// ==================== 汇总 ====================
+;(async () => {
+  for (const c of asyncCases) {
+    try {
+      await c.fn()
+      passed += 1
+    } catch (e) {
+      failed += 1
+      failures.push(`${c.name} :: ${e.message}`)
+    }
+  }
+  console.log(`\n=== 结果：${passed} 通过 / ${failed} 失败 ===`)
+  for (const f of failures) console.log(`  ❌ ${f}`)
+  process.exit(failed > 0 ? 1 : 0)
+})().catch((err) => {
+  console.error(`异步用例汇总失败：${(err && err.stack) || err}`)
+  process.exit(1)
+})
