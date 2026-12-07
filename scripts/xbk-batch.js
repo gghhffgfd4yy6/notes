@@ -8,7 +8,7 @@
 //
 // 需求文档（唯一验收依据）：xbk-batch-spec.md。实现口径逐条对应：
 //   ① 三种触发条件各自可单独启用、也可组合：时间 1–120 整数分钟、条数 5–50 整数条、
-//      每小时定点（分 0–59 / 秒 0–59 整数，如「45 分」= 每小时 45:00），组合时「谁先到就发」；
+//      每小时定点（分 0–59 / 秒 0–59 整数，默认 30 分 00 秒），组合时「谁先到就发」；
 //      只开一个就只按那一个判断（evaluateDue / nextDeadline）。只开定点是主用法：
 //      其它两个都关掉时，程序只每小时到点把这一小时攒的合成合集发出，到点没东西就不发。
 //   ② 输入合法性：只接受纯整数（数字或纯数字串；整点定时的分/秒从 0 起，其余字段不含 0）。
@@ -63,6 +63,8 @@ const {
   hourlyOccurrenceAtOrAfter,
   earlyWindowInfo,
   earlyEnabled,
+  earlySlotStatus,
+  lastEarlySlotOf,
   nextDeadline,
   quietCarryDue,
   evaluateDue,
@@ -350,6 +352,8 @@ function emptyState () {
     lastFlush: null,
     lastError: null,
     quietSuppressed: false,
+    lastEarlyAt: 0,
+    lastEarlySlotAt: 0,
     lastGoodConfig: null,
     items: []
   }
@@ -368,6 +372,11 @@ function normalizeState (raw) {
     lastError: raw.lastError && typeof raw.lastError === 'object' && !Array.isArray(raw.lastError) ? raw.lastError : null,
     quietSuppressed: raw.quietSuppressed === true,
     lastEarlyAt: Number.isFinite(raw.lastEarlyAt) && raw.lastEarlyAt > 0 ? raw.lastEarlyAt : 0,
+    // v3.552：窗口内每分钟各发一条，lastEarlySlotAt 记「发到哪个分钟边界」；旧状态只有
+    // lastEarlyAt（= 开窗那一次）时迁移成 slot，保证升级后不会把同一窗口重发一遍。
+    lastEarlySlotAt: Number.isFinite(raw.lastEarlySlotAt) && raw.lastEarlySlotAt > 0
+      ? raw.lastEarlySlotAt
+      : (Number.isFinite(raw.lastEarlyAt) && raw.lastEarlyAt > 0 ? raw.lastEarlyAt : 0),
     lastGoodConfig: raw.lastGoodConfig && typeof raw.lastGoodConfig === 'object' && !Array.isArray(raw.lastGoodConfig)
       ? raw.lastGoodConfig
       : null,
@@ -682,11 +691,16 @@ function createRuntime (deps = {}) {
     } else {
       state.windowStart = 0
     }
-    // 需求⑫②：窗口内的这次成功释放记在 lastEarlyAt 上——同一窗口不再发第二次；
-    // 只有「整批都发完」才算释放（部分成功留下的条目仍要按失败语义立刻重试）。
+    // 需求⑫②（v3.552）：窗口内每分钟各有一条聚合，成功发完就把「发到哪个分钟边界」记在
+    // lastEarlySlotAt 上——本分钟不再发第二条；下一分钟到点再发新的一条。
+    // 只有「整批都发完」才算这一分钟已完成（部分成功留下的条目仍要按失败语义立刻重试）。
+    // 任何原因的成功发送（early / early-minute / quiet-end / 手动）落在窗口内都算，避免同一分钟发两条。
     if (state.items.length === 0 && earlyEnabled(cfg.config)) {
       const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute)
-      if (!win.disabled && win.active) state.lastEarlyAt = win.openAt
+      if (!win.disabled && win.slotAt > 0) {
+        state.lastEarlySlotAt = win.slotAt
+        state.lastEarlyAt = win.slotAt // 兼容 v3.551 及更早的读者：字段含义变为「最近一次窗口释放的分钟边界」
+      }
     }
     state.lastSentAt = nowMs
     state.lastSentCount = done.size
@@ -801,11 +815,24 @@ function createRuntime (deps = {}) {
       lastError: state.lastError,
       quietSuppressed: state.quietSuppressed === true,
       lastEarlyAt: state.lastEarlyAt || null,
+      lastEarlySlotAt: state.lastEarlySlotAt || null,
       earlyWindow: (() => {
         if (!earlyEnabled(cfg.config)) return { enabled: false, active: false, openAt: null, closeAt: null }
         const win = earlyWindowInfo(nowMs, cfg.config.earlyStartMinute, cfg.config.earlyEndMinute)
-        return { enabled: !win.disabled, active: win.active, openAt: win.openAt || null, closeAt: win.closeAt || null }
+        return {
+          enabled: !win.disabled,
+          active: win.active,
+          closing: win.closing === true,
+          openAt: win.openAt || null,
+          closeAt: win.closeAt || null,
+          slotAt: win.slotAt || null,
+          slotIndex: win.slotIndex,
+          slotCount: win.slotCount,
+          nextSlotAt: win.nextSlotAt || null
+        }
       })(),
+      // 需求⑫（v3.552）：状态页要能看出「窗口内逐分钟发送」当前处于哪一分钟、下一分钟会不会发。
+      earlySlot: earlySlotStatus({ state, config: cfg.config, nowMs }),
       quiet: { inQuiet: quiet.inQuiet, endsAt: quiet.todayEndsAt },
       nextSendAt: next ? next.at : null,
       nextReason: next ? next.reason : 'empty',
@@ -924,10 +951,11 @@ const USAGE = `线报攒批推送（xbk-batch）
   countEnabled=true    是否启用「条数」触发
   count=20             条数阈值：5–50 的整数（条）
   hourlyEnabled=false  是否启用「整点定点」触发（每小时的第几分第几秒）
-  hourlyMinute=0       整点定时的分：0–59 的整数（0 = 整点）
+  hourlyMinute=30      整点定时的分：0–59 的整数（默认 30 = 每小时 30 分）
   hourlySecond=0       整点定时的秒：0–59 的整数（0 = 0 秒）
   earlyStartMinute=55  提前释放窗口起点（A）：0–59 的整数（每小时 A 分立刻发一次）
   earlyEndMinute=10    提前释放窗口终点（B）：0–59 的整数（下一小时 B 分恢复；A=B 关闭该功能）
+                       窗口 A→B 内从 A 的下一分钟起每分钟发一条聚合合集（空分钟不发，过 B 恢复三条规则）
 
 环境变量：
   XBK_BATCH_DIR                 状态/配置目录（默认读 XBK_CACHE_DIR 的绝对路径，否则 <仓库>/xianbaoku_cache）
@@ -1084,6 +1112,8 @@ module.exports = {
   hourlyOccurrenceAtOrAfter,
   earlyWindowInfo,
   earlyEnabled,
+  earlySlotStatus,
+  lastEarlySlotOf,
   nextDeadline,
   quietCarryDue,
   evaluateDue,

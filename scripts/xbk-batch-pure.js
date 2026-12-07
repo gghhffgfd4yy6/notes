@@ -21,6 +21,7 @@ const QUIET_HOURS = QUIET_END_HOUR - QUIET_START_HOUR
 
 // 需求第 1 条：时间 1–120 分钟、条数 5–50 条；需求第 11 条：整点定时的分/秒 0–59。
 // 全部是闭区间整数（整点定时的 0 合法，其余不接受 0）。
+// 需求第 12 条（v3.552）：提前释放窗口 A→B 内按分钟切片，每分钟边界发一条聚合合集。
 const LIMITS = Object.freeze({
   timeMinutes: Object.freeze({ min: 1, max: 120 }),
   count: Object.freeze({ min: 5, max: 50 }),
@@ -41,6 +42,7 @@ const INT_FIELDS = Object.freeze({
 })
 
 // 需求第 9 条（文档）：默认值。enabled 默认 false —— 不打开就完全等于现有行为。
+// v3.552：整点定时的默认时刻改为每小时 30 分 00 秒（原 0 分 0 秒）；自定义能力不变。
 const DEFAULTS = Object.freeze({
   enabled: false,
   timeEnabled: true,
@@ -48,7 +50,7 @@ const DEFAULTS = Object.freeze({
   countEnabled: true,
   count: 20,
   hourlyEnabled: false,
-  hourlyMinute: 0,
+  hourlyMinute: 30,
   hourlySecond: 0,
   earlyStartMinute: 55,
   earlyEndMinute: 10
@@ -226,27 +228,90 @@ function hourlyOccurrenceAtOrAfter (fromMs, minute, second) {
 
 // ── 需求⑫：每小时「提前释放窗口」A 分 → 下一小时 B 分（Asia/Shanghai）──────────
 // A = earlyStartMinute（默认 55）：到点不管三条规则是否满足，立刻把攒的全发出去（只有 1 条也发）。
-// B = earlyEndMinute（默认 10）：窗口在这之后的「下一小时 B 分」结束；窗口内不再因间隔/条数/整点发第二次。
+// B = earlyEndMinute（默认 10）：窗口在这之后的「下一小时 B 分」结束（A=55,B=10 ⇒ 09:55–10:10）。
 // 窗口长度 = (B − A + 60) % 60 分钟：A=55,B=10 ⇒ 15 分钟；A=10,B=55 ⇒ 45 分钟（同小时）；A=B ⇒ 无窗口（关闭）。
+//
+// v3.552：窗口内不再「只发开窗那一次」，而是按分钟切开发聚合合集：
+//   · slotAt = openAt 那一条是「A 分整释放」，内容是 A 之前攒的全部；
+//   · 之后每个分钟边界 slotAt = openAt + k 分钟（k=1..slotCount，最后一个正好是 closeAt）
+//     发一条「这一分钟里攒的」聚合；空分钟不发；同一分钟绝不发两条。
+//   · slotCount = 窗口分钟数（15），所以默认窗口一共 1 次开窗释放 + 15 次分钟聚合。
+//   · 为了让「B 分（含）」这一条也能在 B 边界发出去，closeAt 之后保留 60s 的收尾期（closing）：
+//     这一分钟内第一次检查若收尾聚合还没发，仍然按窗口聚合发（不 late 到下一分钟）；
+//     正常规则从 closeAt 起算（nextDeadline 用 closeAt 作起点）。
 // 静默 02:00–07:00 优先：窗口落在静默里也不发，07:00 补发。
 function earlyWindowInfo (nowMs, a, b) {
   if (!Number.isInteger(a) || !Number.isInteger(b) || a === b) {
-    return { disabled: true, active: false, openAt: 0, closeAt: 0, prevCloseAt: 0 }
+    return {
+      disabled: true,
+      active: false,
+      closing: false,
+      openAt: 0,
+      closeAt: 0,
+      prevCloseAt: 0,
+      slotAt: 0,
+      slotEnd: 0,
+      slotIndex: -1,
+      slotCount: 0,
+      isOpen: false,
+      nextSlotAt: 0,
+      nextOpenAt: 0
+    }
   }
-  const lengthMs = ((b - a + 60) % 60) * 60000
+  const lengthMin = (b - a + 60) % 60
+  const lengthMs = lengthMin * 60000
   const clock = shanghaiClock(nowMs)
   const base = clock.dayStartLocal - TZ_OFFSET_MS
   let openAt = base + (clock.hour * 60 + a) * 60000
   if (openAt > nowMs) openAt -= 3600000
   const closeAt = openAt + lengthMs
+  // active：三条规则被压住的区间 [openAt, closeAt)；closing：B 边界那一条的 60s 收尾期。
   const active = nowMs >= openAt && nowMs < closeAt
+  const closing = nowMs >= closeAt && nowMs < closeAt + 60000
   const prevCloseAt = nowMs >= closeAt ? closeAt : closeAt - 3600000
-  return { disabled: false, active, openAt, closeAt, prevCloseAt }
+  const slotCount = lengthMin
+  let slotIndex = -1
+  let slotAt = 0
+  if (active) {
+    // active ⇒ nowMs < closeAt ⇒ floor(...) ∈ [0, slotCount-1]，无需再夹取。
+    slotIndex = Math.floor((nowMs - openAt) / 60000)
+    slotAt = openAt + slotIndex * 60000
+  } else if (closing) {
+    slotIndex = slotCount
+    slotAt = closeAt
+  }
+  const slotEnd = slotAt > 0 ? slotAt + 60000 : 0
+  const nextSlotAt = slotAt > 0 && slotAt + 60000 <= closeAt ? slotAt + 60000 : 0
+  return {
+    disabled: false,
+    active,
+    closing,
+    openAt,
+    closeAt,
+    prevCloseAt,
+    slotAt,
+    slotEnd,
+    slotIndex,
+    slotCount,
+    isOpen: slotAt > 0 && slotAt === openAt,
+    nextSlotAt,
+    nextOpenAt: openAt + 3600000
+  }
 }
 
 // 窗口是否生效（A=B ⇒ 关闭）；配置里两个值总是整数，这里只做防御。
 function earlyEnabled (config) {
   return !!config && config.earlyStartMinute !== config.earlyEndMinute
+}
+
+// 本轮窗口里「已经发到哪个分钟边界」。v3.552 起每个分钟边界各发一条，所以判据从「整个窗口一个
+// lastEarlyAt=openAt」换成「最近一次成功释放的 slotAt」；旧状态只有 lastEarlyAt（=openAt）时按
+// 开窗那一条已发处理（迁移不重发）。
+function lastEarlySlotOf (state) {
+  if (!state || typeof state !== 'object') return 0
+  if (Number.isFinite(state.lastEarlySlotAt) && state.lastEarlySlotAt > 0) return state.lastEarlySlotAt
+  if (Number.isFinite(state.lastEarlyAt) && state.lastEarlyAt > 0) return state.lastEarlyAt
+  return 0
 }
 
 // 本批的计时起点：正常是第一条入队时间；状态被手工改坏（windowStart=0 但有条目）时兜底用最早一条。
@@ -259,9 +324,10 @@ function windowStartOf (state, nowMs) {
 
 // 三个触发（间隔 / 条数 / 整点）里最早到点的那一个；只开一个就只有它。
 function nextDeadline ({ state, config, nowMs }) {
-  // 需求⑫③：过了 B「重新计时」——窗口恢复点之后才算起点，避免把窗口里被忽略的整点/间隔补发一遍。
+  // 需求⑫③：过了 B「重新计时」——窗口恢复点（closeAt）之后才算起点，避免把窗口里被忽略的整点/
+  // 间隔补发一遍。closeAt 在窗口内是「未来」、窗口外是「最近一次结束」，两种情形都正好是常规规则的起算点。
   const win = earlyEnabled(config) ? earlyWindowInfo(nowMs, config.earlyStartMinute, config.earlyEndMinute) : null
-  const closeAt = win && !win.disabled ? win.prevCloseAt : 0
+  const closeAt = win && !win.disabled ? win.closeAt : 0
   const start = Math.max(windowStartOf(state, nowMs), closeAt)
   const list = []
   if (config.timeEnabled) list.push({ at: start + config.timeMinutes * 60000, reason: 'time' })
@@ -307,12 +373,15 @@ function evaluateDue ({ state, config, nowMs }) {
   if (quiet.inQuiet) return { due: false, reason: 'quiet' }
   // 夜里攒过东西：静默一结束的第一轮就补发（运行期标记或「最早一条早于今天 07:00」都算）。
   if (state.quietSuppressed === true || quietCarryDue(state, nowMs)) return { due: true, reason: 'quiet-end' }
-  // 需求⑫：窗口内只允许「开窗那一次」释放（失败则继续重试），三条规则一律不参与。
+  // 需求⑫：窗口内按分钟聚合，三条规则一律不参与。
+  //   · 当前分钟边界还没发过 ⇒ 立刻发这一条（A 分整 / 第 k 分钟聚合）；
+  //   · 已发过 ⇒ 本分钟不再发（等下一分钟）；B 收尾这一分钟（closing）同样压住三条规则，
+  //     下一分钟（closeAt+60s）起才恢复——「B 这分钟的条目在本分钟发完后、下一分钟恢复」。
   if (earlyEnabled(config)) {
     const win = earlyWindowInfo(nowMs, config.earlyStartMinute, config.earlyEndMinute)
-    if (!win.disabled && win.active) {
-      if (state.lastEarlyAt !== win.openAt) return { due: true, reason: 'early' }
-      return { due: false, reason: 'early-wait' }
+    if (!win.disabled && win.slotAt > 0) {
+      if (lastEarlySlotOf(state) < win.slotAt) return { due: true, reason: win.isOpen ? 'early' : 'early-minute' }
+      if (win.active || win.closing) return { due: false, reason: 'early-wait' }
     }
   }
   if (config.countEnabled && pending >= config.count) return { due: true, reason: 'count' }
@@ -330,26 +399,67 @@ function nextSendAt ({ state, config, nowMs }) {
   if (pending === 0) return { at: null, reason: 'empty' }
   if (quiet.inQuiet) return { at: quiet.todayEndsAt, reason: 'quiet-end' }
   if (state.quietSuppressed === true || quietCarryDue(state, nowMs)) return { at: nowMs, reason: 'quiet-end' }
-  if (earlyEnabled(config)) {
-    const win = earlyWindowInfo(nowMs, config.earlyStartMinute, config.earlyEndMinute)
-    if (!win.disabled && win.active) {
-      if (state.lastEarlyAt !== win.openAt) return { at: nowMs, reason: 'early' }
-      return { at: win.closeAt, reason: 'early-wait' }
+  const win = earlyEnabled(config) ? earlyWindowInfo(nowMs, config.earlyStartMinute, config.earlyEndMinute) : null
+  if (win && !win.disabled) {
+    // 当前分钟还没发：这一分钟的那条就是下一次（本轮检查即发）。
+    if (win.slotAt > 0 && lastEarlySlotOf(state) < win.slotAt) {
+      return { at: nowMs, reason: win.isOpen ? 'early' : 'early-minute' }
     }
+    // 本分钟已发：下一次是下一个分钟边界（窗口内）。
+    if (win.active && win.nextSlotAt > 0) return { at: win.nextSlotAt, reason: 'early-minute' }
   }
-  if (config.countEnabled && pending >= config.count) return { at: nowMs, reason: 'count' }
+  // B 收尾这一分钟里三条规则不参与：最早也要等到下一分钟（closeAt+60s）才恢复。
+  const releaseAt = win && !win.disabled && win.closing ? win.closeAt + 60000 : 0
+  if (config.countEnabled && pending >= config.count) return { at: Math.max(nowMs, releaseAt), reason: 'count' }
   const deadline = nextDeadline({ state, config, nowMs })
-  let best = deadline ? { at: Math.max(nowMs, deadline.at), reason: deadline.reason } : null
-  // 还没开窗时，下一次开窗也可能比「间隔/整点」更早到：一起参与「下次预计」的比较。
-  if (earlyEnabled(config)) {
-    const win = earlyWindowInfo(nowMs, config.earlyStartMinute, config.earlyEndMinute)
-    if (!win.disabled && !win.active) {
-      const opensAt = win.openAt + 3600000
-      if (!best || opensAt < best.at) best = { at: opensAt, reason: 'early' }
-    }
-  }
+  let best = deadline ? { at: Math.max(nowMs, releaseAt, deadline.at), reason: deadline.reason } : null
+  // 还没开窗 / 窗口收尾已发完时，下一次开窗也可能比「间隔/整点」更早到：一起参与比较。
+  if (win && !win.disabled && (!best || win.nextOpenAt < best.at)) best = { at: win.nextOpenAt, reason: 'early' }
   if (!best) return { at: null, reason: 'waiting-count' }
   return best
+}
+
+// ── 需求⑫「状态页能看出窗口内逐分钟发送」─────────────────────────────────────
+// 返回当前处于窗口的哪一分钟、这一分钟发没发、下一分钟会不会发。纯读，不改状态。
+//   slotIndex：0 = A 分整释放；1..slotCount = 第 k 个分钟聚合（最后一个是 B 边界）。
+//   nextWillSend / nextCount：按「当前队列 + 本分钟是否已发」推断——本分钟已发时，队列里这些
+//   条目都会留到下一分钟（会发）；本分钟还没发时，这些条目现在就会发掉，下一分钟要等新增（空分钟不发）。
+function earlySlotStatus ({ state, config, nowMs }) {
+  if (!config || !earlyEnabled(config)) return { enabled: false, active: false }
+  const win = earlyWindowInfo(nowMs, config.earlyStartMinute, config.earlyEndMinute)
+  const base = {
+    enabled: true,
+    active: win.active,
+    closing: win.closing,
+    openAt: win.openAt || null,
+    closeAt: win.closeAt || null,
+    nextOpenAt: win.nextOpenAt || null,
+    slotCount: win.slotCount
+  }
+  if (win.disabled || win.slotAt <= 0) {
+    return { ...base, slotAt: null, slotEnd: null, slotIndex: null, isOpen: false, served: false, pending: 0, pendingInSlot: 0, nextSlotAt: null, nextWillSend: false, nextCount: 0 }
+  }
+  const items = Array.isArray(state && state.items) ? state.items : []
+  const served = lastEarlySlotOf(state) >= win.slotAt
+  let pendingInSlot = 0
+  for (const entry of items) {
+    const addedAt = entry && Number.isFinite(entry.addedAt) ? entry.addedAt : 0
+    if (addedAt >= win.slotAt && addedAt < win.slotEnd) pendingInSlot += 1
+  }
+  const nextCount = served ? items.length : 0
+  return {
+    ...base,
+    slotAt: win.slotAt,
+    slotEnd: win.slotEnd,
+    slotIndex: win.slotIndex,
+    isOpen: win.isOpen,
+    served,
+    pending: items.length,
+    pendingInSlot,
+    nextSlotAt: win.nextSlotAt || null,
+    nextWillSend: win.nextSlotAt > 0 && nextCount > 0,
+    nextCount
+  }
 }
 
 // ── 时间格式化（给人看的一律北京时间）─────────────────────────────────────────
@@ -372,7 +482,8 @@ const REASON_TEXT = Object.freeze({
   time: '时间到',
   hourly: '整点定时到',
   early: '提前释放窗口开启',
-  'early-wait': '窗口内已释放（等过点恢复）',
+  'early-minute': '窗口内每分钟聚合',
+  'early-wait': '本分钟已聚合（等下一分钟）',
   count: '条数到',
   'quiet-end': '静默结束补发',
   manual: '手动发送',
@@ -402,13 +513,45 @@ function countWaitText (config, pending) {
 //   ⑦ 只开条数且未达阈值时不再打印英文 token `waiting-count`，而是「攒满 N 条才发（当前 X 条，还差 Y 条）」；
 //   ⑧ 关闭但队列非空时不再自相矛盾（「待发 7 条」+「没有待发线报」），明确写出「不会自动发送」与
 //      两条出路（--flush-now / 重新开启），且「下次预计」写「—（攒批已关闭）」。
+// v3.552：窗口生效时多一行「窗口内逐分钟发送」，写明当前处于第几分钟、本分钟发没发、下一分钟会不会发。
+function formatClock (ms) {
+  const text = formatTime(ms)
+  return text === '—' ? '—' : text.slice(11)
+}
+
+function formatEarlySlotLine (slot) {
+  const at = formatClock(slot.slotAt)
+  const end = formatClock(slot.slotEnd)
+  let position
+  if (slot.isOpen) position = `${at}（A 分整释放）`
+  else if (slot.closing) position = `${at}（B 分收尾，第 ${slot.slotIndex}/${slot.slotCount} 分钟）`
+  else position = `${at}（第 ${slot.slotIndex}/${slot.slotCount} 分钟，${at}–${end}）`
+  let self
+  if (slot.served) {
+    self = slot.pendingInSlot > 0
+      ? `本分钟已发，另有 ${slot.pendingInSlot} 条留到下一分钟`
+      : '本分钟已发'
+  } else {
+    self = `本分钟待发 ${slot.pending} 条（本轮检查即发）`
+  }
+  let next
+  if (!slot.nextSlotAt) {
+    next = `${formatClock(slot.closeAt + 60000)} 起恢复间隔/条数/整点规则`
+  } else if (slot.nextWillSend) {
+    next = `下一分钟 ${formatClock(slot.nextSlotAt)}：会发（已攒 ${slot.nextCount} 条）`
+  } else {
+    next = `下一分钟 ${formatClock(slot.nextSlotAt)}：不会发（空分钟，除非到点前有新增）`
+  }
+  return `窗口内逐分钟发送：现在 ${position} · ${self} · ${next}`
+}
+
 function formatStatus (st) {
   const lines = []
   const cfg = st.config
   const triggers = []
   if (cfg.timeEnabled) triggers.push(`每 ${cfg.timeMinutes} 分钟`)
   if (cfg.countEnabled) triggers.push(`攒满 ${cfg.count} 条`)
-  if (cfg.earlyEnabled) triggers.push(`每小时 ${cfg.earlyStartMinute} 分提前释放（${cfg.earlyEndMinute} 分恢复）`)
+  if (cfg.earlyEnabled) triggers.push(`每小时 ${cfg.earlyStartMinute} 分提前释放（${cfg.earlyStartMinute}→${cfg.earlyEndMinute} 分逐分钟聚合）`)
   if (cfg.hourlyEnabled) {
     const ss = String(cfg.hourlySecond).padStart(2, '0')
     triggers.push(`每小时 ${cfg.hourlyMinute} 分 ${ss} 秒`)
@@ -422,6 +565,7 @@ function formatStatus (st) {
     lines.push(`⚠️ 这 ${st.pending} 条不会自动发送：用 --flush-now 手动发，或重新开启（--set enabled=true）`)
   }
   if (st.quiet.inQuiet) lines.push(`夜间静默中（02:00–07:00），${formatTime(st.quiet.endsAt)} 结束后补发`)
+  if (st.earlySlot && st.earlySlot.enabled && st.earlySlot.slotAt) lines.push(formatEarlySlotLine(st.earlySlot))
   lines.push(`上次发送：${st.lastSentAt ? `${formatTime(st.lastSentAt)} · ${st.lastSentCount} 条` : '从未发送'}`)
   if (!st.enabled) {
     lines.push('下次预计：—（攒批已关闭）')
@@ -486,11 +630,13 @@ module.exports = {
   hourlyOccurrenceAtOrAfter,
   earlyWindowInfo,
   earlyEnabled,
+  lastEarlySlotOf,
   windowStartOf,
   nextDeadline,
   quietCarryDue,
   evaluateDue,
   nextSendAt,
+  earlySlotStatus,
   formatTime,
   formatTimeSec,
   REASON_TEXT,
