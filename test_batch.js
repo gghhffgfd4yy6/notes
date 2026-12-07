@@ -71,9 +71,20 @@ function mkRaw (id, over = {}) {
   }
 }
 
+// v3.551 #7：门禁偶发在仓库根留下未跟踪的 .tmp-batch-* 目录（用例被 kill / 异常退出时 try/finally
+// 走不到）。这里建目录时就登记，进程退出时再统一删一次；.gitignore 也盖一层，git status 始终干净。
+const tmpDirs = new Set()
 function tmpDir () {
-  return fs.mkdtempSync(path.join(__dirname, '.tmp-batch-'))
+  const dir = fs.mkdtempSync(path.join(__dirname, '.tmp-batch-'))
+  tmpDirs.add(dir)
+  return dir
 }
+process.on('exit', () => {
+  for (const dir of tmpDirs) {
+    try { fs.rmSync(dir, { recursive: true, force: true }) } catch (e) { /* 已删或不可删：交给 .gitignore */ }
+  }
+  tmpDirs.clear()
+})
 
 function mkRuntime (dir, { now = () => T0900, sender, config } = {}) {
   const sent = []
@@ -99,6 +110,7 @@ function readConfigText (dir) {
 }
 
 function cleanup (dir) {
+  tmpDirs.delete(dir)
   try { fs.rmSync(dir, { recursive: true, force: true }) } catch (e) { /* 已删 */ }
 }
 
@@ -1823,6 +1835,222 @@ check('⑬ 待发硬上限存在（避免无限增长把状态文件撑爆）', 
   assert.ok(Batch.MAX_PENDING >= 1000, '硬上限要明显高于日常攒批量')
 })
 
+// ---------------- ⑭ v3.551 窄复核 must-fix ----------------
+
+// 把「队列已满」的状态直接写到盘上：MAX_PENDING 条（或 N 条），条目只需 key/addedAt/digest。
+function seedFullState (dir, count) {
+  const items = []
+  for (let i = 0; i < count; i++) items.push({ key: `k${i}`, addedAt: T0900, digest: { key: `k${i}`, id: `k${i}`, title: `旧线报 ${i}`, body: '正文', url: '', ts: 0, date: '2026-12-07', hm: '09:00' } })
+  fs.writeFileSync(path.join(dir, 'batch.state.json'), JSON.stringify({ schema: 1, windowStart: T0900, items }))
+}
+
+checkAsync('⑭-1 硬上限 added=0/capped>0：enqueue 返回部分失败（不再 ok:true 假成功）', async () => {
+  const dir = tmpDir()
+  try {
+    seedFullState(dir, Batch.MAX_PENDING)
+    const { runtime } = mkRuntime(dir, {
+      config: { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    })
+    const queued = runtime.enqueue([mkRaw(7001)], { baseUrl: BASE })
+    assert.strictEqual(queued.ok, false, '有条目没入队就不得报成功（旧码返回 ok:true，app 于是写判重缓存 + 计 success）')
+    assert.strictEqual(queued.partial, true, '必须显式标成「部分受理」')
+    assert.strictEqual(queued.result.added, 0)
+    assert.strictEqual(queued.result.capped, 1, '未入队条数必须显式返回')
+    assert.deepStrictEqual(queued.result.acceptedIndexes, [], '一条都没收下')
+    assert.strictEqual(runtime.status().pending, Batch.MAX_PENDING, '队列仍是满的')
+    const persisted = JSON.parse(fs.readFileSync(path.join(dir, 'batch.state.json'), 'utf8'))
+    assert.ok(!persisted.items.some((entry) => entry && entry.key === '7001'), '没入队就不能落盘')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑭-1b 硬上限 added>0/capped>0：只为真正入队的条目写判重缓存、计成功，capped 计失败并登记待办', async () => {
+  const dir = tmpDir()
+  try {
+    seedFullState(dir, Batch.MAX_PENDING - 1)
+    const { runtime } = mkRuntime(dir, {
+      config: { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    })
+    // 直接看 enqueue 的受理结果：第一条收下、第二条被上限挡掉。
+    const queued = runtime.enqueue([mkRaw(7101), mkRaw(7102)], { baseUrl: BASE })
+    assert.strictEqual(queued.ok, false)
+    assert.strictEqual(queued.partial, true)
+    assert.strictEqual(queued.result.added, 1)
+    assert.strictEqual(queued.result.capped, 1)
+    assert.deepStrictEqual(queued.result.acceptedIndexes, [0], '只受理第 0 条')
+    assert.strictEqual(queued.result.pending, Batch.MAX_PENDING)
+
+    // app 侧：同一形态再走一遍 _runBatchPush，判重缓存必须只含已入队的那条。
+    seedFullState(dir, Batch.MAX_PENDING - 1)
+    const app = createApp(appDeps(dir))
+    app._batchNow = () => T0900
+    app._batchRuntimeCache = null
+    const bound = Object.assign(Object.create(app), { _cacheDir: () => dir })
+    const ctx = fakeCtx()
+    ctx.candidates = [mkRaw(7201), mkRaw(7202)]
+    assert.strictEqual(await bound._runBatchPush(ctx), true)
+    const keyOf = ctx.push.keyOf
+    assert.deepStrictEqual([...ctx.push.pushedKeys], [keyOf(mkRaw(7201))], '只有真正入队的条目能写判重缓存')
+    assert.strictEqual(ctx.push.success, 1, '成功数必须按已受理条数计，不是 candidates 总数')
+    assert.strictEqual(ctx.errors.length, 1, 'capped 必须计入失败（退出码非 0 + 告警）')
+    assert.ok(bound._pendingWork.includes('batch-capped'), '必须登记待办 ⇒ 下一轮强制全量重抓')
+    assert.strictEqual(bound._forceFullFetch, true)
+    assert.strictEqual(bound._isTrustedNotModified({ etag: 'x' }), false, '有待办时下一轮不得信 304（否则被挡掉的条目永久丢）')
+  } finally { cleanup(dir) }
+})
+
+// 进程内跑 CLI main：固定 09:00，避免用例在 02:00–07:00 跑到夜间静默分支（那会让判据不成立）。
+async function runMainInProcess (args, env, nowMs) {
+  const out = []
+  const err = []
+  const stdoutWrite = process.stdout.write
+  const stderrWrite = process.stderr.write
+  process.stdout.write = (chunk) => { out.push(String(chunk)); return true }
+  process.stderr.write = (chunk) => { err.push(String(chunk)); return true }
+  try {
+    const code = await Batch.main(args, env, { now: () => nowMs })
+    return { code, stdout: out.join(''), stderr: err.join('') }
+  } finally {
+    process.stdout.write = stdoutWrite
+    process.stderr.write = stderrWrite
+  }
+}
+
+checkAsync('⑭-2 --tick --json 不泄密：sender 的 failures[] 只输出脱敏视图（code/message/failures.message）', async () => {
+  const dir = tmpDir()
+  try {
+    const senderPath = path.join(dir, 'leaky-sender.js')
+    fs.writeFileSync(senderPath, [
+      "'use strict'",
+      'module.exports.sendNotify = async () => {',
+      "  const err = new Error('all channels failed')",
+      "  err.code = 'ALL_CHANNELS_FAILED'",
+      "  err.failures = [{ channel: 'app', message: 'appToken=AT_SECRET_123&token=TKN_SECRET_456 boom' }]",
+      '  throw err',
+      '}'
+    ].join('\n'))
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([1, 2, 3, 4, 5].map((id) => mkRaw(id)), { baseUrl: BASE })
+    const env = { XBK_BATCH_DIR: dir, XBK_BATCH_SEND_MODULE: senderPath }
+    const run = await runMainInProcess(['--tick', '--json'], env, T0900)
+    assert.strictEqual(run.code, 3, `发送失败必须退出 3，实际 ${run.code}：${run.stderr}`)
+    assert.ok(!/AT_SECRET_123|TKN_SECRET_456/.test(run.stdout), `--tick --json 的 stdout 不得出现凭据：${run.stdout}`)
+    const parsed = JSON.parse(run.stdout)
+    assert.strictEqual(parsed.sent, false)
+    assert.deepStrictEqual(Object.keys(parsed.error).sort(), ['code', 'failures', 'message'], '只允许脱敏视图的字段')
+    assert.strictEqual(parsed.error.code, 'ALL_CHANNELS_FAILED')
+    assert.ok(!('channel' in parsed.error.failures[0]), 'failures 只留 message')
+    assert.ok(/appToken=\*\*\*/.test(parsed.error.failures[0].message), `子通道消息也要脱敏：${parsed.error.failures[0].message}`)
+    assert.strictEqual(runtime.status().pending, 5, '失败后条目保留')
+  } finally { cleanup(dir) }
+})
+
+check('⑭-3 pending=0 的状态文案不再与固定时刻表矛盾', () => {
+  // 每种模式各用一个目录：writeConfig 会以当前配置为基线合并，同一目录连写会把上一模式的
+  // hourlyEnabled 带进下一模式（夹具互相污染）。
+  const dirs = []
+  try {
+    const mk = (config) => {
+      const dir = tmpDir()
+      dirs.push(dir)
+      return mkRuntime(dir, { config }).runtime
+    }
+    const hourlyText = Batch.formatStatus(mk({ enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: true, hourlyMinute: 45, hourlySecond: 0, earlyStartMinute: 45, earlyEndMinute: 45 }).status())
+    assert.ok(/下次预计：—（队列为空，暂无发送计划）/.test(hourlyText), hourlyText)
+    assert.ok(!/攒到第一条后才有预计时间/.test(hourlyText), '旧文案与「每小时 45 分」的固定时刻表矛盾')
+
+    const timedText = Batch.formatStatus(mk({ enabled: true, timeEnabled: true, timeMinutes: 10, countEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }).status())
+    assert.ok(/下次预计：—（队列为空，暂无发送计划）/.test(timedText), '按间隔计时同样没有可发的批次')
+
+    const countText = Batch.formatStatus(mk({ enabled: true, timeEnabled: false, countEnabled: true, count: 20, earlyStartMinute: 0, earlyEndMinute: 0 }).status())
+    assert.ok(/下次预计：攒满 20 条才发（当前 0 条，还差 20 条）/.test(countText), countText)
+  } finally { for (const dir of dirs) cleanup(dir) }
+})
+
+checkAsync('⑭-4 关闭意图扩到字符串/截断：enabled:"false" 与坏 JSON 里的 "enabled":false 都按关闭生效', async () => {
+  const dir = tmpDir()
+  try {
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([1, 2, 3, 4, 5].map((id) => mkRaw(id)), { baseUrl: BASE })
+    // 字符串形态：validateConfig 会判类型错，但关闭意图必须优先于「整份回落 lastGood（enabled:true）」。
+    fs.writeFileSync(path.join(dir, 'batch.config.json'), JSON.stringify({ enabled: 'false', timeEnabled: false, countEnabled: true, count: 5 }))
+    let st = runtime.status()
+    assert.strictEqual(st.enabled, false, 'enabled:"false" 必须按关闭生效')
+    assert.strictEqual(st.configSource, 'file-disabled')
+    assert.ok(st.configErrors.length > 0, '类型错误仍要显示，不得静默')
+    assert.strictEqual(runtime.isDisabled(), true)
+    assert.strictEqual((await runtime.maybeFlush()).reason, 'disabled', '绝不能拿着 lastGood 继续发')
+    assert.strictEqual(runtime.status().pending, 5, '条目仍在')
+
+    // 截断的 JSON（读不出对象）：文本里写着 "enabled": false 时同样必须尊重关闭。
+    fs.writeFileSync(path.join(dir, 'batch.config.json'), '{"enabled": false, "timeEnabled": true, "timeMinutes": 10')
+    st = runtime.status()
+    assert.strictEqual(st.enabled, false, '配置读不出来 + 文本里明确关闭 ⇒ 按关闭生效')
+    assert.strictEqual(st.configSource, 'file-disabled')
+    assert.strictEqual(runtime.isDisabled(), true)
+    assert.strictEqual((await runtime.maybeFlush()).reason, 'disabled')
+
+    // 反面：读不出来且文本里没有关闭意图 ⇒ 仍回落 lastGood（保持 v3.550 的既有语义）。
+    fs.writeFileSync(path.join(dir, 'batch.config.json'), '{"timeEnabled": true, "timeMinu')
+    assert.strictEqual(runtime.status().configSource, 'last-good', '没有关闭意图时保持原有回落语义')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑭-5 发送成功但状态落盘失败：sent:true/persisted:false（已知窗口：重启最多重发一次）', async () => {
+  const dir = tmpDir()
+  try {
+    const statePath = path.join(dir, 'batch.state.json')
+    const backupPath = path.join(dir, 'batch.state.json.bak')
+    let sends = 0
+    // 发送期间把状态文件挪走、原路径换成目录：writeAtomic 只写普通文件 ⇒ 落盘必然失败。
+    // 原文件（含 5 条）原样留在 backupPath，正是真实 ENOSPC/EACCES 下磁盘上的样子。
+    const runtime = Batch.createRuntime({
+      dir,
+      env: {},
+      now: () => T0900,
+      log: () => {},
+      send: async () => {
+        sends += 1
+        if (sends === 1) {
+          fs.renameSync(statePath, backupPath)
+          fs.mkdirSync(statePath)
+        }
+      }
+    })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 5, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([1, 2, 3, 4, 5].map((id) => mkRaw(id)), { baseUrl: BASE })
+    const result = await runtime.maybeFlush()
+    assert.strictEqual(result.sent, true, '消息确实发出去了')
+    assert.strictEqual(result.persisted, false, '状态没落盘必须显式告知')
+    assert.strictEqual(result.pending, 0)
+    assert.strictEqual(sends, 1)
+
+    // 语义锁定（文档「已知窗口」写明）：状态没落盘 ⇒ 重启后同一批还在，最多再重发一次（不会更多）。
+    fs.rmdirSync(statePath)
+    fs.renameSync(backupPath, statePath)
+    const restarted = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => { sends += 1 } })
+    assert.strictEqual(restarted.status().pending, 5, '重启后读到的仍是没清零的旧状态')
+    assert.strictEqual((await restarted.maybeFlush()).sent, true)
+    assert.strictEqual(sends, 2, '至多重复一整批（不会因为重复落盘失败而无限重发）')
+    assert.strictEqual(restarted.status().pending, 0, '第二次落盘成功 ⇒ 清零')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('⑭-6 --tick 只开条数未达标：提示「还差 N 条」，与 --status 同口径', async () => {
+  const dir = tmpDir()
+  try {
+    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
+    runtime.writeConfig({ enabled: true, timeEnabled: false, countEnabled: true, count: 20, earlyStartMinute: 0, earlyEndMinute: 0 })
+    runtime.enqueue([1, 2, 3, 4, 5, 6, 7].map((id) => mkRaw(id)), { baseUrl: BASE })
+    const env = { XBK_BATCH_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
+    const run = await runMainInProcess(['--tick'], env, T0900)
+    assert.strictEqual(run.code, 0, run.stderr)
+    assert.ok(/未发送：攒满 20 条才发（当前 7 条，还差 13 条）/.test(run.stdout), `--tick 必须给还差多少：${run.stdout}`)
+    assert.ok(!/waiting-count|等待攒满条数/.test(run.stdout), `不得回退成英文 token / 含糊文案：${run.stdout}`)
+  } finally { cleanup(dir) }
+})
+
 // ==================== 汇总 ====================
 ;(async () => {
   for (const c of asyncCases) {
@@ -1833,6 +2061,13 @@ check('⑬ 待发硬上限存在（避免无限增长把状态文件撑爆）', 
       failed += 1
       failures.push(`${c.name} :: ${e.message}`)
     }
+  }
+  // v3.551 #7：门禁收尾必须干净——每个用例自己 cleanup，漏掉的在这里判红并补删（否则会在仓库根
+  // 留下未跟踪的 .tmp-batch-*，污染 git status）。
+  if (tmpDirs.size > 0) {
+    failed += 1
+    failures.push(`⑭-7 收尾：${tmpDirs.size} 个 .tmp-batch-* 临时目录未清理（${[...tmpDirs].join(',')}）`)
+    for (const leftover of [...tmpDirs]) cleanup(leftover)
   }
   console.log(`\n=== 结果：${passed} 通过 / ${failed} 失败 ===`)
   for (const f of failures) console.log(`  ❌ ${f}`)

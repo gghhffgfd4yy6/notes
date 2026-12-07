@@ -71,6 +71,7 @@ const {
   formatTimeSec,
   formatStatus,
   reasonText,
+  countWaitText,
   parseSetArgs
 } = Pure
 
@@ -116,6 +117,29 @@ function safeErrorMessage (err) {
     if (info && typeof info.message === 'string' && info.message) return info.message
   } catch (e) { /* summarizeError 自身异常时退回固定文案，绝不回吐原始错误对象 */ }
   return '未知错误'
+}
+
+// v3.551 #2：交给 CLI 的**纯脱敏视图**。sender 的异常对象常挂 `failures[]`（里面是
+// `appToken=…&token=…` 这类子通道 message）：`JSON.stringify(err)` 对 Error 只序列化可枚举自有
+// 字段，于是 `--tick --json` 把整个 failures 数组原样打到 stdout（review 复现：clitjson.js 命中
+// AT_SECRET/TKN_SECRET）。flushLocked 只返回本函数的结果，字段收窄到 code/message/failures.message，
+// 别的一律不带（不认识的结构宁可丢，也不冒把凭据带出去的风险）。
+function errorViewOf (err) {
+  const view = { code: '', message: '', failures: [] }
+  try {
+    const info = summarizeError(err)
+    view.code = typeof info.code === 'string' ? info.code : ''
+    view.message = typeof info.message === 'string' ? info.message : ''
+    if (Array.isArray(info.failures)) {
+      view.failures = info.failures.map((child) => ({
+        message: child && typeof child.message === 'string' ? child.message : ''
+      }))
+    }
+  } catch (e) {
+    view.message = '发送失败（错误信息不可用）'
+  }
+  if (!view.message) view.message = '发送失败（错误信息不可用）'
+  return view
 }
 
 function itemKeyOf (item) {
@@ -385,6 +409,20 @@ function createRuntime (deps = {}) {
 
   let configCache = null // { sig, read }
 
+  // 关闭意图（v3.551 #4）：配置是人手写/模板生成的，`"enabled": "false"` 与 `0` 都很常见。
+  // 旧实现只认布尔 false ⇒ 字符串形态被 validateConfig 判「类型错」后整份回落 lastGoodConfig
+  // （它可能是 enabled:true），关闭意图被静默翻转成「继续发」。
+  const FALSE_INTENTS = new Set(['false', '0', 'off', 'no', 'disabled'])
+  const isFalseIntent = (value) => {
+    if (value === false || value === 0) return true
+    if (typeof value === 'string') return FALSE_INTENTS.has(value.trim().toLowerCase())
+    return false
+  }
+  // JSON 读不出来（截断/坏字符）时，只能从原始文本里找关闭意图。只认 `"enabled"` 这个键，
+  // 且值必须是 false/0/off/no/disabled（可带引号）——「文件坏了大半、开关还是想关」比
+  // 「文件坏了就当没关」安全：后者会拿 lastGoodConfig 继续发。
+  const DISABLED_IN_TEXT_RE = /"enabled"\s*:\s*"?\s*(?:false|0|off|no|disabled)\b/i
+
   function readConfig () {
     let stat = null
     try { stat = fs.statSync(configPath) } catch (e) { stat = null }
@@ -395,11 +433,19 @@ function createRuntime (deps = {}) {
     if (read.status === 'missing') {
       result = { status: 'missing', ok: false, config: null, errors: ['配置文件不存在（默认关闭）'], explicitDisabled: true }
     } else if (read.status !== 'ok') {
-      result = { status: read.status, ok: false, config: null, errors: [`配置文件不可读（${read.error || read.status}）`], explicitDisabled: false }
+      const text = typeof read.text === 'string' ? read.text : ''
+      result = {
+        status: read.status,
+        ok: false,
+        config: null,
+        errors: [`配置文件不可读（${read.error || read.status}）`],
+        explicitDisabled: DISABLED_IN_TEXT_RE.test(text)
+      }
     } else {
       const validated = validateConfig(read.value)
-      // 用户在文件里显式写了布尔 false：读路径必须优先尊重关闭（v3.550 #5）。
-      const explicitDisabled = Boolean(read.value && typeof read.value === 'object' && !Array.isArray(read.value) && read.value.enabled === false)
+      // 用户在文件里显式写了关闭（布尔 false / 字符串 "false" / 0 …）：读路径必须优先尊重关闭。
+      const explicitDisabled = Boolean(read.value && typeof read.value === 'object' && !Array.isArray(read.value) &&
+        isFalseIntent(read.value.enabled))
       result = { status: 'ok', ok: validated.ok, config: validated.config, errors: validated.errors, explicitDisabled }
     }
     configCache = { sig, read: result }
@@ -505,21 +551,29 @@ function createRuntime (deps = {}) {
   }
 
   // 需求⑨：入队（先写盘再算「受理成功」）。同一 key 只入队一次（跨轮重复抓到也不会重复攒）。
+  // v3.551 #1：撞硬上限**必须报部分失败**。旧实现对超限条目只是 capped++ 却仍返回 ok:true，
+  // app 据此把整批 candidates 写进 pushedKeys 并计 success —— 没入队的条目永久丢（下轮 304 直接跳过），
+  // 日志还写「条目不丢」。现在 capped>0 ⇒ ok:false/partial:true + acceptedIndexes（真正落盘的原始下标），
+  // 由 app 只为这些下标写判重缓存、把 capped 计入失败并登记 pendingWork。
   function enqueue (items, { baseUrl = '' } = {}) {
     const list = Array.isArray(items) ? items : []
     if (list.length === 0) return { ok: true, added: 0, pending: null, skipped: 0 }
-    return withState((state, nowMs) => {
+    const outcome = withState((state, nowMs) => {
       const seen = new Set(state.items.map((entry) => entry.key))
       let added = 0
       let skipped = 0
       let capped = 0
-      for (const raw of list) {
-        if (state.items.length >= MAX_PENDING) { capped += 1; continue }
-        const entry = toEntry(raw, baseUrl, nowMs)
+      const acceptedIndexes = []
+      for (let index = 0; index < list.length; index++) {
+        const entry = toEntry(list[index], baseUrl, nowMs)
         if (!entry) { skipped += 1; continue }
         if (seen.has(entry.key)) { skipped += 1; continue }
+        // 容量判定放在「条目本身有效且不重复」之后：capped 只统计**本该入队却被上限挡掉**的条目，
+        // 把重复/非法条目算成容量不足会让失败计数与日志虚报。
+        if (state.items.length >= MAX_PENDING) { capped += 1; continue }
         seen.add(entry.key)
         state.items.push(entry)
+        acceptedIndexes.push(index)
         added += 1
       }
       if (added > 0 && state.windowStart === 0) state.windowStart = nowMs
@@ -531,10 +585,26 @@ function createRuntime (deps = {}) {
         log(`⚠️ 攒批待发 ${state.items.length} 条（超过 ${MAX_PENDING_WARN} 条；分条发送会自动拆成多条消息）`)
       }
       if (capped > 0) {
-        log(`⚠️ 攒批待发已达硬上限 ${MAX_PENDING} 条：本轮 ${capped} 条未入队（条目不丢，下轮接口重放时再试）`)
+        log(`⚠️ 攒批待发已达硬上限 ${MAX_PENDING} 条：本轮 ${capped} 条未入队（未写进状态文件，按失败计；下一轮强制全量重抓再试）`)
       }
-      return { result: { ok: true, added, skipped, capped, pending: state.items.length, windowStart: state.windowStart } }
+      return {
+        result: {
+          ok: capped === 0,
+          added,
+          skipped,
+          capped,
+          pending: state.items.length,
+          windowStart: state.windowStart,
+          acceptedIndexes
+        }
+      }
     })
+    if (outcome.ok !== true) return outcome
+    if (outcome.result && outcome.result.capped > 0) {
+      // 落盘成功但没全收：ok 必须为 false，且显式区分「部分受理」与「完全没受理」。
+      return { ...outcome, ok: false, partial: true, persisted: outcome.wrote !== false }
+    }
+    return outcome
   }
 
   async function sendChunks (rendered) {
@@ -580,7 +650,10 @@ function createRuntime (deps = {}) {
     state.items = state.items.filter((entry) => !done.has(entry.key))
     if (outcome.error) {
       // v3.550 #10：lastError / 日志一律脱敏后写（sender 的异常里常带 appToken/token）。
-      const message = safeErrorMessage(outcome.error)
+      // v3.551 #2：**返回值也只带脱敏视图**——旧实现把原始 error 对象放进 result.error，
+      // `--tick --json` 序列化整个 result 时把可枚举的 failures[]（含 appToken=/token= 明文）打到 stdout。
+      const view = errorViewOf(outcome.error)
+      const message = view.message
       state.lastError = { at: nowMs, message, reason, sentChunks: outcome.sentIndexes.length, messages: rendered.messages }
       state.lastAttemptAt = nowMs
       writeState(state)
@@ -591,7 +664,7 @@ function createRuntime (deps = {}) {
       }
       return {
         sent: false,
-        error: outcome.error,
+        error: view,
         message,
         count: rendered.count,
         messages: rendered.messages,
@@ -870,7 +943,24 @@ function printJson (value) {
   process.stdout.write(JSON.stringify(value) + '\n')
 }
 
-async function main (argv = process.argv.slice(2), env = process.env) {
+// v3.551 #6：--tick 的「未发送」原因与 --status 同口径。旧输出「等待触发条件 / 等待攒满条数」既不给
+// 还差多少，也和 --status 的人话（「攒满 20 条才发（当前 7 条，还差 13 条）」）不一致。
+// 句式直接复用纯判定层的 countWaitText（countWaitText 不适用时落回 reason 词表）。
+function tickReasonText (result, status) {
+  const reason = result && result.reason
+  const config = status && status.config
+  const pending = result && Number.isFinite(result.pending) ? result.pending : null
+  if (pending !== null && (reason === 'waiting' || reason === 'waiting-count')) {
+    const text = countWaitText(config, pending)
+    if (text) return text
+  }
+  return reasonText(reason)
+}
+
+// deps.now 只给测试用（v3.551 #2/#6）：--tick 的两条回归（JSON 不含明文、条数未达标的人话）
+// 都要在固定时刻跑，否则落到 02:00–07:00 会变成「夜间静默」、判据就不成立了。
+// 生产入口（require.main）不传，仍走 Date.now()。
+async function main (argv = process.argv.slice(2), env = process.env, deps = {}) {
   const has = (flag) => argv.includes(flag)
   const valueOf = (flag) => {
     const at = argv.indexOf(flag)
@@ -879,6 +969,7 @@ async function main (argv = process.argv.slice(2), env = process.env) {
   const runtime = createRuntime({
     dir: resolveDir(env),
     env,
+    now: deps.now,
     log: (line) => process.stderr.write(line + '\n')
   })
   try {
@@ -921,7 +1012,7 @@ async function main (argv = process.argv.slice(2), env = process.env) {
         printJson({ preview: true, pending: read.state.items.length, messages: rendered.messages, title: rendered.title, chunks: rendered.chunks.map((c) => ({ index: c.index, count: c.items.length, bytes: c.bytes, chars: c.chars })) })
         return 0
       }
-      const withSender = createRuntime({ dir: resolveDir(env), env, log: (line) => process.stderr.write(line + '\n'), send: loadSender(env) })
+      const withSender = createRuntime({ dir: resolveDir(env), env, now: deps.now, log: (line) => process.stderr.write(line + '\n'), send: loadSender(env) })
       const result = await withSender.flush({ manual: true, reason: 'manual' })
       if (result.busy) { process.stderr.write('另一处正在发送，本次未发（条目仍在）\n'); return 0 }
       if (result.fatal) { process.stderr.write('攒批状态文件过大/无法安全读取：本次拒绝写入（请人工检查 batch.state.json）\n'); return 1 }
@@ -944,11 +1035,16 @@ async function main (argv = process.argv.slice(2), env = process.env) {
         else process.stdout.write(`未发送：${st.enabled ? '没有待发线报' : '攒批已关闭'}${st.configErrors.length ? `（配置不合法：${st.configErrors.join('；')}）` : ''}\n`)
         return st.configErrors.length ? 2 : 0
       }
-      const withSender = createRuntime({ dir: resolveDir(env), env, log: (line) => process.stderr.write(line + '\n'), send: loadSender(env) })
+      const withSender = createRuntime({ dir: resolveDir(env), env, now: deps.now, log: (line) => process.stderr.write(line + '\n'), send: loadSender(env) })
       const result = await withSender.maybeFlush()
       if (has('--json')) { printJson(result); return result.error ? 3 : 0 }
       if (result.sent) process.stdout.write(`已发送：${result.count} 条 / ${result.messages} 条消息（${reasonText(result.reason)}）\n`)
-      else process.stdout.write(`未发送：${reasonText(result.reason)}${result.pending !== undefined ? `（待发 ${result.pending} 条）` : ''}\n`)
+      else {
+        const why = tickReasonText(result, st)
+        // 「攒满 N 条才发（当前 X 条，还差 Y 条）」已经含待发数，不再追加「（待发 X 条）」。
+        const pendingNote = result.pending !== undefined && !why.includes('还差 ') ? `（待发 ${result.pending} 条）` : ''
+        process.stdout.write(`未发送：${why}${pendingNote}\n`)
+      }
       return result.error ? 3 : 0
     }
     process.stderr.write(`未知参数：${argv.join(' ')}\n\n${USAGE}`)
@@ -1005,8 +1101,11 @@ module.exports = {
   formatTimeSec,
   formatStatus,
   reasonText,
+  countWaitText,
+  tickReasonText,
   parseSetArgs,
   safeErrorMessage,
+  errorViewOf,
   lockTokenOf,
   lockHolderAlive,
   acquireLock,

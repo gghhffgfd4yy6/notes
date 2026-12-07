@@ -3132,3 +3132,31 @@ xbk-batch 三路复审 13 条 must-fix（同一 worktree 追加提交，每条�
   （不写空 `.corrupt`、不用空状态覆盖原文件）；待发硬上限 5000 条。
 - **测试**：`test_batch.js` 66 → 86 例（新增 20 例：16 条 must-fix 回归 + 4 条边界/上限）。`v3-entry` 行段 1-843 → 1-844
   （版本头新增一行）。
+
+## v3.551
+
+xbk-batch 窄复核 3 条 must-fix + 4 项顺手加固（同一 worktree 追加提交，先红后绿回归）：
+
+- **撞待发硬上限不再假成功（#1，最严重）**：`enqueue` 在 `capped>0` 时返回 `ok:false` / `partial:true` +
+  `capped` + `acceptedIndexes`。`xbk_app` 只为真正入队的下标写 `pushedKeys`、按已受理条数计 `success`，
+  `capped` 计入 `ctx.errors` 并登记 `pendingWork('batch-capped')` ⇒ 下一轮强制全量重抓。
+  旧实现撞上限仍返回 `ok:true`，应用把整批候选都当成已受理，没入队的条目下一轮接口 304 就永久丢
+  （日志还写「条目不丢」）。容量判定也挪到「条目有效且不重复」之后，`capped` 不再把重复条目算进去。
+- **`--tick --json` 不再泄密（#2）**：`flushLocked` 的 `error` 换成 `errorViewOf()` 的纯脱敏视图
+  （只留 `code` / `message` / `failures[].message`），CLI 只序列化该视图。旧实现把 sender 的异常对象原样
+  放进结果，`JSON.stringify` 把它可枚举的 `failures[]`（`appToken=…&token=…`）打到 stdout。回归断言
+  `--tick --json` 的 stdout 不含 `AT_SECRET_123`/`TKN_SECRET_456`，且 `error` 的键恰为三者。
+- **`pending=0` 状态文案（#3）**：开启且队列为空时统一写 `下次预计：—（队列为空，暂无发送计划）`；
+  只开条数时写 `攒满 20 条才发（当前 0 条，还差 20 条）`。旧文案「攒到第一条后才有预计时间」在
+  hourly/time 这类固定时刻表下自相矛盾。
+- **关闭意图扩到字符串/截断（#4）**：`enabled:"false"`、`0`、`"off"/"no"/"disabled"`（大小写不敏感）与
+  「JSON 读不出来但文本里有 `"enabled": false`」都按关闭生效（`configSource='file-disabled'`），
+  不再静默回落 `lastGoodConfig`（它可能是 `enabled:true`）继续发。读不出来且没有关闭意图时保持原有回落语义。
+- **发送成功但状态落盘失败（#5）**：语义不变（`sent:true`/`persisted:false`，重启至多重发一整批），
+  但把这条已知窗口写进 `XBK_BATCH.md`（「已知窗口」节）并用 ⑭-5 锁住（含「重启后最多重复一次、下一次落盘成功即清零」）。
+- **`--tick` 人话（#6）**：只开条数未达标时复用纯判定层的 `countWaitText`，输出
+  `未发送：攒满 20 条才发（当前 7 条，还差 13 条）`，与 `--status` 同口径（旧输出「等待触发条件」）。
+- **测试残留（#7）**：`test_batch.js` 建 `.tmp-batch-*` 即登记，进程退出统一补删、汇总阶段发现漏删即判红；
+  `.gitignore` 增 `.tmp-batch-*/`（被 SIGKILL 时进程没有收尾机会）。
+- **测试**：`test_batch.js` 86 → 93 例（⑭-1…⑭-7 共 8 例，含 added=0 / added>0 两种撞上限形态）。
+  `v3-entry` 行段 1-844 → 1-845（版本头新增一行）。

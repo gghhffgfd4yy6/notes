@@ -3886,7 +3886,23 @@ function createApp ({
           ctx.errors.push(summarizeError(new Error('攒批临界区被占用（另一处正在发送），本轮未入队')))
           return true
         }
-        if (!queued || queued.ok !== true) {
+        const counts = (queued && queued.result) || {}
+        if (queued && queued.ok !== true && queued.partial === true) {
+          // v3.551 #1：撞待发硬上限（1000/5000 条）时 enqueue 只收下了一部分。旧实现把整批
+          // candidates 都写进 pushedKeys、计 success，没进队的那几条永久丢（下轮 304 直接跳过），
+          // 日志还写「条目不丢」。现在只为 acceptedIndexes 里的条目写判重缓存、按已受理条数计成功，
+          // capped 计入失败并登记 pendingWork —— 下一轮强制全量重抓，被上限挡掉的条目还有机会入队。
+          const accepted = Array.isArray(counts.acceptedIndexes) ? counts.acceptedIndexes : []
+          for (const index of accepted) {
+            const item = items[index]
+            if (item) ctx.push.pushedKeys.add(ctx.push.keyOf(item))
+          }
+          const capped = Number.isFinite(counts.capped) ? counts.capped : items.length - accepted.length
+          ctx.push.success = accepted.length
+          this._setPendingWork([...this._pendingWork, 'batch-capped'])
+          ctx.errors.push(summarizeError(new Error(`攒批待发已达硬上限 ${Batch.MAX_PENDING} 条：本轮 ${capped} 条未入队（下轮强制全量重抓）`)))
+          console.warn(`⚠️ 攒批待发已达硬上限 ${Batch.MAX_PENDING} 条：本轮 ${capped} 条未入队（不写判重缓存，按失败计；下轮强制全量重抓），已入队 ${accepted.length} 条`)
+        } else if (!queued || queued.ok !== true) {
           // 入队失败 = 这批没被受理：不写缓存（下轮接口会重放），本轮按失败收尾（退出码非 0）。
           // v3.550 #2：状态落盘失败也走这条（enqueue 返回 ok:false / persisted:false），
           // 绝不再「内存里成功、重启即丢」。
@@ -3894,11 +3910,11 @@ function createApp ({
           ctx.errors.push(failure)
           console.warn(`⚠️ 攒批入队失败（${items.length} 条不写缓存，下轮重试）：${failure.message || Utils.safeErrorText(queued && queued.error, '状态写入失败')}`)
           return true
+        } else {
+          // 受理 = 已处理：写进判重缓存，避免下轮重复抓到同一批；条目本身已落在 batch.state.json。
+          for (const item of items) ctx.push.pushedKeys.add(ctx.push.keyOf(item))
+          ctx.push.success = items.length
         }
-        // 受理 = 已处理：写进判重缓存，避免下轮重复抓到同一批；条目本身已落在 batch.state.json。
-        for (const item of items) ctx.push.pushedKeys.add(ctx.push.keyOf(item))
-        ctx.push.success = items.length
-        const counts = queued.result || {}
         const pending = Number.isFinite(counts.pending) ? counts.pending : view.pending
         const hourly = view.config.hourlyEnabled
           ? `每小时 ${view.config.hourlyMinute} 分 ${String(view.config.hourlySecond).padStart(2, '0')} 秒`

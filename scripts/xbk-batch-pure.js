@@ -388,6 +388,16 @@ function reasonText (reason) {
   return REASON_TEXT[reason] || reason
 }
 
+// v3.551 #3/#6：只开条数、还没攒够时的「还差 N 条」人话。--status 与 --tick 共用这一份，
+// 避免两处各写一套导致口径漂移（旧 --tick 只会打印 reason 词表里的「等待触发条件」）。
+// 返回 '' 表示不适用（启用了别的触发条件 / 已达阈值 / 入参非法）。
+function countWaitText (config, pending) {
+  if (!config || !config.countEnabled || config.timeEnabled || config.hourlyEnabled || config.earlyEnabled) return ''
+  const have = Number(pending)
+  if (!Number.isFinite(have) || have >= config.count) return ''
+  return `攒满 ${config.count} 条才发（当前 ${have} 条，还差 ${Math.max(0, config.count - have)} 条）`
+}
+
 // 需求⑩「可观测」：人话状态。三条 v3.550 复审修复直接体现在这里：
 //   ⑦ 只开条数且未达阈值时不再打印英文 token `waiting-count`，而是「攒满 N 条才发（当前 X 条，还差 Y 条）」；
 //   ⑧ 关闭但队列非空时不再自相矛盾（「待发 7 条」+「没有待发线报」），明确写出「不会自动发送」与
@@ -415,6 +425,10 @@ function formatStatus (st) {
   lines.push(`上次发送：${st.lastSentAt ? `${formatTime(st.lastSentAt)} · ${st.lastSentCount} 条` : '从未发送'}`)
   if (!st.enabled) {
     lines.push('下次预计：—（攒批已关闭）')
+  } else if (st.pending === 0) {
+    // v3.551 #3：队列为空时不存在「发送计划」——旧文案「攒到第一条后才有预计时间」在 hourly/time
+    // 固定时刻表下是误导（会让人以为已经排好了时刻）。只开条数时给出「还差 N 条」才是有用信息。
+    lines.push(`下次预计：${countWaitText(cfg, 0) || '—（队列为空，暂无发送计划）'}`)
   } else if (st.nextSendAt) {
     const at = st.nextReason === 'hourly' ? formatTimeSec(st.nextSendAt) : formatTime(st.nextSendAt)
     lines.push(`下次预计：${at}（${reasonText(st.nextReason)}）`)
@@ -422,7 +436,7 @@ function formatStatus (st) {
     const need = Math.max(0, Number(cfg.count) - Number(st.pending))
     lines.push(`下次预计：攒满 ${cfg.count} 条才发（当前 ${st.pending} 条，还差 ${need} 条）`)
   } else {
-    lines.push(`下次预计：${st.pending === 0 ? '攒到第一条后才有预计时间' : reasonText(st.nextReason)}`)
+    lines.push(`下次预计：${reasonText(st.nextReason)}`)
   }
   if (st.lastError) lines.push(`上次失败：${formatTime(st.lastError.at)} · ${st.lastError.message}`)
   return lines.join('\n')
@@ -481,6 +495,7 @@ module.exports = {
   formatTimeSec,
   REASON_TEXT,
   reasonText,
+  countWaitText,
   formatStatus,
   parseSetArgs
 }
