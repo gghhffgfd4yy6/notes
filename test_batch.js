@@ -3604,6 +3604,26 @@ check('DR1-4 removeKeys：损坏状态不覆盖原文件（留证）；锁被占
   } finally { cleanup(dir) }
 })
 
+check('DR1-5 removeKeys(keys, expectedDigests)：队列条目内容与已发版本不符时保留，匹配才删', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900 })
+    runtime.enqueue([mkRaw(1)], { baseUrl: BASE })
+    const statePath = path.join(dir, 'batch.state.json')
+    const before = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+    const digestJson = JSON.stringify(before.items[0].digest)
+    const oldJson = JSON.stringify({ ...before.items[0].digest, title: '修订前的旧标题' })
+    const mismatch = runtime.removeKeys(['1'], { 1: oldJson })
+    assert.strictEqual(mismatch.ok, true)
+    assert.strictEqual(mismatch.removed, 0, '版本不符不得删除（修订版留在队列）')
+    assert.strictEqual(runtime.readState().state.items.length, 1)
+    const match = runtime.removeKeys(['1'], { 1: digestJson })
+    assert.strictEqual(match.ok, true)
+    assert.strictEqual(match.removed, 1, '版本一致才按 key 删除')
+    assert.strictEqual(runtime.readState().state.items.length, 0)
+  } finally { cleanup(dir) }
+})
+
 // ==================== 汇总 ====================
 ;(async () => {
   for (const c of asyncCases) {

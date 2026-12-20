@@ -345,8 +345,9 @@ node scripts/xbk-batch.js --set enabled=false   # 关闭，回到逐条推送
   （恰好 2 小时标、早 1:59:59 不标；本版不过滤旧帖）。每条标题 16px/24px 加粗可点、正文 14px，
   右下角「打开原文 ›」14px/600、右对齐、43px 触控热区；日汇总与攒批共用同一份渲染。
 - 发送失败条目保留并自动重试（多分条只丢已发出的部分），进程/服务器重启后仍在（`batch.state.json` 原子写）。
-- **汇总已发条目会从队列移除（v3.559）**：`xbk-digest --send` 全部分条成功后调运行时 `removeKeys`，按 key 精确移除
-  已发条目（走同一把 `batch.lock` 与同一状态口径）；其它条目与状态字段保留，队列清空时重置 `windowStart`/`quietSuppressed`。
+- **汇总已发条目会从队列移除（v3.559）**：`xbk-digest --send` 全部分条成功后调运行时 `removeKeys`，按 key
+  且内容版本一致移除已发条目（走同一把 `batch.lock` 与同一状态口径）；其它条目与状态字段保留，队列清空时重置
+  `windowStart`/`quietSuppressed`。
 - 到点检查在每轮运行入口执行（含 304 轮），另可加 cron 每分钟 `--tick` 保证准点（cron 同样要带
   `XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache`）。
 - 入队以「已原子落盘」为准：落盘失败会按失败收尾并下轮重试，不会出现「内存里成功、重启即丢」。

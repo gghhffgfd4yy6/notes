@@ -1225,7 +1225,7 @@ function previewLines (items, limit = 3) {
 // readState/writeState 规范化口径），绝不直接读写 batch.state.json。队列目录与攒批同口径
 // （XBK_BATCH_DIR > XBK_CACHE_DIR 绝对路径 > 仓库默认）；没有队列文件时直接跳过（不建目录/锁）。
 // 清理失败（损坏/过大/锁被占用/任何异常）不影响汇总发送结果：只告警，退出码仍 0。
-async function releaseBatchQueue (env, keys, { sleep, human, warn }) {
+async function releaseBatchQueue (env, keys, { sleep, human, warn }, sentDigests) {
   const wanted = (Array.isArray(keys) ? keys : [])
     .filter((key) => key !== undefined && key !== null && String(key) !== '')
     .map((key) => String(key))
@@ -1242,10 +1242,10 @@ async function releaseBatchQueue (env, keys, { sleep, human, warn }) {
   if (!runtime.hasStateFile()) return { removed: 0, pending: null } // 没有队列文件直接跳过（解析目录/文件名归 xbk-batch，不建目录/锁）
   let res
   try {
-    res = runtime.removeKeys(wanted)
+    res = runtime.removeKeys(wanted, sentDigests)
     if (res && res.busy) {
       await sleep(BATCH_REMOVE_RETRY_MS)
-      res = runtime.removeKeys(wanted)
+      res = runtime.removeKeys(wanted, sentDigests)
     }
   } catch (err) {
     warn(`攒批队列未清理（${(err && err.message) || err}）：已发出的条目可能稍后随攒批再推一次`)
@@ -1482,7 +1482,16 @@ async function run (opts, deps = {}) {
       if (key !== undefined && key !== null && String(key) !== '') sentKeys.push(String(key))
     }
   }
-  await releaseBatchQueue(env, sentKeys, { sleep, human, warn })
+  // 版本快照取打包前的规范化条目（分条时超限条会被截断成新对象，不能用 chunk.items 比内容）：
+  // removeKeys 只在队列条目仍是这一版时才删除，期间被修订重入的条目保留。
+  const sentKeySet = new Set(sentKeys)
+  const sentDigests = {}
+  for (const item of items) {
+    const key = item && item.id !== undefined && item.id !== null && item.id !== '' ? item.id : (item && item.key)
+    const text = key === undefined || key === null ? '' : String(key)
+    if (text && sentKeySet.has(text)) sentDigests[text] = JSON.stringify(item)
+  }
+  await releaseBatchQueue(env, sentKeys, { sleep, human, warn }, sentDigests)
   return { exitCode: 0, report }
 }
 

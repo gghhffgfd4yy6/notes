@@ -947,8 +947,11 @@ function createRuntime (deps = {}) {
   // 读 → 按 key 精确过滤 → 有变化才原子写回，保留状态其它字段（lastSentAt/lastFlush/lastError/
   // lastEarlySlotAt/earlyWindowSent 等都不动）。队列被清空时与「发完清零」同口径把 windowStart
   // 归零并清掉 quietSuppressed——否则下一条入队会沿用旧窗口起点/夜间补发标记而被立刻发出。
+  // expectedDigests（可选）：{ [key]: 已发送条目的规范化 JSON }。提供时只在队列条目仍与
+  // 已发出版本一致时才移除——防止「digest 取到旧内容 → 攒批释放删掉该 key → 入队写入修订版 →
+  // digest 清理按 key 误删修订版」把更新丢掉（版本比对不符一律保留在队列，宁可重推不丢）。
   // 无命中/没有条目时 write:false，不重写状态、不创建文件（含状态文件损坏时只留证、不覆盖）。
-  function removeKeys (keys) {
+  function removeKeys (keys, expectedDigests) {
     const wanted = new Set()
     for (const raw of Array.isArray(keys) ? keys : []) {
       if (raw === undefined || raw === null) continue
@@ -956,13 +959,20 @@ function createRuntime (deps = {}) {
       if (key) wanted.add(key)
     }
     if (wanted.size === 0) return { ok: true, removed: 0, removedKeys: [], pending: null, skipped: true }
+    const expected = expectedDigests && typeof expectedDigests === 'object' && !Array.isArray(expectedDigests)
+      ? expectedDigests
+      : null
     const outcome = withState((state) => {
       const kept = []
       const removedKeys = []
       for (const entry of state.items) {
         const key = itemKeyOf(entry)
-        if (wanted.has(key)) removedKeys.push(key)
-        else kept.push(entry)
+        if (!wanted.has(key)) { kept.push(entry); continue }
+        if (expected) {
+          const sent = typeof expected[key] === 'string' ? expected[key] : ''
+          if (!sent || JSON.stringify(entry.digest || null) !== sent) { kept.push(entry); continue }
+        }
+        removedKeys.push(key)
       }
       if (removedKeys.length === 0) {
         return { write: false, result: { removed: 0, removedKeys: [], pending: state.items.length } }

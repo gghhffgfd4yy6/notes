@@ -205,7 +205,7 @@
 - **不丢**：入队成功 = 条目已原子落盘（落盘失败返回 `ok:false`/`persisted:false`，调用方不得写判重缓存、
   不得计成功）；发送失败时只移除「已成功发出的分条」里的条目，其余保留重试；
   进程/服务器重启后从 `batch.state.json` 恢复；同一身份重复入队只算一次。
-  汇总推送（`xbk-digest --send`）成功后经运行时 `removeKeys(keys)` 从队列按 key 精确移除已发条目——与攒批
+  汇总推送（`xbk-digest --send`）成功后经运行时 `removeKeys(keys, expectedDigests)` 从队列按 key + 内容版本移除已发条目——与攒批
   自身同一把 `batch.lock`（`withState` 读→滤→写），其它条目/状态字段保留，队列清空时重置
   `windowStart`/`quietSuppressed`；无命中不重写状态文件。
   状态文件超过 32 MiB 上限时 **fail-closed**（不写空 `.corrupt` 副本、不用空状态覆盖原文件），

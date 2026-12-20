@@ -1729,7 +1729,9 @@ check('v3.558-3 快照页头写实际跨度（meta.span/chunkSpan），计划窗
 
 // ==================== DR1：--send 成功后释放攒批队列 ====================
 // 攒批队列状态文件按 xbk-batch 契约形状构造（key 为字符串形式的条目 id，digest 为规范化条目）。
-function mkBatchQueue (ids, extra = {}) {
+// 参数是原始条目（或 id 数字，按 mkItem({ id }) 生成）：队列里的 digest 必须与后续发送
+// 取到的规范化条目同形，版本比对才会命中（真实场景两边都来自同一份接口原始条目）。
+function mkBatchQueue (rawItems, extra = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-digest-batchq-'))
   const statePath = path.join(dir, 'batch.state.json')
   const state = {
@@ -1745,11 +1747,15 @@ function mkBatchQueue (ids, extra = {}) {
     lastEarlySlotAt: 0,
     earlyWindowSent: null,
     lastGoodConfig: null,
-    items: ids.map((id) => ({
-      key: String(id),
-      addedAt: 1796000000000,
-      digest: Digest.normalizeItem(mkItem({ id, shijianchuo: 1796572690 + Number(id) }), BASE)
-    })),
+    items: rawItems.map((spec) => {
+      const raw = spec && typeof spec === 'object' ? spec : mkItem({ id: spec })
+      const digest = Digest.normalizeItem(raw, BASE)
+      return {
+        key: String(digest.key || digest.id),
+        addedAt: 1796000000000,
+        digest
+      }
+    }),
     ...extra
   }
   fs.writeFileSync(statePath, JSON.stringify(state))
@@ -1761,7 +1767,12 @@ function readBatchState (q) {
 }
 
 checkAsync('DR1-1 run --send 全部发送成功后移除攒批队列里已发条目（精确匹配 id），其它条目与状态字段保留', async () => {
-  const q = mkBatchQueue([1, 2, 3, 10])
+  const q = mkBatchQueue([
+    mkItem({ id: 1 }),
+    mkItem({ id: 2, shijianchuo: 1796572750 }),
+    mkItem({ id: 3 }),
+    mkItem({ id: 10, shijianchuo: 1796572750 })
+  ])
   try {
     const sent = []
     const res = await Digest.run({ argv: ['--last', '2', '--send'] }, {
@@ -1987,6 +1998,26 @@ checkAsync('DR1-6 --json 下队列命中并清理：清理提示只写 stderr，
     const errText = err.join('\n')
     assert.ok(errText.includes('🧹 汇总已发送'), `清理提示必须写 stderr：${errText}`)
     assert.ok(!out.join('').includes('🧹'), 'stdout 不得混入清理提示')
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-7 发送期间队列条目被修订（同 key 新内容）：按版本比对保留修订版，不误删', async () => {
+  const oldVersion = mkItem({ id: 1, title: '旧版标题' })
+  const q = mkBatchQueue([oldVersion, mkItem({ id: 2 })])
+  try {
+    const res = await Digest.run({ argv: ['--last', '2', '--send'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 }), mkItem({ id: 2 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: () => {}
+    })
+    assert.strictEqual(res.exitCode, 0)
+    const state = readBatchState(q)
+    assert.deepStrictEqual(state.items.map((e) => e.key), ['1'], '同 key 但内容已被修订：修订版必须留在队列')
+    assert.strictEqual(state.items[0].digest.title, '旧版标题', '留存的是队列里的修订版内容')
   } finally {
     fs.rmSync(q.dir, { recursive: true, force: true })
   }
