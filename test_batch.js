@@ -3488,6 +3488,142 @@ check('⑰-8 超范围时间戳：formatTime/formatTimeSec 与页头都写 —�
   assert.ok(html.includes('共 1 条 · —'), `超范围入库时间只能写占位符：${html.slice(0, 300)}`)
 })
 
+// ==================== DR1：removeKeys（汇总发送后释放攒批队列） ====================
+check('DR1-1 removeKeys：按 key 精确移除，其余条目与状态字段保留，锁释放', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900, config: { enabled: true, timeEnabled: true, timeMinutes: 10, countEnabled: true, count: 20, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    runtime.enqueue([mkRaw(1), mkRaw(2), mkRaw(3), mkRaw(10)], { baseUrl: BASE })
+    const statePath = path.join(dir, 'batch.state.json')
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+    raw.windowStart = T(8, 50)
+    raw.lastSentAt = T(9, 10)
+    raw.lastSentCount = 7
+    raw.lastFlush = { at: T(9, 10), count: 7, messages: 1, reason: 'hourly' }
+    raw.lastError = { at: T(9, 10), message: '旧错误', reason: 'manual', sentChunks: 0, messages: 1 }
+    raw.lastEarlySlotAt = T0900
+    raw.lastEarlyAt = T0900
+    raw.earlyWindowSent = { openAt: T0900, points: 1, messages: 1, items: 2, at: T(9, 10) }
+    fs.writeFileSync(statePath, JSON.stringify(raw))
+    const res = runtime.removeKeys(['1', '2'])
+    assert.strictEqual(res.ok, true)
+    assert.strictEqual(res.removed, 2)
+    assert.deepStrictEqual(res.removedKeys, ['1', '2'])
+    assert.strictEqual(res.pending, 2)
+    const after = runtime.readState().state
+    assert.deepStrictEqual(after.items.map((e) => e.key), ['3', '10'], '只移除精确匹配的 key（1 不得误删 10）')
+    assert.strictEqual(after.windowStart, T(8, 50), '未清空时 windowStart 不动')
+    assert.strictEqual(after.lastSentAt, T(9, 10))
+    assert.strictEqual(after.lastSentCount, 7)
+    assert.deepStrictEqual(after.lastFlush, { at: T(9, 10), count: 7, messages: 1, reason: 'hourly' })
+    assert.deepStrictEqual(after.lastError, { at: T(9, 10), message: '旧错误', reason: 'manual', sentChunks: 0, messages: 1 })
+    assert.strictEqual(after.lastEarlySlotAt, T0900)
+    assert.deepStrictEqual(after.earlyWindowSent, { openAt: T0900, points: 1, messages: 1, items: 2, at: T(9, 10) })
+    assert.ok(!fs.existsSync(path.join(dir, 'batch.lock')), '清理后必须释放锁')
+  } finally { cleanup(dir) }
+})
+
+check('DR1-2 removeKeys：清空队列时 windowStart 归零、quietSuppressed 清掉（与发完清零同口径），其它字段保留', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0359, config: { enabled: true, timeEnabled: true, timeMinutes: 10, countEnabled: true, count: 20, earlyStartMinute: 55, earlyEndMinute: 55 } })
+    runtime.enqueue([mkRaw(1), mkRaw(2)], { baseUrl: BASE })
+    const statePath = path.join(dir, 'batch.state.json')
+    const raw = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+    raw.windowStart = T(3, 59)
+    raw.quietSuppressed = true
+    raw.lastFlush = { at: T(3, 0), count: 1, messages: 1, reason: 'manual' }
+    fs.writeFileSync(statePath, JSON.stringify(raw))
+    const res = runtime.removeKeys(['1', '2'])
+    assert.strictEqual(res.ok, true)
+    assert.strictEqual(res.removed, 2)
+    assert.strictEqual(res.pending, 0)
+    const after = runtime.readState().state
+    assert.deepStrictEqual(after.items, [])
+    assert.strictEqual(after.windowStart, 0, '队列清空后 windowStart 必须归零（下一条重新起窗口）')
+    assert.strictEqual(after.quietSuppressed, false, '队列清空后不得残留夜间补发标记')
+    assert.deepStrictEqual(after.lastFlush, { at: T(3, 0), count: 1, messages: 1, reason: 'manual' }, '其它字段保留')
+  } finally { cleanup(dir) }
+})
+
+check('DR1-3 removeKeys：无匹配 / 空 keys / 状态文件不存在时都不写盘、不建文件', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900 })
+    const statePath = path.join(dir, 'batch.state.json')
+    const missing = runtime.removeKeys(['1'])
+    assert.strictEqual(missing.ok, true)
+    assert.strictEqual(missing.removed, 0)
+    assert.strictEqual(missing.pending, 0)
+    assert.ok(!fs.existsSync(statePath), '没有队列文件时不得创建 batch.state.json')
+    assert.ok(!fs.existsSync(path.join(dir, 'batch.lock')), '没有队列文件时不得留下锁')
+    runtime.enqueue([mkRaw(1)], { baseUrl: BASE })
+    const before = fs.readFileSync(statePath, 'utf8')
+    const noMatch = runtime.removeKeys(['999', '1x'])
+    assert.strictEqual(noMatch.ok, true)
+    assert.strictEqual(noMatch.removed, 0)
+    assert.strictEqual(noMatch.pending, 1)
+    assert.strictEqual(fs.readFileSync(statePath, 'utf8'), before, '无命中不得重写状态文件')
+    fs.writeFileSync(path.join(dir, 'batch.lock'), `${process.pid}:`)
+    const skipped = runtime.removeKeys([])
+    assert.strictEqual(skipped.ok, true)
+    assert.strictEqual(skipped.removed, 0)
+    assert.strictEqual(skipped.skipped, true)
+    assert.ok(fs.existsSync(path.join(dir, 'batch.lock')), '空 keys 不应触碰锁')
+    fs.unlinkSync(path.join(dir, 'batch.lock'))
+  } finally { cleanup(dir) }
+})
+
+check('DR1-4 removeKeys：损坏状态不覆盖原文件（留证）；锁被占用返回 busy 且不写', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900 })
+    const statePath = path.join(dir, 'batch.state.json')
+    fs.writeFileSync(statePath, '{broken json')
+    const brokenBefore = fs.readFileSync(statePath, 'utf8')
+    const res = runtime.removeKeys(['1'])
+    assert.strictEqual(res.ok, true)
+    assert.strictEqual(res.removed, 0)
+    assert.strictEqual(fs.readFileSync(statePath, 'utf8'), brokenBefore, '损坏状态不得被覆盖')
+    const copies = fs.readdirSync(dir).filter((f) => f.startsWith('batch.state.json.corrupt-'))
+    assert.strictEqual(copies.length, 1, '按攒批 readState 口径留证')
+    fs.unlinkSync(path.join(dir, copies[0]))
+    fs.unlinkSync(statePath)
+    const runtime2 = mkRuntime(dir, { now: () => T0900 }).runtime
+    runtime2.enqueue([mkRaw(1)], { baseUrl: BASE })
+    const before = fs.readFileSync(statePath, 'utf8')
+    const lockPath = path.join(dir, 'batch.lock')
+    fs.writeFileSync(lockPath, `${process.pid}:`)
+    const lockBefore = fs.readFileSync(lockPath, 'utf8')
+    const busy = runtime2.removeKeys(['1'])
+    assert.strictEqual(busy.ok, false)
+    assert.strictEqual(busy.busy, true)
+    assert.strictEqual(fs.readFileSync(statePath, 'utf8'), before, 'busy 不得改队列')
+    assert.strictEqual(fs.readFileSync(lockPath, 'utf8'), lockBefore, '不得删别人的锁')
+    assert.strictEqual(runtime2.readState().state.items.length, 1, '队列条目仍在')
+  } finally { cleanup(dir) }
+})
+
+check('DR1-5 removeKeys(keys, expectedDigests)：队列条目内容与已发版本不符时保留，匹配才删', () => {
+  const dir = tmpDir()
+  try {
+    const { runtime } = mkRuntime(dir, { now: () => T0900 })
+    runtime.enqueue([mkRaw(1)], { baseUrl: BASE })
+    const statePath = path.join(dir, 'batch.state.json')
+    const before = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+    const digestJson = JSON.stringify(before.items[0].digest)
+    const oldJson = JSON.stringify({ ...before.items[0].digest, title: '修订前的旧标题' })
+    const mismatch = runtime.removeKeys(['1'], { 1: oldJson })
+    assert.strictEqual(mismatch.ok, true)
+    assert.strictEqual(mismatch.removed, 0, '版本不符不得删除（修订版留在队列）')
+    assert.strictEqual(runtime.readState().state.items.length, 1)
+    const match = runtime.removeKeys(['1'], { 1: digestJson })
+    assert.strictEqual(match.ok, true)
+    assert.strictEqual(match.removed, 1, '版本一致才按 key 删除')
+    assert.strictEqual(runtime.readState().state.items.length, 0)
+  } finally { cleanup(dir) }
+})
+
 // ==================== 汇总 ====================
 ;(async () => {
   for (const c of asyncCases) {

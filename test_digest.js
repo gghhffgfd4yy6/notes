@@ -1727,6 +1727,302 @@ check('v3.558-3 快照页头写实际跨度（meta.span/chunkSpan），计划窗
   assert.ok(multi.includes('共 2 条线报 · 09:56 – 09:56'), multi.slice(0, 400))
 })
 
+// ==================== DR1：--send 成功后释放攒批队列 ====================
+// 攒批队列状态文件按 xbk-batch 契约形状构造（key 为字符串形式的条目 id，digest 为规范化条目）。
+// 参数是原始条目（或 id 数字，按 mkItem({ id }) 生成）：队列里的 digest 必须与后续发送
+// 取到的规范化条目同形，版本比对才会命中（真实场景两边都来自同一份接口原始条目）。
+function mkBatchQueue (rawItems, extra = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-digest-batchq-'))
+  const statePath = path.join(dir, 'batch.state.json')
+  const state = {
+    schema: 1,
+    updatedAt: 0,
+    windowStart: 1796000000000,
+    lastSentAt: 1796000000000,
+    lastSentCount: 2,
+    lastFlush: { at: 1796000000000, count: 2, messages: 1, reason: 'hourly' },
+    lastError: null,
+    quietSuppressed: false,
+    lastEarlyAt: 0,
+    lastEarlySlotAt: 0,
+    earlyWindowSent: null,
+    lastGoodConfig: null,
+    items: rawItems.map((spec) => {
+      const raw = spec && typeof spec === 'object' ? spec : mkItem({ id: spec })
+      const digest = Digest.normalizeItem(raw, BASE)
+      return {
+        key: String(digest.key || digest.id),
+        addedAt: 1796000000000,
+        digest
+      }
+    }),
+    ...extra
+  }
+  fs.writeFileSync(statePath, JSON.stringify(state))
+  return { dir, statePath, lockPath: path.join(dir, 'batch.lock') }
+}
+
+function readBatchState (q) {
+  return JSON.parse(fs.readFileSync(q.statePath, 'utf8'))
+}
+
+checkAsync('DR1-1 run --send 全部发送成功后移除攒批队列里已发条目（精确匹配 id），其它条目与状态字段保留', async () => {
+  const q = mkBatchQueue([
+    mkItem({ id: 1 }),
+    mkItem({ id: 2, shijianchuo: 1796572750 }),
+    mkItem({ id: 3 }),
+    mkItem({ id: 10, shijianchuo: 1796572750 })
+  ])
+  try {
+    const sent = []
+    const res = await Digest.run({ argv: ['--last', '2', '--send'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 }), mkItem({ id: 2, shijianchuo: 1796572750 })]),
+      send: async (title) => { sent.push(title); return { successfulChannels: ['wxpusher'], failures: [] } },
+      log: () => {}
+    })
+    assert.strictEqual(res.exitCode, 0)
+    assert.strictEqual(res.report.sent, true)
+    assert.strictEqual(sent.length, 1)
+    const state = readBatchState(q)
+    assert.deepStrictEqual(state.items.map((e) => e.key), ['3', '10'], '只移除已发 id（字符串精确匹配，1 不得误删 10）')
+    assert.strictEqual(state.windowStart, 1796000000000, '未清空时 windowStart 保持不动')
+    assert.strictEqual(state.lastSentAt, 1796000000000, '其它状态字段原样保留')
+    assert.deepStrictEqual(state.lastFlush, { at: 1796000000000, count: 2, messages: 1, reason: 'hourly' })
+    assert.ok(!fs.existsSync(q.lockPath), '清理后必须释放攒批锁')
+    // 第二次把剩余两条也发完：队列清空 ⇒ windowStart 归零（与攒批「发完清零」同口径）
+    const res2 = await Digest.run({ argv: ['--last', '2', '--send'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 3 }), mkItem({ id: 10, shijianchuo: 1796572750 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: () => {}
+    })
+    assert.strictEqual(res2.exitCode, 0)
+    const after = readBatchState(q)
+    assert.deepStrictEqual(after.items, [])
+    assert.strictEqual(after.windowStart, 0, '队列清空后 windowStart 必须归零')
+    assert.deepStrictEqual(after.lastFlush, { at: 1796000000000, count: 2, messages: 1, reason: 'hourly' }, '其它状态字段仍保留')
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-2 只预览 / 取数失败 / 任一分条发送失败：攒批队列一条不动', async () => {
+  const q = mkBatchQueue([1, 2, 5000, 5001])
+  try {
+    const before = fs.readFileSync(q.statePath, 'utf8')
+    const preview = await Digest.run({ argv: ['--last', '2'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 }), mkItem({ id: 2, shijianchuo: 1796572750 })]),
+      log: () => {}
+    })
+    assert.strictEqual(preview.exitCode, 0)
+    assert.strictEqual(fs.readFileSync(q.statePath, 'utf8'), before, '预览不得碰队列')
+    assert.ok(!fs.existsSync(q.lockPath), '预览不得拿攒批锁')
+    await assert.rejects(() => Digest.run({ argv: ['--last', '2', '--send'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: { baseUrl: BASE, get: async () => { throw new Digest.DigestError('控制台不可达（测试）', 3) } },
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: () => {}
+    }), (e) => e instanceof Digest.DigestError && e.exitCode === 3)
+    assert.strictEqual(fs.readFileSync(q.statePath, 'utf8'), before, '取数失败不得碰队列')
+    const items = bigRaw(300, 400)
+    let calls = 0
+    await assert.rejects(() => Digest.run({ argv: ['--last', '300', '--send', '--send-interval', '0'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient(items),
+      send: async () => {
+        calls += 1
+        if (calls === 2) throw new Error('WxPusher 返回 code 1001')
+        return { successfulChannels: ['wxpusher'], failures: [] }
+      },
+      log: () => {}
+    }), (e) => e instanceof Digest.DigestError && e.exitCode === 5)
+    assert.ok(calls >= 2)
+    assert.strictEqual(fs.readFileSync(q.statePath, 'utf8'), before, '分条中途失败不得碰队列')
+    assert.ok(!fs.existsSync(q.lockPath), '失败路径不得残留攒批锁')
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-3 攒批队列不存在 / 为空 / 损坏：digest 照常发送成功（exit 0），不覆盖原文件', async () => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-digest-batchq-'))
+  try {
+    const sendOk = async () => ({ successfulChannels: ['wxpusher'], failures: [] })
+    const runSend = (dir) => Digest.run({ argv: ['--last', '1', '--send'] }, {
+      env: { XBK_BATCH_DIR: dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 })]),
+      send: sendOk,
+      log: () => {}
+    })
+    const missing = path.join(baseDir, 'missing-dir')
+    const r1 = await runSend(missing)
+    assert.strictEqual(r1.exitCode, 0)
+    assert.strictEqual(r1.report.sent, true)
+    assert.ok(!fs.existsSync(missing), '队列目录不存在时不得新建目录/文件')
+    const emptyDir = path.join(baseDir, 'empty')
+    fs.mkdirSync(emptyDir)
+    const emptyFile = path.join(emptyDir, 'batch.state.json')
+    fs.writeFileSync(emptyFile, JSON.stringify({ schema: 1, items: [] }))
+    const emptyBefore = fs.readFileSync(emptyFile, 'utf8')
+    const r2 = await runSend(emptyDir)
+    assert.strictEqual(r2.exitCode, 0)
+    assert.strictEqual(r2.report.sent, true)
+    assert.strictEqual(fs.readFileSync(emptyFile, 'utf8'), emptyBefore, '无命中条目时不重写队列')
+    const zeroDir = path.join(baseDir, 'zero')
+    fs.mkdirSync(zeroDir)
+    const zeroFile = path.join(zeroDir, 'batch.state.json')
+    fs.writeFileSync(zeroFile, '')
+    const zeroBefore = fs.readFileSync(zeroFile, 'utf8')
+    const r3 = await runSend(zeroDir)
+    assert.strictEqual(r3.exitCode, 0)
+    assert.strictEqual(r3.report.sent, true)
+    assert.strictEqual(fs.readFileSync(zeroFile, 'utf8'), zeroBefore, '空文件不得被覆盖成其它内容')
+    const badDir = path.join(baseDir, 'bad')
+    fs.mkdirSync(badDir)
+    const badFile = path.join(badDir, 'batch.state.json')
+    fs.writeFileSync(badFile, '{broken json')
+    const badBefore = fs.readFileSync(badFile, 'utf8')
+    const r4 = await runSend(badDir)
+    assert.strictEqual(r4.exitCode, 0)
+    assert.strictEqual(r4.report.sent, true)
+    assert.strictEqual(fs.readFileSync(badFile, 'utf8'), badBefore, '损坏的队列文件不得被 digest 覆盖')
+    const copies = fs.readdirSync(badDir).filter((f) => f.startsWith('batch.state.json.corrupt-'))
+    assert.strictEqual(copies.length, 1, '损坏的队列文件按攒批口径留证')
+  } finally {
+    fs.rmSync(baseDir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-4 攒批锁被占用（busy）：digest 仍 exit 0 且如实提示，重试一次', async () => {
+  const q = mkBatchQueue([1, 2])
+  try {
+    fs.writeFileSync(q.lockPath, `${process.pid}:`)
+    let slept = 0
+    const warns = []
+    const res = await Digest.run({ argv: ['--last', '1', '--send'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: () => {},
+      warn: (l) => warns.push(l),
+      sleep: async () => {
+        slept += 1
+        fs.rmSync(q.lockPath, { force: true })
+      }
+    })
+    assert.strictEqual(res.exitCode, 0)
+    assert.strictEqual(res.report.sent, true)
+    assert.strictEqual(slept, 1, 'busy 时应重试一次')
+    assert.deepStrictEqual(readBatchState(q).items.map((e) => e.key), ['2'], '重试拿到锁后照常清理')
+    assert.ok(!fs.existsSync(q.lockPath))
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
+  }
+  const q2 = mkBatchQueue([1])
+  try {
+    fs.writeFileSync(q2.lockPath, `${process.pid}:`)
+    const lockBefore = fs.readFileSync(q2.lockPath, 'utf8')
+    const before = fs.readFileSync(q2.statePath, 'utf8')
+    const warns = []
+    const res = await Digest.run({ argv: ['--last', '1', '--send'] }, {
+      env: { XBK_BATCH_DIR: q2.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: () => {},
+      warn: (l) => warns.push(l),
+      sleep: async () => {}
+    })
+    assert.strictEqual(res.exitCode, 0)
+    assert.strictEqual(res.report.sent, true)
+    assert.strictEqual(fs.readFileSync(q2.statePath, 'utf8'), before, 'busy 不得改队列')
+    assert.strictEqual(fs.readFileSync(q2.lockPath, 'utf8'), lockBefore, '不得删除别人的锁')
+    assert.ok(warns.some((l) => /占用/.test(l) && /未清理/.test(l)), `busy 必须如实提示：${warns.join(' | ')}`)
+  } finally {
+    fs.rmSync(q2.dir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-5 状态文件过大（fatal）：digest 照常发送成功（exit 0），不覆盖原文件，有告警', async () => {
+  const q = mkBatchQueue([1, 2])
+  try {
+    const big = 'x'.repeat(33 * 1024 * 1024)
+    fs.writeFileSync(q.statePath, big)
+    const warns = []
+    const res = await Digest.run({ argv: ['--last', '1', '--send'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: () => {},
+      warn: (l) => warns.push(l)
+    })
+    assert.strictEqual(res.exitCode, 0, '清理失败不得影响汇总发送结果')
+    assert.strictEqual(res.report.sent, true)
+    assert.strictEqual(fs.statSync(q.statePath).size, big.length, 'fatal 状态文件必须原样保留（不得被空状态覆盖）')
+    assert.ok(warns.some((l) => /过大/.test(l) && /未清理/.test(l)), `fatal 必须如实告警：${warns.join(' | ')}`)
+    assert.ok(!fs.existsSync(q.lockPath), '失败路径不得残留攒批锁')
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-6 --json 下队列命中并清理：清理提示只写 stderr，stdout 仍是可解析 JSON', async () => {
+  const q = mkBatchQueue([1, 2])
+  try {
+    const out = []
+    const err = []
+    const res = await Digest.run({ argv: ['--last', '1', '--send', '--json'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: (l) => out.push(l),
+      errLog: (l) => err.push(l),
+      warn: (l) => err.push(l)
+    })
+    assert.strictEqual(res.exitCode, 0)
+    assert.strictEqual(out.length, 1, `stdout 必须只有一行 JSON：${out.join('\n')}`)
+    const parsed = JSON.parse(out[0])
+    assert.strictEqual(parsed.sent, true)
+    assert.deepStrictEqual(readBatchState(q).items.map((e) => e.key), ['2'], '命中条目照常清理')
+    const errText = err.join('\n')
+    assert.ok(errText.includes('🧹 汇总已发送'), `清理提示必须写 stderr：${errText}`)
+    assert.ok(!out.join('').includes('🧹'), 'stdout 不得混入清理提示')
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-7 发送期间队列条目被修订（同 key 新内容）：按版本比对保留修订版，不误删', async () => {
+  const oldVersion = mkItem({ id: 1, title: '旧版标题' })
+  const q = mkBatchQueue([oldVersion, mkItem({ id: 2 })])
+  try {
+    const res = await Digest.run({ argv: ['--last', '2', '--send'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 }), mkItem({ id: 2 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: () => {}
+    })
+    assert.strictEqual(res.exitCode, 0)
+    const state = readBatchState(q)
+    assert.deepStrictEqual(state.items.map((e) => e.key), ['1'], '同 key 但内容已被修订：修订版必须留在队列')
+    assert.strictEqual(state.items[0].digest.title, '旧版标题', '留存的是队列里的修订版内容')
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
+  }
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {
