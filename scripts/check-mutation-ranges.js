@@ -707,6 +707,7 @@ function listRepoJsFiles () {
 // globMatcher / listRepoJsFiles；仓库真有问题时抛错让测试失败，正是期望行为。
 module.exports = {
   globMatcher,
+  matrixEntries,
   listRepoJsFiles,
   deriveRuntimeChain,
   auditRuntimeChain,

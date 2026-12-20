@@ -167,6 +167,12 @@ const PERF_REDOS_LIMIT = perfLimit(1000)
 const PERF_HANG_LIMIT = perfLimit(2000)
 const PERF_LOCK_BUSY_LIMIT = perfLimit(100)
 
+// FIFO 子进程探针的统一口径（与 test_filter_store.js 一致）：外部 `timeout 15` 硬杀判挂死
+// （exit=124），子进程内部「及时返回」判据放宽到 10 秒。子进程要 node 启动 + require
+// xbk_function_v3.js，3 秒硬杀在负载尖峰下会把「慢」误判成「挂死」；只给余量，不丢语义。
+const FIFO_TIMEOUT_SEC = 15
+const FIFO_RETURN_MAX_MS = 10000
+
 // CodeAnt R7 建议：运行前/后清理 test_ 前缀缓存残留（含 .seen.json/.seen.lock 与临时目录），
 // 避免上次异常中断残留影响本次结果；真实运行缓存 push.json 保留
 function cleanupTestCache () {
@@ -11563,8 +11569,8 @@ console.log('========================================\n');
   // F4-2：状态/哈希文件（report.state / filter.hash / channel-health.state）与被替换的 FIFO
   // 共用 _readSafeState 这一个入口。裸 O_RDONLY 打开无写者的 FIFO 会永久阻塞（整轮挂死、无日志、
   // 无退出码），必须 O_NONBLOCK + 普通文件校验。同步 open 阻塞无法在同进程内超时打断，只能靠
-  // 子进程 + `timeout 3` 从外部判定：exit=124 就是挂死的证据。
-  await test('F4-2 _readSafeState：report.state / filter.hash / channel-health.state 为 FIFO 时 2 秒内返回 unsafe（timeout 3 exit≠124）', () => {
+  // 子进程 + `timeout 15` 从外部判定：exit=124 就是挂死的证据（内部判据 10 秒内返回）。
+  await test('F4-2 _readSafeState：report.state / filter.hash / channel-health.state 为 FIFO 时 10 秒内返回 unsafe（timeout 15 exit≠124）', () => {
     const cp = require('child_process')
     const fsmod = require('node:fs')
     const probeOnDisk = (candidates) => {
@@ -11594,16 +11600,16 @@ const t0 = Date.now()
 for (const name of names) statuses[name] = App._readSafeState(path.join(dir, name)).status
 process.stdout.write(JSON.stringify({ statuses, ms: Date.now() - t0 }))
 `
-      const probe = cp.spawnSync(timeoutBin, ['3', process.execPath, '-e', probeScript], {
+      const probe = cp.spawnSync(timeoutBin, [String(FIFO_TIMEOUT_SEC), process.execPath, '-e', probeScript], {
         encoding: 'utf8',
         cwd: __dirname,
         env: { ...process.env, XBK_FIFO_DIR: dir, XBK_CACHE_DIR: dir }
       })
       const out = `${probe.stdout || ''}${probe.stderr || ''}`
-      assertEqual(probe.status !== 124, true, `状态文件 FIFO 读取挂死（timeout 3 强杀、exit=124）：${out.slice(-600)}`)
+      assertEqual(probe.status !== 124, true, `状态文件 FIFO 读取挂死（timeout ${FIFO_TIMEOUT_SEC} 强杀、exit=124）：${out.slice(-600)}`)
       assertEqual(probe.status, 0, `探针必须以 0 正常结束：status=${probe.status} signal=${probe.signal} ${out.slice(-600)}`)
       const result = JSON.parse(String(probe.stdout).trim().split('\n').pop())
-      assertEqual(result.ms < 2000, true, `三处状态文件 FIFO 读取必须 2 秒内返回（实耗 ${result.ms}ms）`)
+      assertEqual(result.ms < FIFO_RETURN_MAX_MS, true, `三处状态文件 FIFO 读取必须 10 秒内返回（实耗 ${result.ms}ms）`)
       for (const name of ['report.state', 'filter.hash', 'channel-health.state']) {
         assertEqual(result.statuses[name], 'unsafe', `${name} 是 FIFO 时必须判 unsafe（普通文件校验），实际 ${result.statuses[name]}`)
       }

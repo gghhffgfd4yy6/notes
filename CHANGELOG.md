@@ -3338,3 +3338,9 @@ PR #462 的门禁收口（不改攒批行为，只修「慢机误红」与静态
 - **其他文案/示例**：README 的 `pingbifenlei` 示例改成 `大类:食品饮料` 并注明新写法；`xbk_function_v3.js` 注释示例改 `大类:美妆个护`；`xbk_rules.js` 的 `###` 告警示例由「微博|赚客吧」改成「食品|数码」（`test_rules.js` 同步）；
   控制台/样式注释里的过期数量与旧例名（83 个分类、80+ 分类、好单线报-娱乐-淘宝）一并更新。
 - **回归**：`test_rules.js` 告警文案断言同步；无逻辑改动。`v3-entry` 行段 1-851 → 1-852（版本头新增一行）。
+
+## 未发布
+
+- **CI 变异矩阵（修 Mutation 常红，不 bump 版本）**：`qinglong-push` 拆为 `qinglong-push-part1`（`qinglong/xbk_push.js:1-316`）与 `qinglong-push-part2`（`:317-658`，809 = 467 + 342 个变异体，避免单段 330min 超时）；command 档 4 段变 5 段（总计 36 段 = 31 TAP + 5 command），同步 `mutation.yml`、`EXPECTED_SEGMENTS` 与各消费方/文档。
+- **Mutation dry-run 误红**：`test_console.js` 的 `STATIC_ASSETS` / `flatpickr.css` 源码形状断言改运行时断言，只对真正读 `scripts/console.js` AST 的窄片段加插桩闸；新增 `hasMutantMarker` / `skipIfInstrumented` 单测。
+- **flaky**：`test_app_unit.js` 的 `filter.hash` mtime 断言改为钉旧 mtime 后看推进；FIFO 探针统一 `timeout 15s` + 内部上限 10s（`test_filter_store.js` / `test_filter.js` / `test_app_unit.js` / `test_message_store_utils.js`），保留 `exit=124` 判挂死。

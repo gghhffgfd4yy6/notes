@@ -23,7 +23,7 @@ const TEST_FILE_LINES = (() => {
 const SPECIAL_SEGMENTS = {
   'xbk_function_v3.js': ['v3-entry'],
   'xbk_sendNotify_slim.js': ['sendnotify-part1', 'sendnotify-part2'],
-  'qinglong/xbk_push.js': ['qinglong-push'],
+  'qinglong/xbk_push.js': ['qinglong-push-part1', 'qinglong-push-part2'],
   'scripts/check-deps.js': ['check-deps'],
   'scripts/status.js': ['status'],
   'scripts/console.js': ['console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13'],
@@ -32,7 +32,7 @@ const SPECIAL_SEGMENTS = {
 }
 // 拆段边界固定（与 mutation.yml 真实矩阵一致），终点随文件增长自动跟随。
 // 值为边界数组：N 个边界 ⇒ N+1 段（单边界即两段拆法）。
-const SPLIT_BOUNDARY_RANGES = { 'xbk_sendNotify_slim.js': [750], 'scripts/console.js': [650, 1334, 1984, 2634, 3284, 3709, 4404, 4834, 5234, 5834, 6110, 6390] }
+const SPLIT_BOUNDARY_RANGES = { 'xbk_sendNotify_slim.js': [750], 'qinglong/xbk_push.js': [316], 'scripts/console.js': [650, 1334, 1984, 2634, 3284, 3709, 4404, 4834, 5234, 5834, 6110, 6390] }
 
 // 构造包含所有生产文件的 yml，行段可按文件覆盖
 function buildYml (overrides = {}) {
@@ -566,6 +566,101 @@ function run (ymlText) {
       .map(r => r.name === 'console-part6' ? { ...r, end: part7End } : r)
     assert.ok(auditSplit(merged).some(e => e.includes('console-part6') && e.includes('单片预算')),
       `单片超预算必须被推导抓到，实际 ${JSON.stringify(auditSplit(merged))}`)
+  }
+
+  // ===== 真实矩阵的 qinglong 拆段必须合规（g2 r1：边界 329/330 切在 refreshConnections 函数体内会丢 AST 变异体）=====
+  // Stryker 按 AST 节点完整落在行段内过滤，切在 329/330 会让该函数体的 BlockStatement 变异体（808/809）
+  // 两段都不选。这里像 console 一样对**真实** mutation.yml 做拆段审计，并把夹具常量 SPLIT_BOUNDARY_RANGES
+  // 与真实边界对账（边界改错/夹具漂移必须红），再用缝隙/重叠/删段/改名/漂移靶向反例证明推导不是恒真。
+  {
+    const { matrixEntries } = require('./scripts/check-mutation-ranges.js')
+    const ranges = matrixEntries
+      .filter(e => e.name && e.name.startsWith('qinglong-push-part'))
+      .map(e => {
+        const m = String(e.mutate || '')
+        const colon = m.indexOf(':')
+        const dash = m.indexOf('-', colon + 1)
+        if (colon < 0 || dash < 0) return { name: e.name, start: 0, end: 0 }
+        return { name: e.name, start: Number(m.slice(colon + 1, dash)), end: Number(m.slice(dash + 1)) }
+      })
+    const lines = fs.readFileSync(path.join(ROOT, 'qinglong', 'xbk_push.js'), 'utf8').split('\n').length - 1
+    const EXPECTED_QINGLONG_SEGS = ['qinglong-push-part1', 'qinglong-push-part2']
+    const auditQinglongSplit = (rs, expectedBounds = SPLIT_BOUNDARY_RANGES['qinglong/xbk_push.js']) => {
+      const errs = []
+      if (rs.length !== EXPECTED_QINGLONG_SEGS.length) {
+        errs.push(`qinglong/xbk_push.js 必须恰好拆 ${EXPECTED_QINGLONG_SEGS.length} 段（不得删段/多段），实际 ${rs.length} 段`)
+      }
+      const names = rs.map(r => r.name)
+      if (JSON.stringify(names) !== JSON.stringify(EXPECTED_QINGLONG_SEGS)) {
+        errs.push(`段名必须依次为 ${EXPECTED_QINGLONG_SEGS.join(' / ')}（不得改名），实际 ${names.join(' / ')}`)
+      }
+      if (!rs.length) return errs
+      if (rs[0].start !== 1) errs.push(`首段必须从第 1 行开始，实际 ${rs[0].start}`)
+      if (rs[rs.length - 1].end !== lines) {
+        errs.push(`末段必须止于文件最后一行 ${lines}，实际 ${rs[rs.length - 1].end}`)
+      }
+      for (let i = 1; i < rs.length; i++) {
+        if (rs[i].start !== rs[i - 1].end + 1) {
+          errs.push(`${rs[i].name} 必须紧接上一段（不得留缝/重叠），实际 ${rs[i].start} vs ${rs[i - 1].end + 1}`)
+        }
+      }
+      const actualBounds = rs.slice(0, -1).map(r => r.end)
+      if (JSON.stringify(actualBounds) !== JSON.stringify(expectedBounds)) {
+        errs.push(`真实矩阵拆段边界必须与 SPLIT_BOUNDARY_RANGES 一致（防夹具/配置漂移），矩阵 ${JSON.stringify(actualBounds)} vs 夹具 ${JSON.stringify(expectedBounds)}`)
+      }
+      return errs
+    }
+    const realErrors = auditQinglongSplit(ranges)
+    assert.deepStrictEqual(realErrors, [], `真实矩阵 qinglong 拆段必须合规：${realErrors.join('；')}`)
+
+    // 变异体计数审计（Sourcery #467 Medium）：边界切在可变 AST 节点内时 Stryker 会静默漏选，
+    // 行段连续性/覆盖检查看不出。用真实 instrumenter 复算整文件与各段，Σparts 必须等于 full。
+    {
+      const { pathToFileURL } = require('url')
+      const srcText = fs.readFileSync(path.join(ROOT, 'qinglong', 'xbk_push.js'), 'utf8')
+      const { Instrumenter } = await import(pathToFileURL(path.join(ROOT, 'node_modules', '@stryker-mutator', 'instrumenter', 'dist', 'src', 'index.js')).href)
+      const logger = { debug () {}, info () {}, warn () {}, error () {}, isDebugEnabled () { return false } }
+      const instrumenter = new Instrumenter(logger)
+      const countMutants = async (startLine, endLine) => (await instrumenter.instrument([{
+        name: 'qinglong/xbk_push.js',
+        mutate: [{ start: { line: startLine - 1, column: 0 }, end: { line: endLine - 1, column: Number.MAX_SAFE_INTEGER } }],
+        content: srcText
+      }], { excludedMutations: [], ignorers: [] })).mutants.length
+      const fullCount = await countMutants(1, lines)
+      const partCounts = []
+      for (const r of ranges) partCounts.push(await countMutants(r.start, r.end))
+      assert.strictEqual(partCounts.reduce((a, b) => a + b, 0), fullCount,
+        `qinglong 拆段变异体总数必须等于整文件（边界跨 AST 节点会漏选）：parts ${partCounts.join('+')} vs full ${fullCount}`)
+      assert.ok(fullCount > 0, '整文件变异体计数必须 > 0')
+      console.log(`✅ qinglong 拆段变异体无跨边界丢失：${partCounts.join('+')}=${fullCount}`)
+    }
+    // 显式对账：SPLIT_BOUNDARY_RANGES 必须等于真实 mutation.yml 的拆段边界（只改一侧必须红）
+    assert.deepStrictEqual(ranges.slice(0, -1).map(r => r.end), SPLIT_BOUNDARY_RANGES['qinglong/xbk_push.js'],
+      'SPLIT_BOUNDARY_RANGES 必须等于真实 mutation.yml 的拆段边界（边界改错/夹具漂移即红）')
+    // 反例①：part2 起点 +1（与 part1 留缝 1 行）⇒ 必须点名该段
+    const gapped = ranges.map(r => r.name === 'qinglong-push-part2' ? { ...r, start: r.start + 1 } : r)
+    assert.ok(auditQinglongSplit(gapped).some(e => e.includes('qinglong-push-part2') && e.includes('不得留缝/重叠')),
+      `qinglong 留缝必须被推导抓到，实际 ${JSON.stringify(auditQinglongSplit(gapped))}`)
+    // 反例②：part2 起点 -1（与 part1 重叠 1 行）⇒ 必须点名该段
+    const overlapped = ranges.map(r => r.name === 'qinglong-push-part2' ? { ...r, start: r.start - 1 } : r)
+    assert.ok(auditQinglongSplit(overlapped).some(e => e.includes('qinglong-push-part2') && e.includes('不得留缝/重叠')),
+      `qinglong 重叠必须被推导抓到，实际 ${JSON.stringify(auditQinglongSplit(overlapped))}`)
+    // 反例③：删掉 part2 ⇒ 段数与末段覆盖都必须报错
+    const deleted = ranges.filter(r => r.name !== 'qinglong-push-part2')
+    assert.ok(auditQinglongSplit(deleted).some(e => e.includes('必须恰好拆 2 段')),
+      `qinglong 删段必须被推导抓到，实际 ${JSON.stringify(auditQinglongSplit(deleted))}`)
+    // 反例④：part2 改名（改回旧单段名 qinglong-push）⇒ 必须点名改名
+    const renamed = ranges.map(r => r.name === 'qinglong-push-part2' ? { ...r, name: 'qinglong-push' } : r)
+    assert.ok(auditQinglongSplit(renamed).some(e => e.includes('不得改名') && e.includes('qinglong-push')),
+      `qinglong 改名必须被推导抓到，实际 ${JSON.stringify(auditQinglongSplit(renamed))}`)
+    // 反例⑤：真实矩阵边界改成 300/301（连续全覆盖，夹具仍 [316]）⇒ 漂移必须红
+    const shifted = ranges.map(r => r.name === 'qinglong-push-part1' ? { ...r, end: 300 } : { ...r, start: 301 })
+    assert.ok(auditQinglongSplit(shifted).some(e => e.includes('SPLIT_BOUNDARY_RANGES')),
+      `真实矩阵边界漂移必须被推导抓到，实际 ${JSON.stringify(auditQinglongSplit(shifted))}`)
+    // 反例⑥：夹具边界改成 [300]（真实矩阵不动）⇒ 夹具漂移同样必须红
+    assert.ok(auditQinglongSplit(ranges, [300]).some(e => e.includes('SPLIT_BOUNDARY_RANGES')),
+      `SPLIT_BOUNDARY_RANGES 夹具漂移必须被推导抓到，实际 ${JSON.stringify(auditQinglongSplit(ranges, [300]))}`)
+    console.log('✅ 真实矩阵 qinglong 拆段审计通过（1-316 / 317-658；边界与 SPLIT_BOUNDARY_RANGES 对账，6 条靶向反例均红）')
   }
 
   // ===== C10-009 运行链候选集 ↔ mutate 清单双向核对（靶向反例）=====

@@ -15,7 +15,7 @@ const { readReportJson, writeStrippedReport, resolveMaxReportBytes } = require('
 const EXPECTED_SEGMENTS = Object.freeze([
   'v3-entry', 'app', 'filter', 'formatter', 'message-store', 'network', 'pusher', 'rules', 'utils',
   'sendnotify-part1', 'sendnotify-part2',
-  'failure-policy', 'storage', 'agents', 'http', 'loop', 'qinglong-push', 'check-deps', 'status',
+  'failure-policy', 'storage', 'agents', 'http', 'loop', 'qinglong-push-part1', 'qinglong-push-part2', 'check-deps', 'status',
   'console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13',
   'filter-store', 'state-schema', 'batch-pure'
 ])
@@ -494,12 +494,12 @@ function writeReuseMeta (options) {
 }
 
 // ===== runner 档位：逐段披露「该段走哪个 stryker 配置」=========================================
-// 背景（独立审查 A2 · F-2）：PR-1 起 mutation.yml 的矩阵**逐段**用 `config` 选 runner——15 段走
-// `stryker.tap.config.js`（`coverageAnalysis:'perTest'`，会产出 NoCoverage），4 段留在
+// 背景（独立审查 A2 · F-2）：PR-1 起 mutation.yml 的矩阵**逐段**用 `config` 选 runner——31 段走
+// `stryker.tap.config.js`（`coverageAnalysis:'perTest'`，会产出 NoCoverage），5 段留在
 // `stryker.config.js`（command 档，`coverageAnalysis:'off'`）。command 档**结构上不产出 NoCoverage**
 // （见 mutation.yml 的矩阵注释与 .local/cmd-arts 的同段对照：`{'Killed':369,'Survived':75,'Timeout':1}`
-// 里根本没有 NoCoverage 状态）⇒ 这 4 段的 `无覆盖` 恒为 0 是 **runner 的盲区**，不是「已全部覆盖」。
-// 不披露 runner 会怎样：这 4 段上新增的 `covered 口径` 必然等于 `分数`（分母相同），再配上表下
+// 里根本没有 NoCoverage 状态）⇒ 这 5 段的 `无覆盖` 恒为 0 是 **runner 的盲区**，不是「已全部覆盖」。
+// 不披露 runner 会怎样：这 5 段上新增的 `covered 口径` 必然等于 `分数`（分母相同），再配上表下
 // 「NC=0 ⇒ 两列相等」的说明，读者会把「runner 看不见覆盖」读成「不存在未覆盖区域」——与本 PR
 // 「让不诚实的可见性浮出来」的立意相反。故日报必须**逐段**披露 runner 档位。
 //
@@ -622,7 +622,7 @@ function formatSegmentLabel (seg, runnerConfig) {
 }
 
 // ── 本段生效 timeoutMS + Timeout 取证（可观测性，不改任何数值口径）──────────────────────────────
-// 背景：console 9 段在 mutation.yml 的矩阵里带 `timeout_ms: 60000`，由「变异测试」step 经 **CLI**
+// 背景：console 13 段在 mutation.yml 的矩阵里带 `timeout_ms: 60000`，由「变异测试」step 经 **CLI**
 //   `--timeoutMS` 覆盖配置文件（缓存 key 不含该值 ⇒ 不会让 inc 失效）。日报必须让读者看见「这一段的
 //   单次等待上限到底是 60s 还是 300s」，否则「Timeout 变多/变少」无法归因。
 // 数据源仍是 mutation.yml（矩阵是唯一权威，不新增第二份硬编码清单）；解析失败一律降级为「不标注」，绝不 throw。
