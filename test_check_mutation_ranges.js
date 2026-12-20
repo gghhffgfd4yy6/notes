@@ -612,6 +612,28 @@ function run (ymlText) {
     }
     const realErrors = auditQinglongSplit(ranges)
     assert.deepStrictEqual(realErrors, [], `真实矩阵 qinglong 拆段必须合规：${realErrors.join('；')}`)
+
+    // 变异体计数审计（Sourcery #467 Medium）：边界切在可变 AST 节点内时 Stryker 会静默漏选，
+    // 行段连续性/覆盖检查看不出。用真实 instrumenter 复算整文件与各段，Σparts 必须等于 full。
+    {
+      const { pathToFileURL } = require('url')
+      const srcText = fs.readFileSync(path.join(ROOT, 'qinglong', 'xbk_push.js'), 'utf8')
+      const { Instrumenter } = await import(pathToFileURL(path.join(ROOT, 'node_modules', '@stryker-mutator', 'instrumenter', 'dist', 'src', 'index.js')).href)
+      const logger = { debug () {}, info () {}, warn () {}, error () {}, isDebugEnabled () { return false } }
+      const instrumenter = new Instrumenter(logger)
+      const countMutants = async (startLine, endLine) => (await instrumenter.instrument([{
+        name: 'qinglong/xbk_push.js',
+        mutate: [{ start: { line: startLine - 1, column: 0 }, end: { line: endLine - 1, column: Number.MAX_SAFE_INTEGER } }],
+        content: srcText
+      }], { excludedMutations: [], ignorers: [] })).mutants.length
+      const fullCount = await countMutants(1, lines)
+      const partCounts = []
+      for (const r of ranges) partCounts.push(await countMutants(r.start, r.end))
+      assert.strictEqual(partCounts.reduce((a, b) => a + b, 0), fullCount,
+        `qinglong 拆段变异体总数必须等于整文件（边界跨 AST 节点会漏选）：parts ${partCounts.join('+')} vs full ${fullCount}`)
+      assert.ok(fullCount > 0, '整文件变异体计数必须 > 0')
+      console.log(`✅ qinglong 拆段变异体无跨边界丢失：${partCounts.join('+')}=${fullCount}`)
+    }
     // 显式对账：SPLIT_BOUNDARY_RANGES 必须等于真实 mutation.yml 的拆段边界（只改一侧必须红）
     assert.deepStrictEqual(ranges.slice(0, -1).map(r => r.end), SPLIT_BOUNDARY_RANGES['qinglong/xbk_push.js'],
       'SPLIT_BOUNDARY_RANGES 必须等于真实 mutation.yml 的拆段边界（边界改错/夹具漂移即红）')

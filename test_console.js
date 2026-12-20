@@ -1277,7 +1277,7 @@ ok('Stryker 插桩闸: hasMutantMarker/instrumentedSourcesOf/skipIfInstrumented 
   assert.strictEqual(hasMutantMarker('const s = `stryMutAct_9fa48`'), false,
     '模板字面量里的 stryMutAct_ 不得算已插桩')
   assert.strictEqual(hasMutantMarker('const x = 1'), false, '未插桩源码必须返回 false')
-  assert.strictEqual(hasMutantMarker('function broken ( {'), false, '词法失败按未插桩处理')
+  assert.strictEqual(hasMutantMarker('const s = "unterminated'), false, '词法失败（未闭合字符串，tokenizer 抛错）按未插桩处理')
   const hit = instrumentedSourcesOf(['a.js', 'b.js', 'c.js'], (rel) => {
     if (rel === 'a.js') return 'const stryMutAct_1 = 0'
     if (rel === 'b.js') throw new Error('ENOENT: 读不到')
