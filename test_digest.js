@@ -1869,18 +1869,20 @@ checkAsync('DR1-3 攒批队列不存在 / 为空 / 损坏：digest 照常发送�
     fs.mkdirSync(zeroDir)
     const zeroFile = path.join(zeroDir, 'batch.state.json')
     fs.writeFileSync(zeroFile, '')
+    const zeroBefore = fs.readFileSync(zeroFile, 'utf8')
     const r3 = await runSend(zeroDir)
     assert.strictEqual(r3.exitCode, 0)
     assert.strictEqual(r3.report.sent, true)
-    assert.strictEqual(fs.readFileSync(zeroFile, 'utf8'), '', '空文件不得被覆盖成其它内容')
+    assert.strictEqual(fs.readFileSync(zeroFile, 'utf8'), zeroBefore, '空文件不得被覆盖成其它内容')
     const badDir = path.join(baseDir, 'bad')
     fs.mkdirSync(badDir)
     const badFile = path.join(badDir, 'batch.state.json')
     fs.writeFileSync(badFile, '{broken json')
+    const badBefore = fs.readFileSync(badFile, 'utf8')
     const r4 = await runSend(badDir)
     assert.strictEqual(r4.exitCode, 0)
     assert.strictEqual(r4.report.sent, true)
-    assert.strictEqual(fs.readFileSync(badFile, 'utf8'), '{broken json', '损坏的队列文件不得被 digest 覆盖')
+    assert.strictEqual(fs.readFileSync(badFile, 'utf8'), badBefore, '损坏的队列文件不得被 digest 覆盖')
     const copies = fs.readdirSync(badDir).filter((f) => f.startsWith('batch.state.json.corrupt-'))
     assert.strictEqual(copies.length, 1, '损坏的队列文件按攒批口径留证')
   } finally {
@@ -1917,6 +1919,7 @@ checkAsync('DR1-4 攒批锁被占用（busy）：digest 仍 exit 0 且如实提�
   const q2 = mkBatchQueue([1])
   try {
     fs.writeFileSync(q2.lockPath, `${process.pid}:`)
+    const lockBefore = fs.readFileSync(q2.lockPath, 'utf8')
     const before = fs.readFileSync(q2.statePath, 'utf8')
     const warns = []
     const res = await Digest.run({ argv: ['--last', '1', '--send'] }, {
@@ -1931,7 +1934,7 @@ checkAsync('DR1-4 攒批锁被占用（busy）：digest 仍 exit 0 且如实提�
     assert.strictEqual(res.exitCode, 0)
     assert.strictEqual(res.report.sent, true)
     assert.strictEqual(fs.readFileSync(q2.statePath, 'utf8'), before, 'busy 不得改队列')
-    assert.strictEqual(fs.readFileSync(q2.lockPath, 'utf8'), `${process.pid}:`, '不得删除别人的锁')
+    assert.strictEqual(fs.readFileSync(q2.lockPath, 'utf8'), lockBefore, '不得删除别人的锁')
     assert.ok(warns.some((l) => /占用/.test(l) && /未清理/.test(l)), `busy 必须如实提示：${warns.join(' | ')}`)
   } finally {
     fs.rmSync(q2.dir, { recursive: true, force: true })
