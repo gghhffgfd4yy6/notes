@@ -224,6 +224,16 @@ XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache node scripts/xbk-batch.js --watch --in
   并打印警告；不会因为一个坏文件让整轮运行崩掉。
 - 入队幂等：同一 `id`（无 id 时用 URL/时间/标题合成的键）重复入队只算一次，跨轮接口重放不会发两遍。
 
+### 汇总推送发过的条目会从队列移除（DR1 / v3.559）
+
+`xbk-digest.js --send` 全部分条发送成功后，会调 `runtime.removeKeys(keys)` 把 key 等于已发出条目 id 的条目从
+`batch.state.json` 移除，防止攒批随后的定时释放把同一批再推一遍；其它条目与 `lastSentAt`/`lastFlush`/`lastError`
+等状态字段原样保留。`removeKeys` 与攒批自身用同一把 `batch.lock`（`withState`：读 → 滤 → 写都在临界区内），
+不会与 console-worker 的 100ms tick / CLI `--tick` 互相覆盖；只按 key 精确匹配，队列清空时与「发完清零」同口径
+把 `windowStart` 归零并清掉 `quietSuppressed`。只预览 / 取数失败 / 任一分条失败时队列不动；队列不存在/为空/
+损坏/状态过大时 digest 仍发送成功（损坏文件只留证不覆盖）；`busy` 时 digest 重试一次，仍拿不到就如实告警、
+不失败。细节见 [XBK_DIGEST.md](XBK_DIGEST.md)。
+
 ### 失败之后（语义锁定）
 
 | 场景 | 行为 |
@@ -401,7 +411,7 @@ XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache XBK_BATCH_SEND_MODULE=/path/to/fake-se
 
 ## 测试与门禁
 
-- `TZ=UTC node test_batch.js`：**119 例**，覆盖数字边界（合法/非法/范围文案）、组合语义（只时间/只条数/谁先到）、
+- `TZ=UTC node test_batch.js`：**136 例**（含 DR1 `removeKeys` 4 例），覆盖数字边界（合法/非法/范围文案）、组合语义（只时间/只条数/谁先到）、
   整点定点（分/秒 0 与 59 边界、60/-1/1.5/5-10 被拒且报 0–59、只开定点的主用法 09:29:59 不发 / 09:30:00 发并清零 /
   09:31 之后等下一个小时、到点空批不发、02:30 静默不发而 07:00 补发、三条件同开谁先到、跨小时跨日时刻计算、
   默认 30 分与自定义 0/59 都生效）、

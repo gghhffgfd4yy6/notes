@@ -935,6 +935,49 @@ function createRuntime (deps = {}) {
     return outcome
   }
 
+  // DR1：汇总推送（xbk-digest --send）已经把某些条目直发出去了，攒批队列里不该再推一遍。
+  // 走与攒批自身完全相同的临界区（同一把 batch.lock + readState/writeState 规范化口径）：
+  // 读 → 按 key 精确过滤 → 有变化才原子写回，保留状态其它字段（lastSentAt/lastFlush/lastError/
+  // lastEarlySlotAt/earlyWindowSent 等都不动）。队列被清空时与「发完清零」同口径把 windowStart
+  // 归零并清掉 quietSuppressed——否则下一条入队会沿用旧窗口起点/夜间补发标记而被立刻发出。
+  // 无命中/没有条目时 write:false，不重写状态、不创建文件（含状态文件损坏时只留证、不覆盖）。
+  function removeKeys (keys) {
+    const wanted = new Set()
+    for (const raw of Array.isArray(keys) ? keys : []) {
+      if (raw === undefined || raw === null) continue
+      const key = String(raw)
+      if (key) wanted.add(key)
+    }
+    if (wanted.size === 0) return { ok: true, removed: 0, removedKeys: [], pending: null, skipped: true }
+    const outcome = withState((state) => {
+      const kept = []
+      const removedKeys = []
+      for (const entry of state.items) {
+        const key = itemKeyOf(entry)
+        if (wanted.has(key)) removedKeys.push(key)
+        else kept.push(entry)
+      }
+      if (removedKeys.length === 0) {
+        return { write: false, result: { removed: 0, removedKeys: [], pending: state.items.length } }
+      }
+      state.items = kept
+      if (state.items.length === 0) {
+        state.windowStart = 0
+        state.quietSuppressed = false
+      }
+      log(`🧹 汇总已发送：攒批队列移除 ${removedKeys.length} 条（待发 ${state.items.length} 条）`)
+      return { result: { removed: removedKeys.length, removedKeys, pending: state.items.length } }
+    })
+    if (outcome.ok !== true) return outcome
+    const result = outcome.result || {}
+    return {
+      ...outcome,
+      removed: result.removed || 0,
+      removedKeys: Array.isArray(result.removedKeys) ? result.removedKeys : [],
+      pending: result.pending === undefined ? null : result.pending
+    }
+  }
+
   async function sendChunks (rendered) {
     const sentIndexes = []
     if (typeof send !== 'function') {
@@ -1236,6 +1279,7 @@ function createRuntime (deps = {}) {
     isDisabled,
     status,
     enqueue,
+    removeKeys,
     flush,
     maybeFlush,
     tickOnce,

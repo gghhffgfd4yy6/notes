@@ -3339,6 +3339,31 @@ PR #462 的门禁收口（不改攒批行为，只修「慢机误红」与静态
   控制台/样式注释里的过期数量与旧例名（83 个分类、80+ 分类、好单线报-娱乐-淘宝）一并更新。
 - **回归**：`test_rules.js` 告警文案断言同步；无逻辑改动。`v3-entry` 行段 1-851 → 1-852（版本头新增一行）。
 
+## v3.559
+
+汇总推送（`xbk-digest --send`）成功后释放攒批队列（DR1：同一批不再被攒批定时释放重推一遍）：
+
+- **行为**：`--send` 的**全部分条都发送成功**之后，把这次确实发出去的条目从攒批队列（`batch.state.json`，
+  目录与攒批同口径：`XBK_BATCH_DIR` > `XBK_CACHE_DIR` 绝对路径 > 仓库默认）移除；只删 key 等于已发出条目
+  id（缺 id 回退 `key`）的条目，按字符串精确匹配（`1` 不会误删 `10`），其它条目与状态字段原样保留。
+  队列被清空时与攒批「发完清零」同口径：`windowStart` 归零、`quietSuppressed` 清掉，下一条入队重新起窗口。
+- **并发与锁**：`scripts/xbk-batch.js` 新增运行时方法 `removeKeys(keys)`（随 `createRuntime` 暴露），内部走
+  `withState`——与攒批发送/入队/console-worker 100ms tick 同一把 `batch.lock` 与同一 `readState`/`writeState`
+  规范化口径：锁内读 → 按 key 过滤 → 有变化才 `writeState` 原子写；无命中/空 keys 不写盘、不建文件，
+  损坏状态只按既有口径留证（`batch.state.json.corrupt-<ms>`）不覆盖原文。digest 侧延迟加载 `xbk-batch`
+  （避免两模块顶层互相 require），不直接读写状态文件。
+- **边界**：只预览、取数失败、任一分条发送失败时队列一条不动；队列文件不存在/为空/损坏/状态过大时 digest
+  照常发送成功（退出码 0），只打提示；`busy` 时重试一次（200ms），仍拿不到就如实告警「未清理队列，已发出的
+  条目可能稍后随攒批再推一次」，不失败也不删别人的锁。`--json` 下所有清理提示走 stderr，stdout 仍只有一行 JSON。
+- **回归**：`test_digest.js` 100→104（`DR1-1` 精确清理+保留字段+清空重置、`DR1-2` 预览/取数失败/分条中途失败
+  不动队列、`DR1-3` 不存在/空/零字节/损坏不失败不覆盖+留证、`DR1-4` busy 重试一次与持续 busy 如实告警），
+  `test_batch.js` 132→136（`DR1-1…DR1-4`：锁释放/精确匹配/字段保留、清空重置 `windowStart`/`quietSuppressed`、
+  无匹配与空 keys 不写盘不建文件、损坏留证不覆盖与 busy 不写不删锁）。旧码上新用例 7 红（digest 3：未移除、
+  无留证、未重试；batch 4：`runtime.removeKeys is not a function`），实现后 digest 104/0、batch 136/0。
+- **文档**：`XBK_DIGEST.md` 新增「发送成功后释放攒批队列」、`XBK_BATCH.md` 新增「汇总推送发过的条目会从队列移除」
+  并互相指向；`README.md` / `SYSTEM_CONTRACT.md` 同步口径。
+- **版本**：`v3-entry` 行段 1-852 → 1-853（版本头新增一行）。
+
 ## 未发布
 
 - **CI 变异矩阵（修 Mutation 常红，不 bump 版本）**：`qinglong-push` 拆为 `qinglong-push-part1`（`qinglong/xbk_push.js:1-316`）与 `qinglong-push-part2`（`:317-658`，809 = 467 + 342 个变异体，避免单段 330min 超时）；command 档 4 段变 5 段（总计 36 段 = 31 TAP + 5 command），同步 `mutation.yml`、`EXPECTED_SEGMENTS` 与各消费方/文档。

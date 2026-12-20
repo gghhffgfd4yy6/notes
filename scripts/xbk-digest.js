@@ -56,6 +56,8 @@ const TZ_OFFSET_MS = 8 * 3600 * 1000
 // 多条发送之间的间隔：WxPusher 同一 appToken 短时间内连发会被限流，默认 5 秒一条
 // （3 条消息约 10 秒发完）。可用 --send-interval 或 XBK_DIGEST_SEND_INTERVAL_MS 调整。
 const DEFAULT_SEND_INTERVAL_MS = 5000
+// DR1：发送成功后清理攒批队列遇到 batch.lock 被占用时的唯一一次重试间隔（拿不到就如实提示，不失败）。
+const BATCH_REMOVE_RETRY_MS = 200
 
 function byteLength (s) {
   return Buffer.byteLength(String(s), 'utf8')
@@ -1217,6 +1219,51 @@ function previewLines (items, limit = 3) {
 }
 
 // ---------------- 主流程 ----------------
+// DR1：汇总发送成功后，把这次确实发出去的条目从攒批队列里释放掉——否则攒批稍后会把同一批
+// 再聚合推一遍（实测 18:29 发过「最近 20 条」，18:30 整点释放又推 11 条，至少 8 条重复）。
+// 只走 xbk-batch 自己的运行时（createRuntime().removeKeys：同一把 batch.lock + 同一份
+// readState/writeState 规范化口径），绝不直接读写 batch.state.json。队列目录与攒批同口径
+// （XBK_BATCH_DIR > XBK_CACHE_DIR 绝对路径 > 仓库默认）；没有队列文件时直接跳过（不建目录/锁）。
+// 清理失败（损坏/过大/锁被占用/任何异常）不影响汇总发送结果：只告警，退出码仍 0。
+async function releaseBatchQueue (env, keys, { sleep, human, warn }) {
+  const wanted = (Array.isArray(keys) ? keys : [])
+    .filter((key) => key !== undefined && key !== null && String(key) !== '')
+    .map((key) => String(key))
+  if (wanted.length === 0) return { removed: 0, pending: null }
+  let runtime
+  try {
+    // 延迟加载：xbk-batch 在模块顶部 require 了本文件，顶层互相 require 会形成加载环。
+    const Batch = require('./xbk-batch')
+    runtime = Batch.createRuntime({ env, log: (line) => human(line) })
+  } catch (err) {
+    warn(`攒批队列未清理（无法加载 xbk-batch）：${(err && err.message) || err}`)
+    return { removed: 0, pending: null }
+  }
+  if (!fs.existsSync(runtime.statePath)) return { removed: 0, pending: null }
+  let res
+  try {
+    res = runtime.removeKeys(wanted)
+    if (res && res.busy) {
+      await sleep(BATCH_REMOVE_RETRY_MS)
+      res = runtime.removeKeys(wanted)
+    }
+  } catch (err) {
+    warn(`攒批队列未清理（${(err && err.message) || err}）：已发出的条目可能稍后随攒批再推一次`)
+    return { removed: 0, pending: null }
+  }
+  if (res && res.ok === false) {
+    if (res.busy) {
+      warn('攒批队列正被另一处占用（batch.lock）：本次未清理队列，已发出的条目可能稍后随攒批再推一次')
+    } else if (res.fatal) {
+      warn('攒批状态文件过大/无法安全读取：本次未清理队列，已发出的条目可能稍后随攒批再推一次')
+    } else {
+      warn(`攒批队列未清理（${(res.lock && res.lock.reason) || '状态文件不可写'}）：已发出的条目可能稍后随攒批再推一次`)
+    }
+    return { removed: 0, pending: null }
+  }
+  return { removed: Number(res && res.removed) || 0, pending: res && res.pending }
+}
+
 function resolveSendInterval (parsed, env, deps) {
   if (deps.sendIntervalMs !== undefined && deps.sendIntervalMs !== null) {
     return Math.max(0, Number(deps.sendIntervalMs) || 0)
@@ -1424,6 +1471,18 @@ async function run (opts, deps = {}) {
       if (sent.failures.length) human(`   部分通道失败：${sent.failures.join('; ').slice(0, 200)}`)
     }
   }
+  // 只移除「确实渲染进已成功发出的分条」的条目：按规范化条目的 id（缺 id 回退 key）精确匹配
+  // 攒批条目 key（xbk-batch 的 toEntry 用 String(digest.key || digest.id)）。
+  const sentIndexes = new Set(report.sentChunks.map((sent) => sent.index))
+  const sentKeys = []
+  for (const chunk of packed.chunks) {
+    if (!sentIndexes.has(chunk.index)) continue
+    for (const item of chunk.items) {
+      const key = item && item.id !== undefined && item.id !== null && item.id !== '' ? item.id : (item && item.key)
+      if (key !== undefined && key !== null && String(key) !== '') sentKeys.push(String(key))
+    }
+  }
+  await releaseBatchQueue(env, sentKeys, { sleep, human, warn })
   return { exitCode: 0, report }
 }
 
