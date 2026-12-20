@@ -1903,7 +1903,7 @@ checkAsync('DR1-4 攒批锁被占用（busy）：digest 仍 exit 0 且如实提�
       warn: (l) => warns.push(l),
       sleep: async () => {
         slept += 1
-        if (fs.existsSync(q.lockPath)) fs.unlinkSync(q.lockPath)
+        fs.rmSync(q.lockPath, { force: true })
       }
     })
     assert.strictEqual(res.exitCode, 0)
@@ -1935,6 +1935,57 @@ checkAsync('DR1-4 攒批锁被占用（busy）：digest 仍 exit 0 且如实提�
     assert.ok(warns.some((l) => /占用/.test(l) && /未清理/.test(l)), `busy 必须如实提示：${warns.join(' | ')}`)
   } finally {
     fs.rmSync(q2.dir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-5 状态文件过大（fatal）：digest 照常发送成功（exit 0），不覆盖原文件，有告警', async () => {
+  const q = mkBatchQueue([1, 2])
+  try {
+    const big = 'x'.repeat(33 * 1024 * 1024)
+    fs.writeFileSync(q.statePath, big)
+    const warns = []
+    const res = await Digest.run({ argv: ['--last', '1', '--send'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: () => {},
+      warn: (l) => warns.push(l)
+    })
+    assert.strictEqual(res.exitCode, 0, '清理失败不得影响汇总发送结果')
+    assert.strictEqual(res.report.sent, true)
+    assert.strictEqual(fs.statSync(q.statePath).size, big.length, 'fatal 状态文件必须原样保留（不得被空状态覆盖）')
+    assert.ok(warns.some((l) => /过大/.test(l) && /未清理/.test(l)), `fatal 必须如实告警：${warns.join(' | ')}`)
+    assert.ok(!fs.existsSync(q.lockPath), '失败路径不得残留攒批锁')
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
+  }
+})
+
+checkAsync('DR1-6 --json 下队列命中并清理：清理提示只写 stderr，stdout 仍是可解析 JSON', async () => {
+  const q = mkBatchQueue([1, 2])
+  try {
+    const out = []
+    const err = []
+    const res = await Digest.run({ argv: ['--last', '1', '--send', '--json'] }, {
+      env: { XBK_BATCH_DIR: q.dir },
+      now: NOW_AFTER_MIDNIGHT,
+      client: fakeClient([mkItem({ id: 1 })]),
+      send: async () => ({ successfulChannels: ['wxpusher'], failures: [] }),
+      log: (l) => out.push(l),
+      errLog: (l) => err.push(l),
+      warn: (l) => err.push(l)
+    })
+    assert.strictEqual(res.exitCode, 0)
+    assert.strictEqual(out.length, 1, `stdout 必须只有一行 JSON：${out.join('\n')}`)
+    const parsed = JSON.parse(out[0])
+    assert.strictEqual(parsed.sent, true)
+    assert.deepStrictEqual(readBatchState(q).items.map((e) => e.key), ['2'], '命中条目照常清理')
+    const errText = err.join('\n')
+    assert.ok(errText.includes('🧹 汇总已发送'), `清理提示必须写 stderr：${errText}`)
+    assert.ok(!out.join('').includes('🧹'), 'stdout 不得混入清理提示')
+  } finally {
+    fs.rmSync(q.dir, { recursive: true, force: true })
   }
 })
 

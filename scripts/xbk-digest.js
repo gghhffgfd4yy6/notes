@@ -1239,7 +1239,7 @@ async function releaseBatchQueue (env, keys, { sleep, human, warn }) {
     warn(`攒批队列未清理（无法加载 xbk-batch）：${(err && err.message) || err}`)
     return { removed: 0, pending: null }
   }
-  if (!fs.existsSync(runtime.statePath)) return { removed: 0, pending: null }
+  if (!fs.existsSync(runtime.statePath)) return { removed: 0, pending: null } // nosemgrep（攒批状态文件路径=runtime.statePath，由 XBK_BATCH_DIR/XBK_CACHE_DIR 或仓内默认目录派生，仅存在性检查不读写）
   let res
   try {
     res = runtime.removeKeys(wanted)
