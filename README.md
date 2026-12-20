@@ -169,7 +169,7 @@ XBK_INTERVAL_MS=30000 node qinglong/xbk_push.js
 
 ```js
 filter: {
-  pingbifenlei: '美妆',       // 过滤分类（多个分类写 美妆|数码，或一行一个）
+  pingbifenlei: '大类:食品饮料', // 过滤分类：旧三段串如 食品|数码；新大类/细类另起一行写 大类:食品饮料 或 细类:乳品乳饮，一行一条
   pingbibiaoti: '京东|拼多多', // 过滤标题（同样支持一行一个，多行取并集）
   pingbilouzhu: '广告号',     // 过滤发布人
   pingbitime: '5'             // 时间范围

@@ -3216,7 +3216,7 @@ function windowMessages (items, { days, fromKey, toKey }) {
 }
 
 // 分类计数（v3.307）：时间窗筛选后分类下拉的计数必须跟随窗口，否则「今天」里会显示
-// 全量 83 个分类的条数，看起来像筛选没生效。无窗口时仍用 readMessages 的预聚合结果。
+// 全量分类的条数，看起来像筛选没生效。无窗口时仍用 readMessages 的预聚合结果。
 function messageCategoriesOf (items) {
   const counts = new Map()
   for (const m of items) {
