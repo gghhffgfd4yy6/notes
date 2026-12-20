@@ -2382,7 +2382,7 @@ check('render 大数量截断：Top10 文件 + Top15 变异类型 + 30+ 存活�
   })
 
   // ===== 本段生效 timeoutMS + Timeout 两类（console 段 60s）====================================
-  // 背景：console 段（当前 12 段，段数由 EXPECTED_SEGMENTS 推导）在 mutation.yml 矩阵里带
+  // 背景：console 段（当前 13 段，段数由 EXPECTED_SEGMENTS 推导）在 mutation.yml 矩阵里带
   // `timeout_ms: 60000`，由「变异测试」step 经 CLI
   // `--timeoutMS` 覆盖配置（缓存 key 不含该值 ⇒ 不需要一次性全量重跑）。日报必须同时展示：
   //   ① 该段**生效**的等待上限（缺省 300000）；② Timeout 的成因两类（真挂死 / 上限触发）——

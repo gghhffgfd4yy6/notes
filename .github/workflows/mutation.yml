@@ -196,7 +196,7 @@ jobs:
     # 下方 if: always() 的步骤仍有窗口（见该 step 的 timeout-minutes: 330）。
     # 依据（gh api …/jobs 实测单段 started→completed 的最大值，非排队时间；**现矩阵 36 段**，run 40515518642）：
     #   拆分前全矩阵最慢是 command 档单段 qinglong-push 的「变异测试」单步 **150.9min**（该段现已按行段拆为
-    #   part1/part2，单段变异体减半），次高 check-deps 102.9min、
+    #   part1/part2：用 @stryker-mutator/instrumenter 复算 467 / 342 个变异体，按 215s/变异体、C=8 估 ≈209 / 153min），次高 check-deps 102.9min、
     #   v3-entry 82.6min、storage 78.1min ⇒ step 级 330 对最慢段仍有 2.2x 余量，不会新增误杀；
     #   而某步真挂死时，job 级 360（平台硬上限）仍是唯一的上界。
     # ⚠️ 别把「某次实测数字」当预算的唯一依据：拆分前同一段 qinglong-push 在 **1.7–150.9min** 间摆动（增量复用
@@ -215,7 +215,7 @@ jobs:
         include:
           # runner 档位（PR-1）：每个条目用 `config` 指定 stryker 配置文件，**31 段走 TAP 档（`scripts/console.js` 拆 13 段、含 `filter-store` 与 v3.550 的 `batch-pure`；PR-1 时 15 段）**
           # （stryker.tap.config.js，coverageAnalysis: perTest），**5 段留在 command 档**
-          # （stryker.config.js：v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps；`qinglong/xbk_push.js` 按 1-329 / 330-658 行拆两段）。矩阵因此是**逐段可选 runner**，
+          # （stryker.config.js：v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps；`qinglong/xbk_push.js` 按 1-316 / 317-658 行拆两段）。矩阵因此是**逐段可选 runner**，
           # 而不是「CI 一刀切换 runner」——留下的每一段都有实测根因，不是「懒得改」：
           #
           # ① storage：TAP 档下「变异体导致被测进程崩溃」被记成 RuntimeError 而非 Killed（语义损失）
@@ -336,15 +336,18 @@ jobs:
             mutate: "xbk_loop.js"
             config: "stryker.tap.config.js"
           # qinglong/xbk_push.js 658 行：单段 809 变异体 × 全量套件 215s ÷ 8 并发 ≈ 362min，超过
-          # step 330min 上限（失败后不保存增量 ⇒ 每轮从零重算、永久超时）。按行段等宽拆 2 段
-          # （329 + 329 行），沿用 sendnotify-part1/2 的命名与行段语法，两份都走 command 档。
+          # step 330min 上限（失败后不保存增量 ⇒ 每轮从零重算、永久超时）。按 AST 节点完整边界拆 2 段
+          # （1-316 / 317-658；用 @stryker-mutator/instrumenter 复算 467 + 342 = 809，无遗漏）。
+          # 边界不能切在 refreshConnections 函数体（318-343 行）内部：Stryker 要求 AST 节点完整落在
+          # 行段内，切在 329/330 会让该函数体的 BlockStatement 变异体在两段都被丢弃（只覆盖 808/809）。
+          # 沿用 sendnotify-part1/2 的命名与行段语法，两份都走 command 档。
           - name: qinglong-push-part1
             src: "qinglong/xbk_push.js"
-            mutate: "qinglong/xbk_push.js:1-329"
+            mutate: "qinglong/xbk_push.js:1-316"
             config: "stryker.config.js"
           - name: qinglong-push-part2
             src: "qinglong/xbk_push.js"
-            mutate: "qinglong/xbk_push.js:330-658"
+            mutate: "qinglong/xbk_push.js:317-658"
             config: "stryker.config.js"
           - name: check-deps
             src: "scripts/check-deps.js"
@@ -666,7 +669,7 @@ jobs:
       # 后续所有步骤一起杀掉（详见 job 级 timeout-minutes 注释），step 级超时只杀这一步、job 继续跑 ⇒
       # 下方 if: always() 的「守卫 / 剥离 / 上传 / 清理」仍有窗口。330 高于**现矩阵**实测最大段耗时
       # （拆分前 command 档单段 qinglong-push 的「变异测试」单步 **150.9min**，run 40515518642，2026-10-27；
-      # 该段现已按行段拆为 part1/part2，单段变异体减半；次高
+      # 该段现已按行段拆为 part1/part2（467 / 342 个变异体，按 215s/变异体、C=8 估 ≈209 / 153min）；次高
       # check-deps 102.9min、v3-entry 82.6min、storage 78.1min）⇒ 余量 2.2x，正常段落不会被误杀；
       # 该段耗时随增量复用命中率在 **1.7–150.9min** 间摆动（同日 run 40504645205 仅 1.7min），故 330 按
       # 最坏一次留余量、不随单点实测定。旧注释引用的 90.1min（19 段口径 run 35827096127）与 215.2min
@@ -714,7 +717,7 @@ jobs:
       #   为什么走 CLI 而不是改配置文件：stryker core 的 config-reader 是 deepMerge(options, cliOptions)
       #   ⇒ CLI 覆盖配置文件；而「恢复增量缓存」的 key 只 hash 配置文件（stryker.config.js /
       #   stryker.tap.config.js / scripts/tap-shim.js）⇒ 走 CLI**不进缓存身份**、不需要一次性全量重跑。
-      #   目前只有 console-part1..9 设了 `timeout_ms: 60000`：单个变异体的等待上限 =
+      #   目前只有 console-part1..13 设了 `timeout_ms: 60000`：单个变异体的等待上限 =
       #   netTimeMs × timeoutFactor + timeoutMS + overhead ⇒ 实测 test_console.js 全量 ≈21s，
       #   60s 给出的上限 ≈ 1.5×21 + 60 = 91s（原 300000ms 时 ≈331s，313 个超时累计吃掉了 235min）。
       #   判据不变：Timeout 仍计入 detected（日报口径 (killed+timeout)/total 一字不改），
