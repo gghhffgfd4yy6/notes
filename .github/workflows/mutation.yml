@@ -1,24 +1,24 @@
 name: Mutation
 
 # 变异测试：全量生产代码覆盖。
-# runner（PR-1 起）：CI 走 **TAP 档** stryker.tap.config.js（29 段；`scripts/console.js` 拆 13 段、含 `filter-store` 与 `batch-pure`，PR-1 时 15 段，矩阵共 34 段；v3-entry / storage / qinglong-push / check-deps 四段走 command 档）（testRunner: tap + coverageAnalysis: perTest，
+# runner（PR-1 起）：CI 走 **TAP 档** stryker.tap.config.js（31 段；`scripts/console.js` 拆 13 段、含 `filter-store` 与 `batch-pure`，PR-1 时 15 段，矩阵共 36 段；v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps 五段走 command 档）（testRunner: tap + coverageAnalysis: perTest，
 #   报告仍落 stryker 默认路径 reports/mutation/）；本地 `npm run test:mutation` 仍走 command 档
 #   stryker.config.js——两档测试集由 tap 配置的加载期断言强制对齐（不一致即配置加载失败）。
 # 长文件按官方行范围语法（file:start-end）拆分防超时：V3 目前 1 段全覆盖（行段以 matrix 的
 # mutate 值为准，本注释不再复制具体数字——D2-N4：三处硬编码数字曾各写 1-442/1-511/1-520，全都与
-# 实际行数不一致），sendnotify 拆 2 段。改文件后同步重拆并跑 check-mutation-ranges。
+# 实际行数不一致），sendnotify 拆 2 段、qinglong/xbk_push.js 拆 2 段。改文件后同步重拆并跑 check-mutation-ranges。
 # ⚠️ v3.270 教训：行段硬编码曾静默漏测尾部新增代码（4495-4924 未变异）。
 # 修改大文件后必须同步重拆行段；AGENTS.md「大文件与变异行段」一节有具体步骤，改动前跑
 #   node scripts/check-mutation-ranges.js
 # 可校验行段是否覆盖文件全量（含文件增长检测）。
 # 增量模式：每 job 独立缓存（reports/inc-*.json），首次全量、之后只跑 diff 部分（本轮原样保留，
 #   见「恢复增量缓存」step 的注释）。
-# 免费 runner 单任务上限 6h——全 19 段 TAP 基线（spike/tap-baseline，run 35607440845）墙钟 ≈71min（瓶颈=utils：**段内 step** 70.25min（仓内报告 4215s；GH API 同口径 70.28min）、**job** 70.57min；⚠️ 该 run 整体为 failure——唯一失败 job `storage` 按设计触发 fail-closed 守卫、**非 timeout**，勿读成「19 段 TAP 全绿」）；16 TAP + 3 command 矩阵实测墙钟 86.0min（run 35646992130，head ca63e71，瓶颈=command 档 qinglong-push 85.3min）；v3-entry 回退后的 15 TAP + 4 command 矩阵实测墙钟 **90.8min**（run 35827096127，head 01c0ef89，即本次变更的合并后首跑；瓶颈=command 档 qinglong-push **90.1min**），余量充足。矩阵现为 34 段（30 TAP + 4 command；`scripts/console.js` 拆 13 段，含 v3.550 新增 `batch-pure`），下列 19 段墙钟为拆分前实测，只作量级参考。
+# 免费 runner 单任务上限 6h——全 19 段 TAP 基线（spike/tap-baseline，run 35607440845）墙钟 ≈71min（瓶颈=utils：**段内 step** 70.25min（仓内报告 4215s；GH API 同口径 70.28min）、**job** 70.57min；⚠️ 该 run 整体为 failure——唯一失败 job `storage` 按设计触发 fail-closed 守卫、**非 timeout**，勿读成「19 段 TAP 全绿」）；16 TAP + 3 command 矩阵实测墙钟 86.0min（run 35646992130，head ca63e71，瓶颈=command 档 qinglong-push 85.3min）；v3-entry 回退后的 15 TAP + 4 command 矩阵实测墙钟 **90.8min**（run 35827096127，head 01c0ef89，即本次变更的合并后首跑；瓶颈=command 档 qinglong-push **90.1min**），余量充足。矩阵现为 36 段（31 TAP + 5 command；`scripts/console.js` 拆 13 段，含 v3.550 新增 `batch-pure`；`qinglong/xbk_push.js` 按行段拆 `qinglong-push-part1/part2` 两段），下列 19 段墙钟为拆分前实测，只作量级参考。
 #   （旧 command 档在 --concurrency 8 下 app/utils/message-store 真全量仍需 ~7h/~6.5h/~4.5h，必撞 step 330min；
 #    这正是 CI 切 TAP 的原因，数据见 .local/tap-baseline-REPORT.md。）
 # 触发方式：**仅 main 分支**上 workflow 文件变更 push、手动（Actions → Mutation → Run workflow）和每日自动。
 # 明确不接 pull_request：PR 分支照常跑 test.yml 的**完整门禁**（单元/控制台套件 + 静态校验，数分钟），
-# 但变异本体只随 main 与定时任务跑——PR 上多跑一轮 32 段既拖慢评审也白烧 runner。
+# 但变异本体只随 main 与定时任务跑——PR 上多跑一轮 36 段既拖慢评审也白烧 runner。
 # 主任务避开 UTC 整点：北京时间 00:17 = UTC 16:17；北京时间 12:17 仅在当天无成功或进行中主任务时补跑。
 on:
   push:
@@ -194,11 +194,12 @@ jobs:
     # validateSegments 会因缺段硬失败（把一次超时放大成整份日报发不出来）。
     # 正确做法是把时限压在**变异测试那一步**上：step 级超时只杀那一步、job 继续跑，
     # 下方 if: always() 的步骤仍有窗口（见该 step 的 timeout-minutes: 330）。
-    # 依据（gh api …/jobs 实测单段 started→completed 的最大值，非排队时间；**现矩阵 32 段**，run 40515518642）：
-    #   全矩阵最慢是 command 档 qinglong-push 的「变异测试」单步 **150.9min**，次高 check-deps 102.9min、
+    # 依据（gh api …/jobs 实测单段 started→completed 的最大值，非排队时间；**现矩阵 36 段**，run 40515518642）：
+    #   拆分前全矩阵最慢是 command 档单段 qinglong-push 的「变异测试」单步 **150.9min**（该段现已按行段拆为
+    #   part1/part2：用 @stryker-mutator/instrumenter 复算 467 / 342 个变异体，按 215s/变异体、C=8 估 ≈209 / 153min），次高 check-deps 102.9min、
     #   v3-entry 82.6min、storage 78.1min ⇒ step 级 330 对最慢段仍有 2.2x 余量，不会新增误杀；
     #   而某步真挂死时，job 级 360（平台硬上限）仍是唯一的上界。
-    # ⚠️ 别把「某次实测数字」当预算的唯一依据：同一段 qinglong-push 在 **1.7–150.9min** 间摆动（增量复用
+    # ⚠️ 别把「某次实测数字」当预算的唯一依据：拆分前同一段 qinglong-push 在 **1.7–150.9min** 间摆动（增量复用
     #   几乎全命中时同日 run 40504645205 只跑 1.7min）⇒ 预算按**最坏一次**定，单点实测只能证「不会误杀」，
     #   不能证「一定够快」。拆分前的 19 段 / C=2 口径（215.2min / 205.1min 等）已作废，不再引用。
     timeout-minutes: 360
@@ -212,9 +213,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # runner 档位（PR-1）：每个条目用 `config` 指定 stryker 配置文件，**30 段走 TAP 档（`scripts/console.js` 拆 13 段、含 `filter-store` 与 v3.550 的 `batch-pure`；PR-1 时 15 段）**
-          # （stryker.tap.config.js，coverageAnalysis: perTest），**4 段留在 command 档**
-          # （stryker.config.js：v3-entry / storage / qinglong-push / check-deps）。矩阵因此是**逐段可选 runner**，
+          # runner 档位（PR-1）：每个条目用 `config` 指定 stryker 配置文件，**31 段走 TAP 档（`scripts/console.js` 拆 13 段、含 `filter-store` 与 v3.550 的 `batch-pure`；PR-1 时 15 段）**
+          # （stryker.tap.config.js，coverageAnalysis: perTest），**5 段留在 command 档**
+          # （stryker.config.js：v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps；`qinglong/xbk_push.js` 按 1-316 / 317-658 行拆两段）。矩阵因此是**逐段可选 runner**，
           # 而不是「CI 一刀切换 runner」——留下的每一段都有实测根因，不是「懒得改」：
           #
           # ① storage：TAP 档下「变异体导致被测进程崩溃」被记成 RuntimeError 而非 Killed（语义损失）
@@ -228,11 +229,11 @@ jobs:
           #   真击杀变成 Survived，属于篡改判据。fail-closed 守卫（RuntimeError > 0 ⇒ exit 1）不放松、
           #   红色不隐藏；storage 段在 command 档下本身不产生 RuntimeError，故守卫对它照常绿。
           #   代价如实登记：storage 段仍走 command 档的整批套件（285 个变异体，`coverageAnalysis:'off'`，
-          #   未覆盖变异体计入 Survived 而非 NoCoverage）⇒ **它的 score 与其余 25 段不同口径，跨段比较
+          #   未覆盖变异体计入 Survived 而非 NoCoverage）⇒ **它的 score 与其余 31 段不同口径，跨段比较
           #   分数时必须排除该段**。证据：.local/tap-baseline-REPORT.md §3、.local/storage-tap-RE-findings.md。
           #
-          # ② qinglong-push / check-deps：这两段存在**不产生覆盖的检出路径**，perTest 覆盖图看不见它们 ⇒
-          #   TAP 档判 **NoCoverage 且根本不运行任何测试**，那部分击杀被静默丢失（本 PR 评审 · qodo Medium）：
+          # ② qinglong-push-part1 / qinglong-push-part2 / check-deps：这些段存在**不产生覆盖的检出路径**，perTest 覆盖图看不见它们 ⇒
+          #   TAP 档判 **NoCoverage 且根本不运行任何测试**，那部分击杀被静默丢失（本 PR 评审 · qodo Medium；qinglong 两段由同一文件按行段拆出，根因相同）：
           #   (a) **子进程执行**：`test_qinglong_utils.js` 用 spawnSync 跑 `qinglong/xbk_push.js --status`、
           #       `test_check_deps.js` 用 spawnSync 跑复制进临时目录的 `scripts/check-deps.js`；而 tap-runner
           #       的覆盖 hook 只预加载在**被 tap-runner spawn 的那个测试进程**里，测试自己再 spawn 的子进程
@@ -241,7 +242,7 @@ jobs:
           #       `indexOf` 断言「`runDryRunOnce(app)` 存在且其后 return 早于 `runResident(`」（该文件注释里
           #       写明了为何只能用文本断言：插桩会改写字符串字面量、也插不进固定字符距离）。读文本**不产生
           #       行覆盖**，但 command 档会为每个变异体跑整套件 ⇒ 这类断言能杀掉大量变异体。
-          #   TAP 基线实测 NC：qinglong-push 274/561、check-deps 15/445；check-deps 的 command 对照里
+          #   TAP 基线实测 NC（拆分前单段口径）：qinglong-push 274/561、check-deps 15/445；check-deps 的 command 对照里
           #   **3 个**（本可被击杀的）变异体落到 NoCoverage，qinglong-push 的 command 对照 artifact 本身是
           #   100% 复用（陈旧、可能早于 #158 的假 Killed 修复）⇒ 其丢失量**无法干净量化**，故取保守路线。
           #   （已审计同类模式：`test_filter.js` 读 `xbk_function_v3.js` 只断言**注释里的版本头**（注释不参与
@@ -259,7 +260,7 @@ jobs:
           #   command 档 qinglong-push，但它自身由 85.3min 升到 **90.1min**（+5.6%）——与该 job 的变异体集合
           #   无关：**该 job 的 mutate 目标源文件未变**（`git diff --stat ca63e71 01c0ef8 -- qinglong/ xbk_function_v3.js` 为空）；但该区间另有 **14 个文件**变化，含 `package.json` 与 `stryker.tap.config.js`——后者**在缓存配置指纹里**，故不能把成因归给单一文件，**仍未归因**
           #   （runner 波动 vs 矩阵变化）。仍远低于 step 330min 与平台 6h/job。
-          # 代价如实登记：这 4 段仍走 command 档的整批套件 ⇒ **它们的 score 与其余 25 段不同口径**，
+          # 代价如实登记：这 5 段仍走 command 档的整批套件 ⇒ **它们的 score 与其余 31 段不同口径**，
           #   跨段比较分数时必须排除。
           # V3 入口及拆分模块
           - name: v3-entry
@@ -334,9 +335,19 @@ jobs:
             src: "xbk_loop.js"
             mutate: "xbk_loop.js"
             config: "stryker.tap.config.js"
-          - name: qinglong-push
+          # qinglong/xbk_push.js 658 行：单段 809 变异体 × 全量套件 215s ÷ 8 并发 ≈ 362min，超过
+          # step 330min 上限（失败后不保存增量 ⇒ 每轮从零重算、永久超时）。按 AST 节点完整边界拆 2 段
+          # （1-316 / 317-658；用 @stryker-mutator/instrumenter 复算 467 + 342 = 809，无遗漏）。
+          # 边界不能切在 refreshConnections 函数体（318-343 行）内部：Stryker 要求 AST 节点完整落在
+          # 行段内，切在 329/330 会让该函数体的 BlockStatement 变异体在两段都被丢弃（只覆盖 808/809）。
+          # 沿用 sendnotify-part1/2 的命名与行段语法，两份都走 command 档。
+          - name: qinglong-push-part1
             src: "qinglong/xbk_push.js"
-            mutate: "qinglong/xbk_push.js"
+            mutate: "qinglong/xbk_push.js:1-316"
+            config: "stryker.config.js"
+          - name: qinglong-push-part2
+            src: "qinglong/xbk_push.js"
+            mutate: "qinglong/xbk_push.js:317-658"
             config: "stryker.config.js"
           - name: check-deps
             src: "scripts/check-deps.js"
@@ -499,7 +510,7 @@ jobs:
           # 覆盖范围的边界（如实登记，勿据此改身份）：本不变式**只**覆盖缓存身份里出现的那些段。**测试侧**文件
           #   （`test_suites.js` / `run_unit_tests.js` / `scripts/mutation-child.js` / `test_*.js`）**有意不入身份**
           #   （PR #158 的取舍：测试文件变化频繁，进兜底会让它几乎永不命中，且拦不住真根因——假 Killed 来自共享
-          #   缓存的并发串扰，发生在变异体运行期、基线全程是绿的）；故**只改它们时不换身份**，4 段 command 档
+          #   缓存的并发串扰，发生在变异体运行期、基线全程是绿的）；故**只改它们时不换身份**，5 段 command 档
           #   （coverageAnalysis:'off'，拿不到覆盖信息时 incremental-differ 无条件复用）**仍会复用旧结果**。
           #   这是**已登记的有意取舍**，不在本不变式的覆盖范围内；本次不因此改动任何身份（动身份会让 19 段再全量一次）。
           # 本次修掉的缺陷（实测坐实，非推测）：旧形态把 `package-lock.json` 放在 **src 段**、却**不在**兜底前缀里
@@ -523,7 +534,7 @@ jobs:
           #   （实测：http 段 6/133 复用、NC 由基线 13 降到 7）。把**配置指纹**同时放进 key 与兜底前缀后：
           #   同档配置内仍能跨 src 变更兜底复用（「保留进度」的初衷不变）。
           # 档位名 `matrix.config` 必须**也**进 key 与兜底（本 PR 评审 · A1·D2）：两份配置文件的 hashFiles 对
-          #   34 段是**同一个常量**（`scripts/console.js` 拆 13 段后；拆分前实测 19 条 key 里 cfg 取值只有 1 个），档位只由各段自己的 `config:` 字段
+          #   36 段是**同一个常量**（`scripts/console.js` 拆 13 段后；拆分前实测 19 条 key 里 cfg 取值只有 1 个），档位只由各段自己的 `config:` 字段
           #   体现；若只放配置文件指纹，某段只改 `config:` 而**不动配置文件**时 key 与兜底前缀**逐字节不变**
           #   ⇒ 该段仍会命中/恢复旧档 inc（core 对 inc 零校验），跨档继承从主 key 与兜底两条路径一起复活。
           #   故 key 与兜底都带档位名 ⇒ `config:` 一变，缓存身份必然变（**跨档不再互相继承**，同时保留
@@ -587,7 +598,7 @@ jobs:
           #   * matrix.src 是真实文件名，可直接作 hashFiles 参数；而 mutate 里的范围字面量（如
           #     "xbk_function_v3.js:1-442"）**不能**作 hashFiles 参数——按字面量找不到文件会返回空指纹，
           #     导致 range 段的缓存永不过期，故源指纹一直是 matrix.src 单列。
-          #   * **command 档**（当前为 v3-entry / storage / qinglong-push / check-deps 四段）的 coverageAnalysis:'off' 下 incremental-differ 拿不到
+          #   * **command 档**（当前为 v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps 五段）的 coverageAnalysis:'off' 下 incremental-differ 拿不到
           #     覆盖信息时**无条件复用**全部旧结果（killed/survived 原样照搬），这正是「复用」的语义——
           #     也是上面那条代价的来源。TAP 档是 perTest、有覆盖信息，不走这条分支（`perTest` × `incremental` 的
           #     交互**已在 CI 实测**：`d34cf5b`（run 35639202819，源与测试均未变、命中 TAP 档 inc）`133/133`、
@@ -657,7 +668,8 @@ jobs:
       # 为什么时限加在**这一步**而不是靠 job 级的「留 10 分钟」（PR #156 返工）：job 级超时会把同一 job
       # 后续所有步骤一起杀掉（详见 job 级 timeout-minutes 注释），step 级超时只杀这一步、job 继续跑 ⇒
       # 下方 if: always() 的「守卫 / 剥离 / 上传 / 清理」仍有窗口。330 高于**现矩阵**实测最大段耗时
-      # （command 档 qinglong-push 的「变异测试」单步 **150.9min**，run 40515518642，2026-10-27；次高
+      # （拆分前 command 档单段 qinglong-push 的「变异测试」单步 **150.9min**，run 40515518642，2026-10-27；
+      # 该段现已按行段拆为 part1/part2（467 / 342 个变异体，按 215s/变异体、C=8 估 ≈209 / 153min）；次高
       # check-deps 102.9min、v3-entry 82.6min、storage 78.1min）⇒ 余量 2.2x，正常段落不会被误杀；
       # 该段耗时随增量复用命中率在 **1.7–150.9min** 间摆动（同日 run 40504645205 仅 1.7min），故 330 按
       # 最坏一次留余量、不随单点实测定。旧注释引用的 90.1min（19 段口径 run 35827096127）与 215.2min
@@ -671,7 +683,7 @@ jobs:
       #   复用状态」step 读这个文件并落盘 reuse.json，随 artifact 到达汇总 job，日报据此逐段标注
       #   「本轮全量 / 复用 N/M」。info 级**没有**逐变异体日志 ⇒ stryker.log 是 KB 级（实测 25 分钟段 3.9KB），
       #   不构成 artifact/缓存体积问题；`/stryker.log` 也在 stryker 的 always-ignorePatterns 里，不进沙箱。
-      # 配置文件逐段选择：matrix.config = stryker.tap.config.js（25 段）或 stryker.config.js（v3-entry / storage / qinglong-push / check-deps 四段）。
+      # 配置文件逐段选择：matrix.config = stryker.tap.config.js（31 段）或 stryker.config.js（v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps 五段）。
       # Stryker 10 的 configFile 是**位置参数**（没有 --configFile 选项），故它写在 npx stryker run 之后。
       - name: 变异测试（${{ matrix.name }}）
         timeout-minutes: 330
@@ -705,7 +717,7 @@ jobs:
       #   为什么走 CLI 而不是改配置文件：stryker core 的 config-reader 是 deepMerge(options, cliOptions)
       #   ⇒ CLI 覆盖配置文件；而「恢复增量缓存」的 key 只 hash 配置文件（stryker.config.js /
       #   stryker.tap.config.js / scripts/tap-shim.js）⇒ 走 CLI**不进缓存身份**、不需要一次性全量重跑。
-      #   目前只有 console-part1..9 设了 `timeout_ms: 60000`：单个变异体的等待上限 =
+      #   目前只有 console-part1..13 设了 `timeout_ms: 60000`：单个变异体的等待上限 =
       #   netTimeMs × timeoutFactor + timeoutMS + overhead ⇒ 实测 test_console.js 全量 ≈21s，
       #   60s 给出的上限 ≈ 1.5×21 + 60 = 91s（原 300000ms 时 ≈331s，313 个超时累计吃掉了 235min）。
       #   判据不变：Timeout 仍计入 detected（日报口径 (killed+timeout)/total 一字不改），
@@ -749,7 +761,7 @@ jobs:
       #   ② 基线 run 该段的 reuse.json 必须 mode=full —— 增量/复用跑出来的 killed 只是上一轮结果的搬运，
       #      与「本轮测试变弱」不可区分（这正是判据 ⑤ 默认关闭的原因）；
       #   ③ artifact 里必须有 mutation.json（缺报告就没有 killed 可数）。
-      # 只拉**本段**的 artifact（--pattern mutation-report-<段>）：32 段全拉约 2GB，而每条腿只需要自己那一段；
+      # 只拉**本段**的 artifact（--pattern mutation-report-<段>）：36 段全拉约 2GB，而每条腿只需要自己那一段；
       #   基线因此只含本段，守卫「本段不在 killed 基线 ⇒ 红」的判据（test_mutation_json.js 判据 f）不受影响。
       # 落盘位置选 $RUNNER_TEMP 而不是 reports/：reports/ 是本 job 的缓存 path，写进去会让这条腿把几十 MB
       #   基线 artifact 存进 stryker-* 缓存（纯浪费配额），且它不属于任何报告产物。

@@ -160,7 +160,7 @@ const assertCacheConfigIdentity = (ymlText) => {
     '`run_mutation.js` 是**本地**运行器：CI 的变异任务走 stryker（`scripts/mutation-child.js` → ' +
     '`run_unit_tests.js`），**不经 run_mutation.js**（见 run_unit_tests.js 顶部说明），故它不进入 CI 缓存身份；' +
     'matrix.src 是唯一源指纹、只进主 key 不进兜底；测试侧文件（test_suites.js / run_unit_tests.js / scripts/mutation-child.js / ' +
-    'test_*.js）则**有意不入任何身份段**（PR #158 的取舍）⇒ 只改它们时缓存身份逐字节不变、command 档 4 段' +
+    'test_*.js）则**有意不入任何身份段**（PR #158 的取舍）⇒ 只改它们时缓存身份逐字节不变、command 档 5 段' +
     '仍会复用旧结果（当前为 `thresholds.break = null`，无分数门禁；复用状态另有日报可视化兜住）')
 }
 assertCacheConfigIdentity(mutationYml)
@@ -2751,7 +2751,7 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
     assert.ok(cfg && typeof cfg === 'object', 'stryker.tap.config.js 必须导出配置对象')
     assert.strictEqual(cfg.testRunner, 'tap',
       'stryker.tap.config.js 的 testRunner 必须是 \'tap\'：退回 command runner 后 perTest 不可用、' +
-      '每个变异体都要跑整套件（实测 34-37× 的提速与 CI 墙钟前提一起消失），而矩阵里 15 段的 config: 仍指向它')
+      '每个变异体都要跑整套件（实测 34-37× 的提速与 CI 墙钟前提一起消失），而矩阵里 31 段的 config: 仍指向它')
     assert.strictEqual(cfg.coverageAnalysis, 'perTest',
       'stryker.tap.config.js 的 coverageAnalysis 必须是 \'perTest\'：command runner 只支持 \'off\'，' +
       '静默退化成「每个变异体跑整套件」；这一项坏掉不会立刻红，只会让 CI 墙钟暴涨（晚些时候才炸）')
@@ -2800,23 +2800,24 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
       assert.ok(fs.existsSync(path.join(__dirname, e.config)),
         '矩阵「' + e.name + '」的 config 指向不存在的文件：' + e.config + '（job 会在 npx stryker run 时立刻失败）')
     }
-    // (3) 档位分布：**恰有这 4 段**用 command 档，其余全部 TAP 档。顺序按矩阵 include 的实际顺序取值
+    // (3) 档位分布：**恰有这 5 段**用 command 档，其余全部 TAP 档。顺序按矩阵 include 的实际顺序取值
     //     （v3-entry 是矩阵第一条），所以这里写死的是**矩阵顺序**而非任意集合顺序。
     //     为什么锁分布而不是「至少有一段」：留下的每一段都有实测根因（见 mutation.yml 的 matrix 注释
     //     ①②③ 与 AGENTS.md）——① storage：TAP 档下「变异体导致被测进程崩溃」被记成 RuntimeError 而非
-    //     Killed（`fd = -1` 哨兵被 UnaryOperator 改成 `+1` ⇒ closeSync(1) 关掉 stdout）；② qinglong-push /
-    //     check-deps：变异目标只在子进程里执行、文本断言不产生覆盖 ⇒ perTest 归因不到 ⇒ NoCoverage 且不跑
-    //     任何测试；③ v3-entry：`test_utils_pure.js:449` 的 `execFileSync(node, ['-e', probe])` 同手法，
+    //     Killed（`fd = -1` 哨兵被 UnaryOperator 改成 `+1` ⇒ closeSync(1) 关掉 stdout）；② qinglong-push-part1 /
+    //     qinglong-push-part2 / check-deps：变异目标只在子进程里执行、文本断言不产生覆盖 ⇒ perTest 归因不到 ⇒ NoCoverage 且不跑
+    //     任何测试（`qinglong/xbk_push.js` 按行段拆两段，两段同一根因，都保留 command 档）；③ v3-entry：
+    //     `test_utils_pure.js:449` 的 `execFileSync(node, ['-e', probe])` 同手法，
     //     A5 逐变异体 replay 量化其 TAP 档丢 **19** 个击杀（旧 command 全量里全是 Killed）。把任一段挪回
     //     TAP 会静默丢检出，把别的段落到 command 档则那段重新变成「真全量跑不完 ⇒ 靠复用」的老问题。
     //     两个方向都要红；本断言与 mutation.yml 的 `readMatrixRunnerConfigs()` 消费方（日报档位标注）也一致。
     assert.deepStrictEqual(entries.filter(e => e.config === COMMAND_CONFIG).map(e => e.name),
-      ['v3-entry', 'storage', 'qinglong-push', 'check-deps'],
-      '必须**恰有** v3-entry / storage / qinglong-push / check-deps 这 4 段（按矩阵顺序）用 command 档 ' +
+      ['v3-entry', 'storage', 'qinglong-push-part1', 'qinglong-push-part2', 'check-deps'],
+      '必须**恰有** v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps 这 5 段（按矩阵顺序）用 command 档 ' +
       COMMAND_CONFIG + '：① v3-entry：`test_utils_pure.js` 的 `-e` 子进程 probe 使 perTest 归因不到 ⇒ TAP 档' +
       '静默丢 19 个击杀（A5 replay 量化）；② storage：TAP 档下变异体导致的进程崩溃被记成 RuntimeError 而非' +
-      'Killed；③ qinglong-push / check-deps：变异目标只在子进程里被执行，perTest 覆盖图看不见 ⇒ TAP 档判' +
-      'NoCoverage 且不运行任何测试，静默丢失检出能力。见 mutation.yml matrix 注释与 AGENTS.md；其余段必须' +
+      'Killed；③ qinglong-push-part1 / qinglong-push-part2 / check-deps：变异目标只在子进程里被执行，perTest 覆盖图看不见 ⇒ TAP 档判' +
+      'NoCoverage 且不运行任何测试，静默丢失检出能力（qinglong 两段由同一文件按行段拆出，根因相同）。见 mutation.yml matrix 注释与 AGENTS.md；其余段必须' +
       '走 TAP 档，否则回到「真全量跑不完 ⇒ 靠复用」的老问题')
     const unknown = [...new Set(entries.map(e => e.config))].filter(c => c !== TAP_CONFIG && c !== COMMAND_CONFIG)
     assert.deepStrictEqual(unknown, [],
@@ -2827,9 +2828,9 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
   // (4) **消费点**：真正决定跑哪一档的不是 matrix 的 `config:` 字段（那只是声明），而是「变异测试」step 里
   //     `npx stryker run <configFile>` 这一行——Stryker 10 的 configFile 是**位置参数**（无 --configFile 选项，
   //     见 mutation.yml 该 step 上方注释）。只锁声明不锁消费 ⇒ 把这一行写死成 stryker.tap.config.js 时，
-  //     4 段 command 档全部静默走 TAP（正是本 PR 明令禁止的形态：v3-entry 的 `-e` 子进程 probe、storage 的
+  //     5 段 command 档全部静默走 TAP（正是本 PR 明令禁止的形态：v3-entry 的 `-e` 子进程 probe、storage 的
   //     `fd = -1` 哨兵被改成 `+1` 后 closeSync(1) 关掉 stdout ⇒ 进程崩溃被 tap-runner 记 RuntimeError ⇒
-  //     该段被 fail-closed 守卫判常红；qinglong-push / check-deps 的变异目标只在子进程里执行、perTest 覆盖
+  //     该段被 fail-closed 守卫判常红；qinglong-push-part1 / qinglong-push-part2 / check-deps 的变异目标只在子进程里执行、perTest 覆盖
   //     图看不见 ⇒ NoCoverage 且**不运行任何测试**、静默丢检出），而当时整套门禁（含 3i 的矩阵声明断言）
   //     **全绿**。故在门禁里逐字锁定消费点，并配「写死配置 ⇒ 红」的靶向反例。
   const assertStrykerRunConsumption = (ymlText) => {
@@ -2842,12 +2843,12 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
     assert.match(rest, /^\$\{\{\s*matrix\.config\s*\}\}([ \t]|$)/,
       '变异测试 step 的 run 行必须逐字使用 matrix.config 作为 configFile 位置参数' +
       '（`npx stryker run $' + '{' + '{ matrix.config }} …`）：matrix 的 config: 字段只是**声明**，真正决定' +
-      '跑哪一档的是这一行；把它写死（如 stryker.tap.config.js）会让 v3-entry/storage/qinglong-push/check-deps 的逐段' +
-      'runner 静默失效——v3-entry/storage 被 fail-closed 守卫判常红、另两段 NoCoverage 且不跑任何测试（静默丢检出）')
+      '跑哪一档的是这一行；把它写死（如 stryker.tap.config.js）会让 v3-entry/storage/qinglong-push-part1/qinglong-push-part2/check-deps 的逐段' +
+      'runner 静默失效——v3-entry/storage 被 fail-closed 守卫判常红、另三段 NoCoverage 且不跑任何测试（静默丢检出）')
   }
   assertStrykerRunConsumption(mutationYml)
 
-  // (4 反例·靶向) 把消费点写死成 stryker.tap.config.js（= 4 段 command 档全部被 TAP 覆盖）⇒ 必须红。
+  // (4 反例·靶向) 把消费点写死成 stryker.tap.config.js（= 5 段 command 档全部被 TAP 覆盖）⇒ 必须红。
   //     这条反例就是该缺口的直接证据：修复前，同一处改动下 `node test_ci_skip_suites.js` 是 **exit 0 全绿**。
   {
     const hardcoded = mutationYml.replace(
@@ -2879,7 +2880,7 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
     assert.throws(() => assertMatrixConfigs(mutated), /不存在的文件/,
       '把 config 改成不存在的文件名后必须红：否则矩阵写错配置名要等 CI job 启动才暴露')
   }
-  // (3 反例·靶向) 把 4 段 command 档（v3-entry / storage / qinglong-push / check-deps）全切到 TAP 档 ⇒ 分布断言必须红
+  // (3 反例·靶向) 把 5 段 command 档（v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps）全切到 TAP 档 ⇒ 分布断言必须红
   {
     const mutated = mutationYml.replace(/^([ \t]*)config: "stryker\.config\.js"[ \t]*$/gm,
       '$1config: "stryker.tap.config.js"')
@@ -2888,10 +2889,10 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
       '夹具中应已无 command 档条目（否则反例证明的不是「分布被锁住」）')
     assert.throws(() => assertMatrixConfigs(mutated), /command 档/,
       '把 command 档段全部切到 TAP 档后必须红：v3-entry/storage 会被 fail-closed 守卫判常红（语义损失）、' +
-      '另两段会静默丢检出，且分布漂移必须有人看见')
+      '另三段会静默丢检出，且分布漂移必须有人看见')
   }
 }
-console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner 契约（testRunner=tap / coverageAnalysis=perTest / tap.testFiles 非空）均已锁（靶向反例已锁）；mutation.yml 矩阵逐段 config 齐备、文件真实存在、恰 v3-entry/storage/qinglong-push/check-deps 四段 command 档，且消费点逐字用 $' + '{' + '{ matrix.config }}（靶向反例已锁）')
+console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner 契约（testRunner=tap / coverageAnalysis=perTest / tap.testFiles 非空）均已锁（靶向反例已锁）；mutation.yml 矩阵逐段 config 齐备、文件真实存在、恰 v3-entry/storage/qinglong-push-part1/qinglong-push-part2/check-deps 五段 command 档，且消费点逐字用 $' + '{' + '{ matrix.config }}（靶向反例已锁）')
 
 // ── 3k TAP 档跳过集合的强制清空（C10-010）────────────────────────────────────────────────────
 // 缺陷形态：stryker.tap.config.js 只在**注释**里宣称「SKIP_SUITES 在变异场景恒为空串……CI 的 step env
@@ -3021,11 +3022,11 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
   console.log('✅ C10-048：test.yml / mutation.yml / release.yml 的 re2 恢复都经 `npm rebuild re2 --ignore-scripts=false`（包级作用域，保留脚本内的 node-gyp 回退），无手工直调 install-from-cache（两条靶向反例已锁）')
 }
 
-// ── 3j 逐段 timeoutMS（console 12 段 60s）的接线契约 ────────────────────────────────────────────
+// ── 3j 逐段 timeoutMS（console 13 段 60s）的接线契约 ────────────────────────────────────────────
 // 为什么必须锁：`timeoutMS` 只允许经 **CLI** 覆盖（`--timeoutMS ${{ matrix.timeout_ms || 300000 }}`），
 //   理由是 stryker core 的 config-reader 是 deepMerge(options, cliOptions)、而「恢复增量缓存」的 key 只
 //   hash 三份配置文件 ⇒ 走 CLI 不进缓存身份、不需要一次性全量重跑；反过来，谁把 timeout 值写进
-//   stryker.config.js / stryker.tap.config.js 或写进缓存 key，都会让 32 段再全量一次（或让日报失去
+//   stryker.config.js / stryker.tap.config.js 或写进缓存 key，都会让 36 段再全量一次（或让日报失去
 //   「本段生效上限」的判据）。这里把三条接线一起锁死，并各配一条靶向反例（改回旧形态立刻红）。
 {
   // 矩阵条目解析：与档位解析共用模块级的 parseMatrixInclude（单点实现，C4-020），
@@ -3041,12 +3042,12 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
     assert.strictEqual(active.length, 1, 'mutation.yml 必须有且仅有一行活动 `run: npx stryker run …`')
     assert.match(active[0], RUN_LINE_RE,
       '变异测试 step 的 run 行必须以 `--timeoutMS $' + '{' + '{ matrix.timeout_ms || 300000 }}` 结尾：' +
-      'timeoutMS 只允许经 CLI 覆盖（配置文件的 hashFiles 在缓存 key 里，改配置会让 32 段全部失效）')
-    // (2) 矩阵：**恰** console-part1..12 带 timeout_ms: 60000，其余条目一个都不许有（含 4 段 command 档）。
+      'timeoutMS 只允许经 CLI 覆盖（配置文件的 hashFiles 在缓存 key 里，改配置会让 36 段全部失效）')
+    // (2) 矩阵：**恰** console-part1..13 带 timeout_ms: 60000，其余条目一个都不许有（含 5 段 command 档）。
     const entries = parseMatrixTimeouts(ymlText)
     const withTimeout = entries.filter(e => e.timeoutMs !== null)
     assert.deepStrictEqual(withTimeout.map(e => e.name), CONSOLE_SEGS,
-      '必须**恰有** console-part1..12（按矩阵顺序）声明 timeout_ms：console 段每个变异体的等待上限从 300s 降到 60s' +
+      '必须**恰有** console-part1..13（按矩阵顺序）声明 timeout_ms：console 段每个变异体的等待上限从 300s 降到 60s' +
       '（test_console.js 全量 ≈21s ⇒ 上限 ≈91s）；别的段加了这个字段就等于在没人评估的情况下改它的判据')
     assert.deepStrictEqual([...new Set(withTimeout.map(e => e.timeoutMs))], ['60000'],
       'console 段的 timeout_ms 必须是 60000（裸整数）；写成 "60" / 0 / 300000 都会让上限与评估依据脱节')
@@ -3075,7 +3076,7 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
   {
     const widened = mutationYml.replace(/^([ \t]*)- name: app$/m, '$1- name: app\n$1  timeout_ms: 60000')
     assert.notStrictEqual(widened, mutationYml, '反例夹具必须真的给 app 段加了 timeout_ms')
-    assert.throws(() => assertTimeoutWiring(widened), /console-part1\.\.12/,
+    assert.throws(() => assertTimeoutWiring(widened), /console-part1\.\.13/,
       '把 timeout_ms 扩到非 console 段后必须红：改别的段的等待上限会改变它的判据，必须单独评估')
   }
   // 反例 ③：把某段 console 的 60000 改回 300000（「反正默认就是 300s」）⇒ 必须红
