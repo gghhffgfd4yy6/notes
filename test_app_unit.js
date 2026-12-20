@@ -7185,12 +7185,20 @@ check('O1 filter.hash：内容没变不写盘（inode 与 mtime 都不变）；�
   peer.App._invalidateFilteredCache({ active, cacheName, filterHash: 'hash-1', dryRun: false })
   assert.strictEqual(peer.realFs.statSync(hashPath).ino, first.ino,
     '另一个实例用同一 hash 必须也跳过写盘（磁盘内容确实是那两行）')
-  // 规则变了（hash 变）⇒ 必须写
+  // 规则变了（hash 变）⇒ 必须写。
+  // 不得断言「两次 stat 的 mtimeMs 严格不等」：两次写入可能落在同一个时间戳刻度里
+  // （粗粒度 fs / 虚拟化时钟），内容确实变了却假红。改为先把 mtime 钉到 60 秒前再触发重写：
+  // 只要真的走原子替换，新文件 mtime 必是当前时刻、严格晚于钉住的旧值（与 F2-1 同手法）。
+  const pinnedMtime = new Date(Date.now() - 60 * 1000)
+  h.realFs.utimesSync(hashPath, pinnedMtime, pinnedMtime)
+  const pinned = h.realFs.statSync(hashPath)
+  assert.strictEqual(pinned.ino, first.ino, '前置：钉 mtime 不得替换 inode')
   h.App._invalidateFilteredCache({ active, cacheName, filterHash: 'hash-2', dryRun: false })
   const third = h.realFs.statSync(hashPath)
   assert.strictEqual(third.size, expectedBytesOf('hash-2'), '内容变了必须写出新的两行')
   assert.notStrictEqual(third.ino, first.ino, '内容变了必须走原子重写（inode 变）')
-  assert.notStrictEqual(third.mtimeMs, first.mtimeMs, '内容变了 mtime 必须变')
+  assert.ok(third.mtimeMs > pinned.mtimeMs,
+    `内容变了必须重写并让 mtime 前进（实测 ${third.mtimeMs} vs 钉住的 ${pinned.mtimeMs}）`)
   peer.App._invalidateFilteredCache({ active, cacheName, filterHash: 'hash-2', dryRun: false })
   assert.strictEqual(peer.realFs.statSync(hashPath).ino, third.ino, '独立读取方确认新内容已落盘（同样跳过）')
 })
