@@ -1248,21 +1248,58 @@ function hasMutantMarker (text) {
     }
   } catch (e) { return false } // 词法失败按未插桩处理，交给原断言响亮报错
 }
-const INSTRUMENTED_SOURCES = (() => {
+function instrumentedSourcesOf (rels, readText) {
   const hit = new Set()
-  for (const rel of ['scripts/console.js', 'scripts/status.js', 'xbk_state_schema.js']) {
+  for (const rel of rels) {
     try {
-      if (hasMutantMarker(fs.readFileSync(require('node:path').join(__dirname, rel), 'utf8'))) hit.add(rel)
-    } catch (e) { /* 文件缺失按未插桩处理，交给原断言响亮报错 */ }
+      if (hasMutantMarker(readText(rel))) hit.add(rel)
+    } catch (e) { /* 文件缺失/读盘失败按未插桩处理，交给原断言响亮报错 */ }
   }
   return hit
-})()
-function skipIfInstrumented (label, rel = 'scripts/console.js') {
-  if (!INSTRUMENTED_SOURCES.has(rel)) return false
+}
+const INSTRUMENTED_SOURCES = instrumentedSourcesOf(
+  ['scripts/console.js', 'scripts/status.js', 'xbk_state_schema.js'],
+  (rel) => fs.readFileSync(require('node:path').join(__dirname, rel), 'utf8')
+)
+function skipIfInstrumented (label, rel = 'scripts/console.js', hitSet = INSTRUMENTED_SOURCES) {
+  if (!hitSet.has(rel)) return false
   skipped++
   console.log(`  ⏭️ ${label}：Stryker 沙箱内 ${rel} 已插桩，源码形状断言不适用`)
   return true
 }
+ok('Stryker 插桩闸: hasMutantMarker/instrumentedSourcesOf/skipIfInstrumented 边界', () => {
+  assert.strictEqual(hasMutantMarker('const stryMutAct_9fa48 = true\nfunction f () { return stryMutAct_9fa48 ? 1 : 2 }'),
+    true, '真实标识符 token 必须判为已插桩')
+  assert.strictEqual(hasMutantMarker('// 注释提到 stryMutAct_9fa48 不算插桩\nconst x = 1'), false,
+    '注释里的 stryMutAct_ 不得算已插桩')
+  assert.strictEqual(hasMutantMarker("const s = 'stryMutAct_9fa48'"), false,
+    '字符串字面量里的 stryMutAct_ 不得算已插桩')
+  assert.strictEqual(hasMutantMarker('const s = `stryMutAct_9fa48`'), false,
+    '模板字面量里的 stryMutAct_ 不得算已插桩')
+  assert.strictEqual(hasMutantMarker('const x = 1'), false, '未插桩源码必须返回 false')
+  assert.strictEqual(hasMutantMarker('function broken ( {'), false, '词法失败按未插桩处理')
+  const hit = instrumentedSourcesOf(['a.js', 'b.js', 'c.js'], (rel) => {
+    if (rel === 'a.js') return 'const stryMutAct_1 = 0'
+    if (rel === 'b.js') throw new Error('ENOENT: 读不到')
+    return '// 仅注释提到 stryMutAct_1'
+  })
+  assert.deepStrictEqual([...hit], ['a.js'], '只有真实标识符 token 才算已插桩；读失败与仅注释按未插桩')
+  const savedSkipped = skipped
+  const savedLog = console.log
+  try {
+    console.log = () => {}
+    skipped = 0
+    assert.strictEqual(skipIfInstrumented('单测：未插桩', 'scripts/console.js', new Set()), false,
+      '未插桩源码下 skipIfInstrumented 必须返回 false')
+    assert.strictEqual(skipped, 0, '未插桩时不得计入 skipped')
+    assert.strictEqual(skipIfInstrumented('单测：已插桩', 'scripts/console.js', new Set(['scripts/console.js'])), true,
+      '已插桩源码下 skipIfInstrumented 必须返回 true')
+    assert.strictEqual(skipped, 1, '已插桩时应计入 skipped')
+  } finally {
+    skipped = savedSkipped
+    console.log = savedLog
+  }
+})
 function findMkfifo (candidates = MKFIFO_CANDIDATES) {
   for (const p of candidates) {
     try {
@@ -12891,7 +12928,6 @@ async function main () {
     assert.strictEqual(cssRulesOf('/* :root { --bg: red } */ body { color: blue }').length, 1,
       'CSS 注释剥离必须真的生效（注释里的 token 块不得算数，否则本组断言恒真）')
     const uiModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'ui.js'))
-    const srvModel = loadModel(path.join(__dirname, 'scripts', 'console.js'))
     const rootThemeDecls = (key) => cssRulesFor(cssRules, ':root[data-theme="' + key + '"]').map((rule) => rule.decls)
     for (const key of ['material', 'nord', 'light']) {
       const blocks = rootThemeDecls(key)
@@ -12972,10 +13008,15 @@ async function main () {
     // 改断言运行时导出值，比文本更硬（键名/顺序/数量全覆盖）。
     assert.deepStrictEqual([...require('./scripts/console.js').THEMES], ['deep', 'material', 'nord', 'light'], '服务端必须有主题白名单')
     // 服务端必须把主题写进首帧 <html data-theme=（白名单外的值回落第一套）。
-    assert.ok(findAll(srvModel, (n) => n.type === 'TemplateElement' &&
-      String(n.value.raw).includes('data-theme="')).length >= 1,
-    '服务端必须把主题写进首帧 <html>（模板里的 data-theme=）')
-    assertShapeIn(srvModel, 'THEMES.includes(theme) ? theme : THEMES[0]',
+    // 改断言真实 renderPage 输出而非模板 AST：变异沙箱里 console.js 被插桩改写形状、运行值不变，
+    // 运行时断言在变异段照跑且比模板文本更硬（同上一条 THEMES 的运行时先例）。
+    const { readStatus } = require('./scripts/status')
+    const themeState = readStatus(tmpDir())
+    assert.match(renderPage(themeState, TOKEN), /<html lang="zh-CN" data-theme="deep">/,
+      '默认首帧主题必须是 deep（<html data-theme=…>）')
+    assert.match(renderPage(themeState, TOKEN, 'nord'), /<html lang="zh-CN" data-theme="nord">/,
+      '首帧主题必须跟随传入的主题')
+    assert.match(renderPage(themeState, TOKEN, 'evil'), /<html lang="zh-CN" data-theme="deep">/,
       '首帧主题必须按白名单回落（THEMES.includes(theme) ? theme : THEMES[0]）')
   })
 
@@ -13771,19 +13812,25 @@ async function main () {
   })
 
   await aok('结构红线: v3.360 动效层（资产白名单 / 适配层隔离 / reduced-motion 门控）', () => {
-    const serverModel = loadModel(path.join(__dirname, 'scripts', 'console.js'))
     const motionModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'motion.js'))
     const componentsModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
     const uiModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'ui.js'))
     // A. 资产面：两个文件都随 STATIC_ASSETS 白名单伺服（缺一个 = 零动画或 404）。
-    const assetsDecl = findFirst(serverModel, (n) => n.type === 'VariableDeclarator' && n.id.type === 'Identifier' &&
-      n.id.name === 'STATIC_ASSETS')
-    assert.ok(assetsDecl && assetsDecl.init.type === 'CallExpression', 'STATIC_ASSETS 必须可定位（Object.freeze({…})）')
-    const assetEntries = assetsDecl.init.arguments[0]
-    assert.ok(assetEntries && assetEntries.type === 'ObjectExpression', 'STATIC_ASSETS 必须是对象字面量（路由 → 文件）')
-    const assetRoutes = assetEntries.properties.filter((prop) => prop.type === 'Property').map((prop) => prop.key.value)
+    // 运行时导出值是白名单键/值的硬判据，变异段照跑（插桩保留运行值，同主题组的 THEMES 先例）；
+    // 窄闸只包住 console.js 的源码形态断言：console-part* 段把 Object.freeze({…}) 实参包成
+    // stryMutAct_* 三元后，STATIC_ASSETS 的 AST 不再以对象字面量出现。闸外其余断言（白名单
+    // 运行时值 + motion.js/components.js/ui.js/app.css 的结构与样式红线）全部在变异段照跑。
+    const staticAssetRoutes = Object.keys(require('./scripts/console.js').STATIC_ASSETS)
     for (const route of ['/assets/motion.js', '/assets/motion-lib.module.js']) {
-      assert.ok(assetRoutes.includes(route), `${route} 必须在 STATIC_ASSETS 白名单里（否则 404）`)
+      assert.ok(staticAssetRoutes.includes(route), `${route} 必须在 STATIC_ASSETS 白名单里（否则 404）`)
+    }
+    if (!skipIfInstrumented('v3.360 STATIC_ASSETS 源码形状', 'scripts/console.js')) {
+      const serverModel = loadModel(path.join(__dirname, 'scripts', 'console.js'))
+      const assetsDecl = findFirst(serverModel, (n) => n.type === 'VariableDeclarator' && n.id.type === 'Identifier' &&
+        n.id.name === 'STATIC_ASSETS')
+      assert.ok(assetsDecl && assetsDecl.init.type === 'CallExpression', 'STATIC_ASSETS 必须可定位（Object.freeze({…})）')
+      const assetEntries = assetsDecl.init.arguments[0]
+      assert.ok(assetEntries && assetEntries.type === 'ObjectExpression', 'STATIC_ASSETS 必须是对象字面量（路由 → 文件）')
     }
     // B. 适配层隔离：动画库只许 motion.js 直接依赖（换库只改一层），页面各层一律走 motion.js。
     assert.deepStrictEqual(assetImportersOf('./motion-lib.module.js'), ['motion.js'], '动画库只允许 motion.js 直接依赖')
@@ -13918,35 +13965,35 @@ async function main () {
   })
 
   await aok('结构红线: v3.326 日期区间（资产白名单 / 中文分隔符 / 双月只在桌面 / 44px）', () => {
-    const serverModel = loadModel(path.join(__dirname, 'scripts', 'console.js'))
     const componentsModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
     const cssRules = cssRulesOf(fs.readFileSync(path.join(CONSOLE_ASSET_DIR, 'app.css'), 'utf8'))
     // A. 资产面 + 页面头部真的引入（CSP 下只能走自己的静态白名单）。
-    const assetsDecl = findFirst(serverModel, (n) => n.type === 'VariableDeclarator' && n.id.type === 'Identifier' &&
-      n.id.name === 'STATIC_ASSETS')
-    assert.ok(assetsDecl && assetsDecl.init.type === 'CallExpression', 'STATIC_ASSETS 必须可定位')
-    const assetRoutes = assetsDecl.init.arguments[0].properties.filter((prop) => prop.type === 'Property')
-      .map((prop) => prop.key.value)
+    // 运行时断言覆盖白名单键与页面 head 的 flatpickr.css <link>（renderPage 真实输出），变异段照跑
+    // （插桩保留运行值）；窄闸只包住 console.js 的源码形态断言：Object.freeze({…}) 实参被包成
+    // stryMutAct_* 三元后 STATIC_ASSETS 不再是对象字面量（.properties 为 undefined，.filter
+    // 直接抛错）。闸外其余断言（白名单运行时值 + components.js/app.css/前端模块的结构红线）照跑。
+    const staticAssetRoutes = Object.keys(require('./scripts/console.js').STATIC_ASSETS)
     for (const route of ['/assets/flatpickr.js', '/assets/flatpickr.css']) {
-      assert.ok(assetRoutes.includes(route), `${route} 必须在 STATIC_ASSETS 白名单里（CSP script-src self）`)
+      assert.ok(staticAssetRoutes.includes(route), `${route} 必须在 STATIC_ASSETS 白名单里（CSP script-src self）`)
+    }
+    if (!skipIfInstrumented('v3.326 STATIC_ASSETS 源码形状', 'scripts/console.js')) {
+      const serverModel = loadModel(path.join(__dirname, 'scripts', 'console.js'))
+      const assetsDecl = findFirst(serverModel, (n) => n.type === 'VariableDeclarator' && n.id.type === 'Identifier' &&
+        n.id.name === 'STATIC_ASSETS')
+      assert.ok(assetsDecl && assetsDecl.init.type === 'CallExpression', 'STATIC_ASSETS 必须可定位')
+      const assetRoutes = assetsDecl.init.arguments[0].properties.filter((prop) => prop.type === 'Property')
+        .map((prop) => prop.key.value)
+      assert.deepStrictEqual(assetRoutes.slice().sort(), staticAssetRoutes.slice().sort(),
+        'STATIC_ASSETS 源码键必须与运行时导出键一致')
     }
     assert.deepStrictEqual(importBindings(componentsModel, './flatpickr.js'), new Map([['flatpickr', 'default']]),
       'flatpickr 必须是本地 vendored 单文件（default 导入，不引 CDN）')
-    // 页面 head 的 <link rel="stylesheet" href="${assetBaseUrl}/flatpickr.css">：按模板的
-    // 「静态段 + 表达式 + 静态段」判，不读源码文本。CSS 必须走带版本号的 assetBaseUrl。
-    const assetLinks = []
-    for (const tpl of findAll(serverModel, (n) => n.type === 'TemplateLiteral')) {
-      tpl.expressions.forEach((expr, i) => {
-        assetLinks.push({
-          expr: exprLabel(expr),
-          before: String(tpl.quasis[i] ? tpl.quasis[i].value.raw : ''),
-          after: String(tpl.quasis[i + 1] ? tpl.quasis[i + 1].value.raw : '')
-        })
-      })
-    }
-    assert.ok(assetLinks.some((link) => link.expr === 'assetBaseUrl' &&
-      link.before.includes('rel="stylesheet"') && link.after.startsWith('/flatpickr.css"')),
-    'flatpickr 的 CSS 必须在页面 head 以 rel=stylesheet 引入，且走带版本号的 assetBaseUrl')
+    // 页面 head 的 <link rel="stylesheet" href="${assetBaseUrl}/flatpickr.css">：断言真实 renderPage
+    // 输出（含 16 位内容版本路径），变异段照跑；不再依赖模板 AST 形状。
+    const { readStatus } = require('./scripts/status')
+    const html = renderPage(readStatus(mkTmp('xbk-flatpickr-head-')), TOKEN)
+    assert.match(html, /<link rel="stylesheet" href="\/assets\/[0-9a-f]{16}\/flatpickr\.css">/,
+      'flatpickr 的 CSS 必须在页面 head 以 rel=stylesheet 引入，且走带内容版本的 assetBaseUrl')
     // B. 配置：只允许一处初始化；区间模式、禁原生弹层、单月、静态月份选择器、上限按上海日。
     // 扫描面 = 全部前端模块（旧写法扫的就是拼接后的 7 个模块）：只看 components.js 时，
     // 在 ui.js 末尾再加一处 flatpickr() 初始化仍然只数到 1，多份状态的问题被漏掉。
