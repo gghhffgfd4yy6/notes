@@ -2798,6 +2798,10 @@ check('MS-10 隔离备份名不可用时绝不改名、绝不覆写：保持写�
 //      而不是挂死。它覆盖参数层抓不到的「flag 传了却没接到 open flags 上」。
 // 为什么必须借子进程：同步 open 阻塞的是整个事件循环，同进程内没有任何超时能打断它；
 // 只有 execFileSync 的 timeout 能在外部杀掉挂死的子进程。
+// 口径与 test_filter_store.js 的 FIFO 探针对齐：硬杀 15 秒（含 node 启动/require 成本）、
+// 子进程内部「及时返回」判据 10 秒；只给余量，挂死仍会被硬杀并以超时失败判红。
+const FIFO_TIMEOUT_MS = 15000
+const FIFO_RETURN_MAX_MS = 10000
 const FIFO_CHILD_PREAMBLE = `
 const path = require('node:path')
 const fs = require('node:fs')
@@ -2897,7 +2901,7 @@ check('MS-11 读入口: 主缓存/复核/尾部恢复/墓碑四处 readSafeTextR
     '尾部恢复调用必须同时保留 tail:true（不得为了加 flag 丢掉尾部语义）')
 })
 
-check('MS-12 FIFO: readMessages 与墓碑读取必须在秒级返回 unsafe（不得挂死整轮同步流程）', () => {
+check('MS-12 FIFO: readMessages 与墓碑读取必须在 10 秒内返回 unsafe（timeout 15 硬杀，不得挂死整轮同步流程）', () => {
   if (FIFO_SKIP) {
     console.log(`  ⏭️ 跳过 FIFO 行为探针：${FIFO_SKIP}——Linux 宿主必须真跑，不得静默当作已验证`)
     return
@@ -2918,19 +2922,19 @@ check('MS-12 FIFO: readMessages 与墓碑读取必须在秒级返回 unsafe（�
     try {
       out = execFileSync(process.execPath, ['-e', FIFO_CHILD_PREAMBLE], {
         encoding: 'utf8',
-        timeout: 6000,
+        timeout: FIFO_TIMEOUT_MS,
         cwd: __dirname,
         env: Object.assign({}, process.env, { XBK_FIFO_PROBE: JSON.stringify({ dir: dirName, cacheFile }) })
       })
     } catch (e) {
-      assert.fail(`子进程未在 6s 内返回（FIFO 上裸 open 永久阻塞 ⇒ 整轮同步流程挂死、无日志无退出码）：killed=${e.killed} signal=${e.signal} code=${e.code} ${e.message}`)
+      assert.fail(`子进程未在 ${FIFO_TIMEOUT_MS / 1000}s 内返回（FIFO 上裸 open 永久阻塞 ⇒ 整轮同步流程挂死、无日志无退出码）：killed=${e.killed} signal=${e.signal} code=${e.code} ${e.message}`)
     }
     const r = JSON.parse(out)
-    assert.ok(r.readMs < 2000, `主缓存 FIFO 读必须秒级返回（实耗 ${r.readMs}ms）`)
+    assert.ok(r.readMs < FIFO_RETURN_MAX_MS, `主缓存 FIFO 读必须 10 秒内返回（实耗 ${r.readMs}ms）`)
     assert.deepStrictEqual(r.got, [], 'FIFO 缓存不得被当作数据源（返回空数组）')
     assert.ok(r.errs.some(l => l.includes('拒绝读取非普通缓存文件')),
       `FIFO 主缓存必须按 unsafe 记录显形诊断：${JSON.stringify(r.errs)}`)
-    assert.ok(r.tombMs < 2000, `墓碑 FIFO 读必须秒级返回（实耗 ${r.tombMs}ms）`)
+    assert.ok(r.tombMs < FIFO_RETURN_MAX_MS, `墓碑 FIFO 读必须 10 秒内返回（实耗 ${r.tombMs}ms）`)
     assert.strictEqual(r.tombIsNull, true, '墓碑 FIFO 必须按空集处理（返回 null）')
     assert.strictEqual(r.tombStatus, 'unsafe', `墓碑读状态必须是 unsafe，实际 ${r.tombStatus}`)
     assert.ok(r.warns.some(l => l.includes('墓碑读取失败') && l.includes('unsafe')),

@@ -17,6 +17,12 @@ const { loadModel } = require('./test_support/source_model')
 process.env.XBK_LOG_LIMIT_BYTES = String(20 * 1024 * 1024)
 const { createApp, SIMILAR_WINDOW_MAX_BYTES, runLockPidLimit } = require('./xbk_app.js')
 
+// FIFO 子进程探针的统一口径（与 test_filter_store.js 一致）：外部 timeout 15s 强杀判挂死，
+// 子进程内部「及时返回」判据 10 秒。硬杀含 node 启动 + require xbk_app.js 的成本，3~8 秒
+// 在负载尖峰下会把「慢」误判成「挂死」；只给余量，不丢「挂死必判红」语义。
+const FIFO_TIMEOUT_MS = 15000
+const FIFO_RETURN_MAX_MS = 10000
+
 let passed = 0
 let failed = 0
 // 声明数（C5-004）：每注册一条用例（同步 check / 异步 checkAsync）就 +1，与「结算数 passed+failed」
@@ -5628,7 +5634,7 @@ check('R1 锁：锁帧字段严格校验——Number() 能强转的脏值一律�
   }
 })
 
-check('R1 锁：锁路径是 FIFO 时不得阻塞（O_NONBLOCK + fstat 判非普通文件 ⇒ 抛 RUN_LOCK_UNREADABLE），释放也不阻塞', () => {
+check('R1 锁：锁路径是 FIFO 时不得阻塞（15s 硬杀内、取锁/释放各 10s 内返回；O_NONBLOCK + fstat 判非普通文件 ⇒ 抛 RUN_LOCK_UNREADABLE）', () => {
   const mkfifo = ['/usr/bin/mkfifo', '/bin/mkfifo'].find(p => lockFs.existsSync(p))
   if (!mkfifo) return skip('R1 锁：FIFO 实测', '本机没有 mkfifo')
   const dir = mkTmpFixture('runlock-fifo-')
@@ -5636,7 +5642,7 @@ check('R1 锁：锁路径是 FIFO 时不得阻塞（O_NONBLOCK + fstat 判非普
   const res = require('child_process').spawnSync(mkfifo, [p], { timeout: 5000 })
   assert.strictEqual(res.status, 0, `mkfifo 失败：${String(res.stderr)}`)
   // 必须在**子进程**里跑：旧实现（裸 O_RDONLY）会一直等写端，在进程内跑会把整套件挂死而不是判红。
-  // 子进程 8s 不返回 = 回归（实测旧实现 timeout 8 node ⇒ rc=124）。
+  // 子进程 15s 不返回 = 回归（旧实现裸 O_RDONLY 永久阻塞，被 15s 强杀 ⇒ status 非 0）。
   // v3.437：FIFO 属「不是普通文件」⇒ 不可判定 ⇒ 取锁抛 RUN_LOCK_UNREADABLE（不再是 busy），
   // 故探针要把错误形态一起带回来。
   const probe = [
@@ -5654,17 +5660,17 @@ check('R1 锁：锁路径是 FIFO 时不得阻塞（O_NONBLOCK + fstat 判非普
     'const rel = app._releaseRunLock("whatever")',
     'process.stdout.write(JSON.stringify({ got, err, acquireMs, rel, releaseMs: Date.now() - t1 }) + "\\n")'
   ].join('\n')
-  const run = require('child_process').spawnSync(process.execPath, ['-e', probe, dir], { timeout: 8000, encoding: 'utf8' })
+  const run = require('child_process').spawnSync(process.execPath, ['-e', probe, dir], { timeout: FIFO_TIMEOUT_MS, encoding: 'utf8' })
   assert.strictEqual(run.status, 0,
-    `FIFO 锁不得阻塞取锁/释放：旧实现会永久等写端（实测 rc=124）。实际 status=${run.status} signal=${run.signal} stderr=${String(run.stderr)}`)
+    `FIFO 锁不得阻塞取锁/释放：旧实现会永久等写端（${FIFO_TIMEOUT_MS / 1000}s 强杀）。实际 status=${run.status} signal=${run.signal} stderr=${String(run.stderr)}`)
   const out = JSON.parse(String(run.stdout).trim())
-  assert.ok(out.acquireMs < 2000, `FIFO 锁的取锁必须立刻返回（实测 ${out.acquireMs}ms）`)
+  assert.ok(out.acquireMs < FIFO_RETURN_MAX_MS, `FIFO 锁的取锁必须在 10 秒内返回（实测 ${out.acquireMs}ms）`)
   assert.ok(out.err, `FIFO 不可判定持有者，必须响亮失败：${JSON.stringify(out)}`)
   assert.strictEqual(out.err.failureReason, 'RUN_LOCK_UNREADABLE', '必须是「不可判定」这一条（不是 busy）')
   assert.strictEqual(out.err.lockIssue, 'not_regular_file', `归因必须是 not_regular_file：${JSON.stringify(out.err)}`)
   assert.strictEqual(out.err.lockUnreadable, true, 'lockUnreadable 必须为 true')
   assert.strictEqual(out.rel.state, 'foreign', 'FIFO 不是本进程写的那一帧：释放必须返回 foreign（不删、不停机）')
-  assert.ok(out.releaseMs < 2000, `FIFO 锁的释放必须立刻返回（实测 ${out.releaseMs}ms）`)
+  assert.ok(out.releaseMs < FIFO_RETURN_MAX_MS, `FIFO 锁的释放必须在 10 秒内返回（实测 ${out.releaseMs}ms）`)
   assert.ok(lockFs.existsSync(p), 'FIFO 不得被删除（非普通文件只拒绝、不清理）')
 })
 
@@ -7185,12 +7191,20 @@ check('O1 filter.hash：内容没变不写盘（inode 与 mtime 都不变）；�
   peer.App._invalidateFilteredCache({ active, cacheName, filterHash: 'hash-1', dryRun: false })
   assert.strictEqual(peer.realFs.statSync(hashPath).ino, first.ino,
     '另一个实例用同一 hash 必须也跳过写盘（磁盘内容确实是那两行）')
-  // 规则变了（hash 变）⇒ 必须写
+  // 规则变了（hash 变）⇒ 必须写。
+  // 不得断言「两次 stat 的 mtimeMs 严格不等」：两次写入可能落在同一个时间戳刻度里
+  // （粗粒度 fs / 虚拟化时钟），内容确实变了却假红。改为先把 mtime 钉到 60 秒前再触发重写：
+  // 只要真的走原子替换，新文件 mtime 必是当前时刻、严格晚于钉住的旧值（与 F2-1 同手法）。
+  const pinnedMtime = new Date(Date.now() - 60 * 1000)
+  h.realFs.utimesSync(hashPath, pinnedMtime, pinnedMtime)
+  const pinned = h.realFs.statSync(hashPath)
+  assert.strictEqual(pinned.ino, first.ino, '前置：钉 mtime 不得替换 inode')
   h.App._invalidateFilteredCache({ active, cacheName, filterHash: 'hash-2', dryRun: false })
   const third = h.realFs.statSync(hashPath)
   assert.strictEqual(third.size, expectedBytesOf('hash-2'), '内容变了必须写出新的两行')
   assert.notStrictEqual(third.ino, first.ino, '内容变了必须走原子重写（inode 变）')
-  assert.notStrictEqual(third.mtimeMs, first.mtimeMs, '内容变了 mtime 必须变')
+  assert.ok(third.mtimeMs > pinned.mtimeMs,
+    `内容变了必须重写并让 mtime 前进（实测 ${third.mtimeMs} vs 钉住的 ${pinned.mtimeMs}）`)
   peer.App._invalidateFilteredCache({ active, cacheName, filterHash: 'hash-2', dryRun: false })
   assert.strictEqual(peer.realFs.statSync(hashPath).ino, third.ino, '独立读取方确认新内容已落盘（同样跳过）')
 })

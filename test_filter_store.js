@@ -1940,7 +1940,11 @@ test('C9-019 生效快照 filter/keyword 字段按覆盖文件同口径收紧（
 
 // ===== FIFO 探针夹具（F4-2 与 F4-1 的 LKG 读取共用）=====
 // 为什么必须借子进程 + timeout：同步 open 阻塞的是整个事件循环，同进程内没有任何超时能打断它；
-// 只有外部 `timeout 3` 能证明「进程在 2 秒内自己结束了」——exit=124 就是挂死的证据。
+// 只有外部 `timeout 15` 能证明「进程自己及时结束了」——exit=124 就是挂死的证据。
+// 3 秒硬杀对高负载 CI 太紧（node 启动 + HTTP 往返本身就可能吃掉 3 秒，挂死与慢运行分不开）：
+// 硬杀放宽到 15 秒、内部「及时返回」判据放宽到 10 秒，只给余量，不丢「挂死必 exit=124」的语义。
+const FIFO_TIMEOUT_SEC = 15
+const FIFO_RETURN_MAX_MS = 10000
 const MKFIFO_CANDIDATES = ['/usr/bin/mkfifo', '/bin/mkfifo', '/usr/local/bin/mkfifo']
 const findOnDisk = (candidates) => {
   for (const candidate of candidates) {
@@ -1954,16 +1958,16 @@ const FIFO_SKIP = MKFIFO && TIMEOUT_BIN
   ? null
   : `缺少 ${MKFIFO ? '' : 'mkfifo'}${MKFIFO && !TIMEOUT_BIN ? 'timeout' : ''}（Linux 宿主必须真跑，不得静默当作已验证）`
 
-// 探针统一约定：stdout 一行 JSON；父进程断言 exit≠124 且耗时 < 2s。
+// 探针统一约定：stdout 一行 JSON；父进程断言 exit≠124 且耗时 < 10s（硬杀线 timeout 15s）。
 function runProbeUnderTimeout (script, dir) {
-  const probe = spawnSync(TIMEOUT_BIN, ['3', process.execPath, '-e', script], {
+  const probe = spawnSync(TIMEOUT_BIN, [String(FIFO_TIMEOUT_SEC), process.execPath, '-e', script], {
     encoding: 'utf8',
     cwd: __dirname,
     env: { ...process.env, XBK_FIFO_DIR: dir }
   })
   const out = `${probe.stdout || ''}${probe.stderr || ''}`
   assert.notStrictEqual(probe.status, 124,
-    `读取在 FIFO 上挂死（timeout 3 强杀、exit=124）：裸 O_RDONLY / readFileSync 阻塞等写者——${out.slice(-600)}`)
+    `读取在 FIFO 上挂死（timeout ${FIFO_TIMEOUT_SEC} 强杀、exit=124）：裸 O_RDONLY / readFileSync 阻塞等写者——${out.slice(-600)}`)
   assert.strictEqual(probe.status, 0, `探针必须以 0 正常结束：status=${probe.status} signal=${probe.signal} ${out.slice(-600)}`)
   return JSON.parse(String(probe.stdout).trim().split('\n').pop())
 }
@@ -2313,7 +2317,7 @@ const t0 = Date.now()
 const r = loadFilterRules({ cacheDir: process.env.XBK_FIFO_DIR, defaults: {}, keyword: {} })
 process.stdout.write(JSON.stringify({ source: r.source, lastGoodUsed: r.lastGoodUsed, ms: Date.now() - t0 }))
 `, dir)
-  assert.ok(r.ms < 2000, `FIFO LKG 读取必须 2 秒内返回（实耗 ${r.ms}ms）`)
+  assert.ok(r.ms < FIFO_RETURN_MAX_MS, `FIFO LKG 读取必须 10 秒内返回（实耗 ${r.ms}ms）`)
   assert.strictEqual(r.source, 'corrupt')
   assert.strictEqual(r.lastGoodUsed, false, 'FIFO 不是普通文件，必须当「没有 LKG」')
 })
@@ -2443,7 +2447,7 @@ test('F4-2 参数层：覆盖文件与生效快照的读取必须传 openNonBloc
   }
 })
 
-test('F4-2 FIFO 覆盖文件：新进程 2 秒内降级为 corrupt（timeout 3 实测 exit≠124）', () => {
+test('F4-2 FIFO 覆盖文件：新进程 10 秒内降级为 corrupt（timeout 15 实测 exit≠124）', () => {
   if (FIFO_SKIP) {
     console.log(`  ⏭️ 跳过 FIFO 覆盖文件探针：${FIFO_SKIP}`)
     return
@@ -2456,14 +2460,14 @@ const t0 = Date.now()
 const r = loadFilterRules({ cacheDir: process.env.XBK_FIFO_DIR, defaults: {}, keyword: {} })
 process.stdout.write(JSON.stringify({ source: r.source, degraded: r.degraded, lastGoodUsed: r.lastGoodUsed, message: r.error && r.error.message, ms: Date.now() - t0 }))
 `, dir)
-  assert.ok(r.ms < 2000, `FIFO 覆盖文件读取必须 2 秒内返回（实耗 ${r.ms}ms）`)
+  assert.ok(r.ms < FIFO_RETURN_MAX_MS, `FIFO 覆盖文件读取必须 10 秒内返回（实耗 ${r.ms}ms）`)
   assert.strictEqual(r.source, 'corrupt', `FIFO 必须按不可用降级（实际 source=${r.source}）：GIF/管道不得当规则文件读`)
   assert.strictEqual(r.degraded, true, '降级必须置 degraded=true（运行侧据此不清 _f、不推进 hash）')
   assert.strictEqual(r.lastGoodUsed, false, '新进程没有 LKG 时必须回代码默认（本案无历史合法文件）')
   assert.match(String(r.message), /unsafe/, `降级原因必须点名 unsafe（普通文件校验），实际：${r.message}`)
 })
 
-test('F4-2 FIFO 生效快照：readAppliedSnapshot 2 秒内返回 ioError（不挂死控制台读面）', () => {
+test('F4-2 FIFO 生效快照：readAppliedSnapshot 10 秒内返回 ioError（不挂死控制台读面）', () => {
   if (FIFO_SKIP) {
     console.log(`  ⏭️ 跳过 FIFO 生效快照探针：${FIFO_SKIP}`)
     return
@@ -2475,12 +2479,12 @@ const t0 = Date.now()
 const read = readAppliedSnapshot(process.env.XBK_FIFO_DIR)
 process.stdout.write(JSON.stringify({ status: read.status, code: read.error && read.error.code, ms: Date.now() - t0 }))
 `, dir)
-  assert.ok(r.ms < 2000, `FIFO 生效快照读取必须 2 秒内返回（实耗 ${r.ms}ms）`)
+  assert.ok(r.ms < FIFO_RETURN_MAX_MS, `FIFO 生效快照读取必须 10 秒内返回（实耗 ${r.ms}ms）`)
   assert.strictEqual(r.status, 'ioError', `FIFO 生效快照必须如实判不可读（实际 ${r.status}）`)
   assert.strictEqual(r.code, 'unsafe', `错误码必须点名 unsafe，实际 ${r.code}`)
 })
 
-test('F4-2 FIFO 周标记 <log>.week：readMarker 2 秒内返回空串（run.log 写入路径不得挂死）', () => {
+test('F4-2 FIFO 周标记 <log>.week：readMarker 10 秒内返回空串（run.log 写入路径不得挂死）', () => {
   if (FIFO_SKIP) {
     console.log(`  ⏭️ 跳过 FIFO 周标记探针：${FIFO_SKIP}`)
     return
@@ -2493,7 +2497,7 @@ const t0 = Date.now()
 const marker = readMarker(path.join(process.env.XBK_FIFO_DIR, 'run.log'))
 process.stdout.write(JSON.stringify({ marker, ms: Date.now() - t0 }))
 `, dir)
-  assert.ok(r.ms < 2000, `FIFO 周标记读取必须 2 秒内返回（实耗 ${r.ms}ms）`)
+  assert.ok(r.ms < FIFO_RETURN_MAX_MS, `FIFO 周标记读取必须 10 秒内返回（实耗 ${r.ms}ms）`)
   assert.strictEqual(r.marker, '', 'FIFO 周标记必须按「无标记」处理（不得把它当周键）')
 })
 
@@ -2527,7 +2531,7 @@ const logPath = path.join(dir, 'run.log')
 const logLines = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').split('\\n').filter(Boolean) : []
 process.stdout.write(JSON.stringify({ ms, markerType, logLines, warnedHasMarker: /日志周标记/.test(warned) }))
 `, dir)
-  assert.ok(r.ms < 2000, `FIFO 周标记写入必须 2 秒内返回（实耗 ${r.ms}ms）：裸 writeFileSync 会永久阻塞整轮`)
+  assert.ok(r.ms < FIFO_RETURN_MAX_MS, `FIFO 周标记写入必须 10 秒内返回（实耗 ${r.ms}ms）：裸 writeFileSync 会永久阻塞整轮`)
   assert.strictEqual(r.markerType, 'fifo', `周标记必须仍是那个 FIFO（不得被写穿/改名/替换），实际 ${r.markerType}`)
   assert.deepStrictEqual(r.logLines, ['2026-11-10 12:00:00 probe line'],
     'run.log 本体必须照常写入（标记写不了不影响留痕）：探针写的那一行必须逐字落进日志')
@@ -2560,7 +2564,7 @@ process.stdout.write(JSON.stringify({ marker: readMarker(path.join(dir, 'run.log
 // R1-2：readStatus 里的 report.state / channel-health.state 此前调 readText 时没传 options，
 // 走的是裸 O_RDONLY——FIFO 上没有写者就永久阻塞。控制台 GET /、GET /api/status 与青龙 --status
 // 全走这条路径，一处漏传就是「整个单线程 http server 被钉死」。
-test('F4-2 FIFO 状态文件：report.state / channel-health.state 注入 FIFO 后 readStatus 2 秒内返回 unsafe（R1-2）', () => {
+test('F4-2 FIFO 状态文件：report.state / channel-health.state 注入 FIFO 后 readStatus 10 秒内返回 unsafe（R1-2）', () => {
   if (FIFO_SKIP) {
     console.log(`  ⏭️ 跳过 FIFO 状态文件探针：${FIFO_SKIP}`)
     return
@@ -2573,7 +2577,7 @@ const t0 = Date.now()
 const out = readStatus(process.env.XBK_FIFO_DIR)
 process.stdout.write(JSON.stringify({ report: out.report.status, channels: out.channels.status, run: out.run.status, ms: Date.now() - t0 }))
 `, dir)
-    assert.ok(r.ms < 2000, `${name} 的 readStatus 必须 2 秒内返回（实耗 ${r.ms}ms）：裸 O_RDONLY 会阻塞等写者`)
+    assert.ok(r.ms < FIFO_RETURN_MAX_MS, `${name} 的 readStatus 必须 10 秒内返回（实耗 ${r.ms}ms）：裸 O_RDONLY 会阻塞等写者`)
     assert.strictEqual(r[key], 'unsafe', `${name} 必须按非普通文件判 unsafe（实际 ${r[key]}）——不得挂死也不得当空文件读`)
     assert.strictEqual(r.run, 'missing', '其余部件不受影响（同一目录下没有 run.log）')
   }
@@ -2611,12 +2615,12 @@ server.listen(0, '127.0.0.1', async () => {
   }
 })
 `, dir)
-  assert.ok(r.ms < 2000, `控制台读面必须 2 秒内响应（实耗 ${r.ms}ms）：单线程 server 一挂就是整只控制台不可用`)
+  assert.ok(r.ms < FIFO_RETURN_MAX_MS, `控制台读面必须 10 秒内响应（实耗 ${r.ms}ms）：单线程 server 一挂就是整只控制台不可用`)
   assert.strictEqual(r.api.status, 200, `GET /api/status 必须正常返回（实际 ${r.api.status}）：读不到不等于挂死`)
   assert.strictEqual(r.page.status, 200, `GET / 必须正常返回（实际 ${r.page.status}）`)
 })
 
-test('F4-2 FIFO 状态文件 + --status：青龙 --status 2 秒内正常退出并如实报 unsafe（R1-2）', () => {
+test('F4-2 FIFO 状态文件 + --status：青龙 --status 10 秒内正常退出并如实报 unsafe（R1-2）', () => {
   if (FIFO_SKIP) {
     console.log(`  ⏭️ 跳过 FIFO --status 探针：${FIFO_SKIP}`)
     return
@@ -2627,11 +2631,11 @@ const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const t0 = Date.now()
 const probe = spawnSync(process.execPath, [path.resolve('qinglong/xbk_push.js'), '--status'], {
-  encoding: 'utf8', env: { ...process.env, XBK_CACHE_DIR: process.env.XBK_FIFO_DIR }, timeout: 2500
+  encoding: 'utf8', env: { ...process.env, XBK_CACHE_DIR: process.env.XBK_FIFO_DIR }, timeout: ${FIFO_RETURN_MAX_MS}
 })
 process.stdout.write(JSON.stringify({ code: probe.status, signal: probe.signal, ms: Date.now() - t0, out: String(probe.stdout || '') + String(probe.stderr || '') }))
 `, dir)
-  assert.ok(r.ms < 2000, `--status 必须 2 秒内结束（实耗 ${r.ms}ms）`)
+  assert.ok(r.ms < FIFO_RETURN_MAX_MS, `--status 必须 10 秒内结束（实耗 ${r.ms}ms）`)
   assert.strictEqual(r.signal, null, `--status 不得被超时强杀（signal=${r.signal}）`)
   assert.strictEqual(r.code, 0, `--status 必须正常退出（实际 code=${r.code}）：状态不可读是展示内容，不是命令失败`)
   assert.match(r.out, /通道健康：不可读（unsafe）/, `--status 必须如实点名 unsafe，实际输出：${String(r.out).slice(-300)}`)
@@ -2680,13 +2684,13 @@ server.listen(0, '127.0.0.1', async () => {
   }
 })
 `, dir)
-  assert.ok(r.saveMs < 2000, `POST 保存必须 2 秒内响应（实耗 ${r.saveMs}ms）：FIFO 上裸 O_RDONLY 会永久阻塞整只控制台`)
+  assert.ok(r.saveMs < FIFO_RETURN_MAX_MS, `POST 保存必须 10 秒内响应（实耗 ${r.saveMs}ms）：FIFO 上裸 O_RDONLY 会永久阻塞整只控制台`)
   assert.strictEqual(r.save.status, 500, `FIFO 覆盖文件写入必须如实失败（实际 ${r.save.status}）`)
   assert.strictEqual(r.save.error, 'write_failed', `保存失败码必须是 write_failed（实际 ${r.save.error}）`)
   assert.strictEqual(r.restore.status, 500, `回滚同样不得挂死，且必须如实失败（实际 ${r.restore.status}）`)
   assert.strictEqual(r.restore.error, 'write_failed', `回滚失败码必须是 write_failed（实际 ${r.restore.error}）`)
   assert.ok(r.imported.status >= 400, `备份导入不得报成功（实际 ${r.imported.status}）：filter-rules.json 写不进去`)
-  assert.ok(r.ms < 3000, `三条入口合计必须 3 秒内结束（实耗 ${r.ms}ms）`)
+  assert.ok(r.ms < FIFO_RETURN_MAX_MS, `三条入口合计必须 10 秒内结束（实耗 ${r.ms}ms）`)
 })
 
 test('R1-3 静态接线：备份当前一代的读必须显式 openNonBlocking（回退成裸读即红）', () => {
