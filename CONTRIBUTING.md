@@ -55,7 +55,7 @@ npm 不会自动注册仓库钩子，克隆后**必须显式装一次**；装完
 - 停用理由：同配置同段三轮 `storage` 实测 **79.08% / 82.92% / 71.02%**，极差 **11.90pp**（`coveredBy` 285/285 三轮一致 ⇒ 抖动来自测试自身），任何阈值都会随噪声误判。
 - 历史「最低段 `message-store` 69.38%」依据的是含陈旧复用的**虚高值**（旧称「真实全量」的 v3-entry 47.81%、storage 59.30%，实测出自 `06e62cc`、**修复前配置**：`--concurrency 2` + 共享 `xianbaoku_cache`，含假 Killed 风险），**不能用作 `break` 标定依据**——该基线已被证伪。
 - 分数停用后由 **fail-closed 守卫**兜底（`mutation.yml` 在「变异测试」step **之后**）：本段报告 `runtimeErrors > 0`、或 `totalValid === 0`（`mutationScore = NaN`；`determineExitCode` 写的是 `if (mutationScore < breaking)`，`NaN < 65 === false` 会**假绿**）、或报告缺失 ⇒ 该段 job 红。CI 上仍按**段**判定（其余段照跑，`report` job 仍发日报）。
-- **PR-1 起 CI 变异矩阵走 TAP 档**（`stryker.tap.config.js`，15 段；`v3-entry` / `storage` / `qinglong-push` / `check-deps` 四段保留 command 档 `stryker.config.js`，原因见 `AGENTS.md` 的「TAP 档已知限制」），而**本地 `npm run test:mutation` 仍走 command 档** ⇒ 两档不再是同一份配置（测试集仍由 `stryker.tap.config.js` 的加载期断言强制对齐）。阈值未设时本地也不会因分数非 0 退出，需自行按报告判读；那 4 个 command 档段的分数与其余 15 段**不同口径**，跨段比较必须排除。
+- **PR-1 起 CI 变异矩阵走 TAP 档**（`stryker.tap.config.js`，现 31 段；`v3-entry` / `storage` / `qinglong-push-part1` / `qinglong-push-part2` / `check-deps` 五段保留 command 档 `stryker.config.js`，其中 `qinglong/xbk_push.js` 按行段 1-329 / 330-658 拆两段、两段同一根因，原因见 `AGENTS.md` 的「TAP 档已知限制」），而**本地 `npm run test:mutation` 仍走 command 档** ⇒ 两档不再是同一份配置（测试集仍由 `stryker.tap.config.js` 的加载期断言强制对齐）。阈值未设时本地也不会因分数非 0 退出，需自行按报告判读；那 5 个 command 档段的分数与其余 31 段**不同口径**，跨段比较必须排除。
 - 待去 flake + 按 TAP 口径的诚实基线重新标定后，再决定是否恢复阈值；恢复后的回退＝把 `break` 改回 `null`。日报里的合计/分段分数是**观察基线**，不是门禁口径。
 
 ## 改动必须同步的地方

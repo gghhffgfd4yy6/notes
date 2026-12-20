@@ -15,7 +15,7 @@ const { readReportJson, writeStrippedReport, resolveMaxReportBytes } = require('
 const EXPECTED_SEGMENTS = Object.freeze([
   'v3-entry', 'app', 'filter', 'formatter', 'message-store', 'network', 'pusher', 'rules', 'utils',
   'sendnotify-part1', 'sendnotify-part2',
-  'failure-policy', 'storage', 'agents', 'http', 'loop', 'qinglong-push', 'check-deps', 'status',
+  'failure-policy', 'storage', 'agents', 'http', 'loop', 'qinglong-push-part1', 'qinglong-push-part2', 'check-deps', 'status',
   'console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13',
   'filter-store', 'state-schema', 'batch-pure'
 ])

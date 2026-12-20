@@ -1240,13 +1240,14 @@ check('render/analyze：command 档段被标注、TAP 档段不被标注（F-2 �
   })
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-runner-'))
   try {
-    for (const seg of ['storage', 'qinglong-push', 'check-deps', 'app', 'utils']) {
+    const commandSegs = ['storage', 'qinglong-push-part1', 'qinglong-push-part2', 'check-deps']
+    for (const seg of [...commandSegs, 'app', 'utils']) {
       const d = path.join(dir, `mutation-report-${seg}`, 'reports', 'mutation')
       fs.mkdirSync(d, { recursive: true })
       fs.writeFileSync(path.join(d, 'mutation.json'), JSON.stringify(fixtureReport(seg)))
     }
     const out = render(analyze(dir))
-    for (const seg of ['storage', 'qinglong-push', 'check-deps']) {
+    for (const seg of commandSegs) {
       assert.ok(out.includes(`| ${seg}${COMMAND_SEGMENT_MARK} |`), `${seg} 是 command 档，必须被标注：\n${out}`)
       assert.ok(out.includes(`\`${seg}\``), `表下说明必须点名 command 档段 ${seg}`)
     }
@@ -1255,10 +1256,10 @@ check('render/analyze：command 档段被标注、TAP 档段不被标注（F-2 �
       assert.ok(!out.includes(`${seg}${COMMAND_SEGMENT_MARK}`), `${seg} 不得带 command 档标注`)
     }
     assert.ok(out.includes('本表已逐段标注'), '表下说明必须给出「已逐段标注」的结论')
-    assert.ok(out.includes('这 3 段的 score 与其余 2 段**不同口径**'), '说明必须由夹具推导出档位数（3 command / 2 TAP）')
+    assert.ok(out.includes('这 4 段的 score 与其余 2 段**不同口径**'), '说明必须由夹具推导出档位数（4 command / 2 TAP）')
     // 降级：矩阵读不到 ⇒ 不标注，但日报照常渲染（不得崩），且通用口径说明不得整句消失
     const degraded = render(analyze(dir, { matrixPath: path.join(dir, 'no-such-mutation.yml') }))
-    for (const seg of ['storage', 'qinglong-push', 'check-deps', 'app', 'utils']) {
+    for (const seg of [...commandSegs, 'app', 'utils']) {
       assert.ok(!degraded.includes(`${seg}${COMMAND_SEGMENT_MARK}`), `矩阵不可读时必须降级为不标注：${seg}`)
     }
     assert.ok(degraded.includes('这类段的 `covered 口径` 必然等于 `分数`'), '降级时仍须给出通用口径说明')
@@ -1332,7 +1333,7 @@ check('生产默认分段完整时允许生成日报', () => {
   const results = [
     'v3-entry', 'app', 'filter', 'formatter', 'message-store', 'network', 'pusher', 'rules', 'utils',
     'sendnotify-part1', 'sendnotify-part2',
-    'failure-policy', 'storage', 'agents', 'http', 'loop', 'qinglong-push', 'check-deps', 'status',
+    'failure-policy', 'storage', 'agents', 'http', 'loop', 'qinglong-push-part1', 'qinglong-push-part2', 'check-deps', 'status',
     'console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13',
     'filter-store', 'state-schema', 'batch-pure'
   ].map(seg => ({ seg }))

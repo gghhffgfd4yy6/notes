@@ -23,7 +23,7 @@ const TEST_FILE_LINES = (() => {
 const SPECIAL_SEGMENTS = {
   'xbk_function_v3.js': ['v3-entry'],
   'xbk_sendNotify_slim.js': ['sendnotify-part1', 'sendnotify-part2'],
-  'qinglong/xbk_push.js': ['qinglong-push'],
+  'qinglong/xbk_push.js': ['qinglong-push-part1', 'qinglong-push-part2'],
   'scripts/check-deps.js': ['check-deps'],
   'scripts/status.js': ['status'],
   'scripts/console.js': ['console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13'],
@@ -32,7 +32,7 @@ const SPECIAL_SEGMENTS = {
 }
 // 拆段边界固定（与 mutation.yml 真实矩阵一致），终点随文件增长自动跟随。
 // 值为边界数组：N 个边界 ⇒ N+1 段（单边界即两段拆法）。
-const SPLIT_BOUNDARY_RANGES = { 'xbk_sendNotify_slim.js': [750], 'scripts/console.js': [650, 1334, 1984, 2634, 3284, 3709, 4404, 4834, 5234, 5834, 6110, 6390] }
+const SPLIT_BOUNDARY_RANGES = { 'xbk_sendNotify_slim.js': [750], 'qinglong/xbk_push.js': [329], 'scripts/console.js': [650, 1334, 1984, 2634, 3284, 3709, 4404, 4834, 5234, 5834, 6110, 6390] }
 
 // 构造包含所有生产文件的 yml，行段可按文件覆盖
 function buildYml (overrides = {}) {
