@@ -13771,6 +13771,10 @@ async function main () {
   })
 
   await aok('结构红线: v3.360 动效层（资产白名单 / 适配层隔离 / reduced-motion 门控）', () => {
+    // 插桩闸：console-part* 段会把 scripts/console.js 插桩，Object.freeze({…}) 的实参被包成
+    // stryMutAct_* 三元 ⇒ STATIC_ASSETS 不再是对象字面量（AST 形状失真）。本组其余断言也读
+    // console.js 的 AST，源码形状断言只对原始源文件有意义，交 Test workflow 的 npm test 兜底。
+    if (skipIfInstrumented('v3.360 动效层')) return
     const serverModel = loadModel(path.join(__dirname, 'scripts', 'console.js'))
     const motionModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'motion.js'))
     const componentsModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
@@ -13918,6 +13922,10 @@ async function main () {
   })
 
   await aok('结构红线: v3.326 日期区间（资产白名单 / 中文分隔符 / 双月只在桌面 / 44px）', () => {
+    // 插桩闸：console-part* 段会把 scripts/console.js 插桩，Object.freeze({…}) 的实参被包成
+    // stryMutAct_* 三元 ⇒ assetsDecl.init.arguments[0] 不再是对象字面量（.properties 为
+    // undefined，.filter 直接抛错）。源码形状断言只在未插桩时执行，行为红线由 Test workflow 兜底。
+    if (skipIfInstrumented('v3.326 日期区间')) return
     const serverModel = loadModel(path.join(__dirname, 'scripts', 'console.js'))
     const componentsModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
     const cssRules = cssRulesOf(fs.readFileSync(path.join(CONSOLE_ASSET_DIR, 'app.css'), 'utf8'))
