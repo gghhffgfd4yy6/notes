@@ -230,7 +230,7 @@ XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache node scripts/xbk-batch.js --watch --in
 `batch.state.json` 移除，防止攒批随后的定时释放把同一批再推一遍；其它条目与 `lastSentAt`/`lastFlush`/`lastError`
 等状态字段原样保留。`removeKeys` 与攒批自身用同一把 `batch.lock`（`withState`：读 → 滤 → 写都在临界区内），
 不会与 console-worker 的 100ms tick / CLI `--tick` 互相覆盖；默认只按 key 精确匹配，可选第二参 `expectedDigests`
-（key → 已发条目规范化 JSON）做版本比对，队列里同 key 但内容已被修订的条目保留，队列清空时与「发完清零」同口径
+（`[{key,digest}]` 或 key→规范化 JSON 映射）做版本比对，队列里同 key 但内容已被修订的条目保留，队列清空时与「发完清零」同口径
 把 `windowStart` 归零并清掉 `quietSuppressed`。只预览 / 取数失败 / 任一分条失败时队列不动；队列不存在/为空/
 损坏/状态过大时 digest 仍发送成功（损坏文件只留证不覆盖）；`busy` 时 digest 重试一次，仍拿不到就如实告警、
 不失败。细节见 [XBK_DIGEST.md](XBK_DIGEST.md)。

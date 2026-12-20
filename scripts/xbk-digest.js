@@ -1485,11 +1485,11 @@ async function run (opts, deps = {}) {
   // 版本快照取打包前的规范化条目（分条时超限条会被截断成新对象，不能用 chunk.items 比内容）：
   // removeKeys 只在队列条目仍是这一版时才删除，期间被修订重入的条目保留。
   const sentKeySet = new Set(sentKeys)
-  const sentDigests = {}
+  const sentDigests = []
   for (const item of items) {
     const key = item && item.id !== undefined && item.id !== null && item.id !== '' ? item.id : (item && item.key)
     const text = key === undefined || key === null ? '' : String(key)
-    if (text && sentKeySet.has(text)) sentDigests[text] = JSON.stringify(item)
+    if (text && sentKeySet.has(text)) sentDigests.push({ key: text, digest: JSON.stringify(item) })
   }
   await releaseBatchQueue(env, sentKeys, { sleep, human, warn }, sentDigests)
   return { exitCode: 0, report }
