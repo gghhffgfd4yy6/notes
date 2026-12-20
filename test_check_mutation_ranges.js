@@ -573,9 +573,16 @@ function run (ymlText) {
   // 两段都不选。这里像 console 一样对**真实** mutation.yml 做拆段审计，并把夹具常量 SPLIT_BOUNDARY_RANGES
   // 与真实边界对账（边界改错/夹具漂移必须红），再用缝隙/重叠/删段/改名/漂移靶向反例证明推导不是恒真。
   {
-    const wf = fs.readFileSync(path.join(ROOT, '.github', 'workflows', 'mutation.yml'), 'utf8')
-    const ranges = [...wf.matchAll(/name:\s*(qinglong-push-part\d+)[\s\S]{0,300}?mutate:\s*"qinglong\/xbk_push\.js:(\d+)-(\d+)"/g)]
-      .map(m => ({ name: m[1], start: Number(m[2]), end: Number(m[3]) }))
+    const { matrixEntries } = require('./scripts/check-mutation-ranges.js')
+    const ranges = matrixEntries
+      .filter(e => e.name && e.name.startsWith('qinglong-push-part'))
+      .map(e => {
+        const m = String(e.mutate || '')
+        const colon = m.indexOf(':')
+        const dash = m.indexOf('-', colon + 1)
+        if (colon < 0 || dash < 0) return { name: e.name, start: 0, end: 0 }
+        return { name: e.name, start: Number(m.slice(colon + 1, dash)), end: Number(m.slice(dash + 1)) }
+      })
     const lines = fs.readFileSync(path.join(ROOT, 'qinglong', 'xbk_push.js'), 'utf8').split('\n').length - 1
     const EXPECTED_QINGLONG_SEGS = ['qinglong-push-part1', 'qinglong-push-part2']
     const auditQinglongSplit = (rs, expectedBounds = SPLIT_BOUNDARY_RANGES['qinglong/xbk_push.js']) => {
