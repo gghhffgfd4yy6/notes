@@ -313,7 +313,7 @@ const r2Warn = (fn) => {
   const boom = { get keyword () { throw new Error('boom') } }
   assert.deepStrictEqual(r2e.validateConfig(boom), ['⚠️ 配置「keyword」读取失败（boom），已忽略该字段过滤'])
   assert.deepStrictEqual(r2e.validateConfig({ pingbifenlei: 'a###b' }),
-    ['⚠️ 配置「pingbifenlei」不支持 ### 多行分类语法，该规则将被忽略\n   如需按分类屏蔽，请直接写分类名正则，例如：微博|赚客吧'])
+    ['⚠️ 配置「pingbifenlei」不支持 ### 多行分类语法，该规则将被忽略\n   如需按分类屏蔽，请直接写分类名正则，例如：食品|数码'])
   assert.deepStrictEqual(r2e.validateConfig({ zkt_gjc: 123 }),
     ['⚠️ 配置「zkt_gjc」应为字符串，当前为 number，已忽略只看它过滤'])
   assert.deepStrictEqual(r2e.validateConfig({ zkt_gjc: '  ' }), ['⚠️ 配置「zkt_gjc」为空白字符，已忽略只看它过滤'])

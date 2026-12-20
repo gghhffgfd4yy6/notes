@@ -840,7 +840,7 @@ function createRuleEngine ({ Utils, FILTER_FIELDS, compileUserRegex, isRe2Availa
       // pingbifenlei 不支持 ### 多行分类语法，给明确警告
       const pbfl = readField('pingbifenlei')
       if (pbfl.ok && safeStr(pbfl.value) && /###/.test(safeStr(pbfl.value))) {
-        warnings.push('⚠️ 配置「pingbifenlei」不支持 ### 多行分类语法，该规则将被忽略\n   如需按分类屏蔽，请直接写分类名正则，例如：微博|赚客吧')
+        warnings.push('⚠️ 配置「pingbifenlei」不支持 ### 多行分类语法，该规则将被忽略\n   如需按分类屏蔽，请直接写分类名正则，例如：食品|数码')
       }
 
       for (const field of FILTER_FIELDS) {

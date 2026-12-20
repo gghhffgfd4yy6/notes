@@ -1041,7 +1041,7 @@
      文字贴顶。故 meta 行显式居中，pill/时间保持自身高度。 */
   .msg-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: var(--text-dim); font-size: var(--fs-xs); margin-top: var(--sp-1); min-width: 0; }
   .msg-cate { background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--info-fg); border-radius: var(--r-pill); padding: 0 var(--sp-2); font-size: var(--fs-2xs); max-width: 100%; overflow-wrap: anywhere; }
-  /* L2 把「好单线报-娱乐-淘宝」按 - 拆成三段 span.msg-cate-part：段内不折行、段间用淡
+  /* L2 把「好单线报-线报活动-淘宝」按 - 拆成三段 span.msg-cate-part：段内不折行、段间用淡
      圆点分隔，长分类在分隔处换行。旧版整串 + overflow-wrap:anywhere 会把一个词按字符劈开
      （「好单线报-娱」/「乐-淘宝」两行）；aria-label 仍带原始整串，读屏不受影响。 */
   .msg-cate {

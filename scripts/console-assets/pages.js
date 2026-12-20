@@ -1253,7 +1253,7 @@ function msgLink (m, base) {
 }
 
 // 分类名是「来源-品类-平台」的三段式（如 好单线报-日用-京东）；按 '-' 建树，
-// 弹层里逐级下钻，而不是把 83 个全名平铺给用户。
+// 弹层里逐级下钻，而不是把所有分类全名平铺给用户。
 function buildCateTree (categories) {
   const root = { name: '', path: [], children: new Map(), count: 0, total: 0, full: '' }
   for (const c of categories) {
@@ -1288,7 +1288,7 @@ function flatCateLeaves (node, out = []) {
 }
 
 // 分类筛选：自定义弹层而不是原生 <select>。
-// Android 上原生 select 会弹出全屏白底系统列表（80+ 分类、无搜索、与暗色控制台割裂），
+// Android 上原生 select 会弹出全屏白底系统列表（全量分类、无搜索、与暗色控制台割裂），
 // 这里改为暗色下拉 + 搜索，手机端贴底弹出，选中项打勾。
 // 弹层高度上限：搜索框 + 面包屑 + .cate-list(300) + 脚注，旧实现写死 380。
 const CATE_MAX_H = 380
@@ -1440,10 +1440,10 @@ function CategoryPicker ({ value, categories, total, onChange, pageActive = true
   }, [open, narrow])
   const current = categories.find((c) => c.name === value)
   const label = value === '' ? '全部分类' : `${value}${current ? `（${current.count}）` : ''}`
-  // 80+ 分类建树有成本，输入/滚动重渲染时不该重做：tree 只随 categories 变。
+  // 全量分类建树有成本，输入/滚动重渲染时不该重做：tree 只随 categories 变。
   const tree = useMemo(() => buildCateTree(categories), [categories])
   // 当前层节点、搜索词、命中项、层级与最终选项都由 tree/path/q/total/value 派生，
-  // 一次 useMemo 收口：搜索时的整树摊平与 80+ 选项对象只在输入/下钻/选中变化时重建，
+  // 一次 useMemo 收口：搜索时的整树摊平与 全量选项对象只在输入/下钻/选中变化时重建，
   // 滚动定位这类无关重渲染直接复用同一份数组。
   const view = useMemo(() => {
     let node = tree
@@ -1590,7 +1590,7 @@ function titleTailPrice (title) {
   return m ? Number(m[1]) : null
 }
 
-// 分类三段显示（L2-7）：服务端 catename 是「一级-二级-三级」整串（例：好单线报-娱乐-淘宝），
+// 分类三段显示（L2-7）：服务端 catename 是「一级-二级-三级」整串（例：好单线报-线报活动-淘宝），
 // 整串一字排开看不出层级。按 '-' 拆成每段一个 span.msg-cate-part（段间分隔/间距由 CSS 负责，
 // 见 L5），可访问名保留原始整串，读屏不会只听到三段碎片。
 function cateParts (name) {
@@ -4245,9 +4245,9 @@ const FILTER_GROUPS = [
   {
     key: 'category',
     title: '分类',
-    note: '第 2 步 · 分类名命中即屏蔽',
+    note: '第 2 步 · 分类名（旧三段串）/大类/细类命中即屏蔽',
     fields: [
-      { name: 'pingbifenlei', label: '屏蔽分类', hint: '分类名正则（如 美妆|数码）；也可以一行写一个（多行取并集）。不支持 ### 多行分类语法。' }
+      { name: 'pingbifenlei', label: '屏蔽分类', hint: '分类名正则（匹配旧三段串，如 食品|数码；新大类/细类另起一行写 大类:食品饮料 或 细类:乳品乳饮）；也可以一行写一个（多行取并集）。不支持 ### 多行分类语法。' }
     ]
   },
   {
