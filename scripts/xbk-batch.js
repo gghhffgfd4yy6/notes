@@ -935,6 +935,13 @@ function createRuntime (deps = {}) {
     return outcome
   }
 
+  // 状态文件是否已存在（仅存在性检查，不读内容、不建目录/锁）：xbk-digest 在没有攒批队列时
+  // 直接跳过清理。路径归属在 xbk-batch（resolveDir 解析的目录 + FILES.state 常量），
+  // 不在调用点用非字面量路径做 fs 探测。
+  function hasStateFile () {
+    return fs.existsSync(statePath)
+  }
+
   // DR1：汇总推送（xbk-digest --send）已经把某些条目直发出去了，攒批队列里不该再推一遍。
   // 走与攒批自身完全相同的临界区（同一把 batch.lock + readState/writeState 规范化口径）：
   // 读 → 按 key 精确过滤 → 有变化才原子写回，保留状态其它字段（lastSentAt/lastFlush/lastError/
@@ -1279,6 +1286,7 @@ function createRuntime (deps = {}) {
     isDisabled,
     status,
     enqueue,
+    hasStateFile,
     removeKeys,
     flush,
     maybeFlush,
