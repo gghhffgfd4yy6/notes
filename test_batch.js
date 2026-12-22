@@ -1414,11 +1414,12 @@ check('⑬ 步长：默认 120 秒、范围 30–600；30/60/120/150/600 合法�
 check('⑬ 发送点网格：N=120 ⇒ 55/57/59/01/03/05/07/09；N=150 跨小时到 00/02:30/…/10；N=130 到 08:00；N=600 只有 55/05；N=30 每 30 秒', () => {
   const w = (step, h = 9, m = 55, s = 0) => Batch.earlyWindowInfo(T(h, m, s), 55, 10, step)
 
-  // N=120（默认）：窗口 900 秒 / 120 = 7 个间隔 ⇒ 8 个发送点，最后一个 09:55+840s = 10:09。
+  // N=120（默认）：窗口 900 秒 / 120 = 7 个间隔 ⇒ 8 个网格点（最后一个 09:00+840s = 10:09），
+  // 再加「窗口结束点 B(10:10)」收尾 ⇒ 9 个发送点。
   const n120 = w(120)
   assert.strictEqual(n120.stepSeconds, 120)
-  assert.strictEqual(n120.slotCount, 7)
-  assert.strictEqual(n120.pointCount, 8)
+  assert.strictEqual(n120.slotCount, 8)
+  assert.strictEqual(n120.pointCount, 9)
   assert.strictEqual(n120.slotAt, T(9, 55))
   assert.strictEqual(n120.slotEnd, T(9, 57))
   assert.strictEqual(n120.nextSlotAt, T(9, 57))
@@ -1429,8 +1430,12 @@ check('⑬ 发送点网格：N=120 ⇒ 55/57/59/01/03/05/07/09；N=150 跨小时
   assert.strictEqual(w(120, 10, 0, 30).slotAt, T(9, 59), '10:00:30 落在 59:00–01:00 这一段')
   assert.strictEqual(w(120, 10, 1).slotAt, T(10, 1))
   assert.strictEqual(w(120, 10, 9, 59).slotIndex, 7)
-  assert.strictEqual(w(120, 10, 10).slotAt, 0, 'B(10:10) 不在网格上：窗口结束即恢复常规规则')
-  assert.strictEqual(w(120, 10, 10).closing, false)
+  assert.strictEqual(w(120, 10, 9, 59).nextSlotAt, T(10, 10), '最后一个网格点之后的下一点是窗口结束点 B')
+  const closing120 = w(120, 10, 10)
+  assert.strictEqual(closing120.closing, true, 'B 不在网格上也要补一个收尾发送点')
+  assert.strictEqual(closing120.slotAt, T(10, 10))
+  assert.strictEqual(closing120.slotIndex, 8)
+  assert.strictEqual(w(120, 10, 11).closing, false, '收尾期 60s 过后恢复常规规则')
 
   // N=150（2:30）：55:00 + 300s = 10:00:00（跨小时按实际算），最后一个点正好是 B。
   const n150 = w(150)
@@ -1447,24 +1452,26 @@ check('⑬ 发送点网格：N=120 ⇒ 55/57/59/01/03/05/07/09；N=150 跨小时
   assert.strictEqual(closing150.slotAt, T(10, 10))
   assert.strictEqual(closing150.slotIndex, 6)
 
-  // N=130（2:10）：非整分步长，最后一个点 10:08（下一个 10:10:10 已越过 B）。
-  assert.strictEqual(w(130).pointCount, 7)
+  // N=130（2:10）：非整分步长，最后一个网格点 10:08，窗口结束点 10:10 收尾。
+  assert.strictEqual(w(130).pointCount, 8)
   assert.strictEqual(w(130, 9, 57, 10).slotAt, T(9, 57, 10))
   assert.strictEqual(w(130, 9, 57, 9).slotAt, T(9, 55))
   assert.strictEqual(w(130, 9, 59, 20).slotAt, T(9, 59, 20))
   assert.strictEqual(w(130, 10, 1, 30).slotAt, T(10, 1, 30))
   assert.strictEqual(w(130, 10, 8).slotAt, T(10, 8))
-  assert.strictEqual(w(130, 10, 8).nextSlotAt, 0, '10:08 + 2:10 越过 B ⇒ 没有下一个点')
+  assert.strictEqual(w(130, 10, 8).nextSlotAt, T(10, 10), '10:08 + 2:10 越过 B ⇒ 下一点直接是 B')
   assert.strictEqual(w(130, 10, 9, 30).slotAt, T(10, 8), '最后一段延续到 B（不丢条目）')
-  assert.strictEqual(w(130, 10, 10).closing, false)
+  assert.strictEqual(w(130, 10, 10).closing, true)
+  assert.strictEqual(w(130, 10, 10).slotAt, T(10, 10))
 
-  // N=600（10 分钟）：只有 55:00 与 10:05:00 两个点。
+  // N=600（10 分钟）：网格点 55:00 与 10:05:00，再加结束点 10:10。
   const n600 = w(600)
-  assert.strictEqual(n600.pointCount, 2)
+  assert.strictEqual(n600.pointCount, 3)
   assert.strictEqual(n600.slotAt, T(9, 55))
   assert.strictEqual(n600.nextSlotAt, T(10, 5))
   assert.strictEqual(w(600, 10, 5).slotIndex, 1)
   assert.strictEqual(w(600, 10, 6).slotAt, T(10, 5))
+  assert.strictEqual(w(600, 10, 6).nextSlotAt, T(10, 10))
 
   // N=30：30 秒一点，15 分钟窗口共 31 个点，最后一个正好 B。
   const n30 = w(30)
@@ -1473,11 +1480,11 @@ check('⑬ 发送点网格：N=120 ⇒ 55/57/59/01/03/05/07/09；N=150 跨小时
   assert.strictEqual(w(30, 10, 9, 30).slotAt, T(10, 9, 30))
   assert.strictEqual(w(30, 10, 9, 30).nextSlotAt, T(10, 10))
 
-  // 窗口比步长还短：A=59/B=0（1 分钟）N=120 ⇒ 只有开窗那一个点，没有下一个点。
+  // 窗口比步长还短：A=59/B=0（1 分钟）N=120 ⇒ 开窗点 + 结束点 B(10:00)。
   const tiny = Batch.earlyWindowInfo(T(9, 59), 59, 0, 120)
-  assert.strictEqual(tiny.pointCount, 1)
-  assert.strictEqual(tiny.slotCount, 0)
-  assert.strictEqual(tiny.nextSlotAt, 0)
+  assert.strictEqual(tiny.pointCount, 2)
+  assert.strictEqual(tiny.slotCount, 1)
+  assert.strictEqual(tiny.nextSlotAt, T(10, 0))
 })
 
 checkAsync('⑬ N=120（默认）：55 首条 + 57/59/01/03/05/07/09 各一条；空段跳过、同点不双发', async () => {
@@ -1521,11 +1528,18 @@ checkAsync('⑬ N=120（默认）：55 首条 + 57/59/01/03/05/07/09 各一条�
       labels.push(`10:${String(m).padStart(2, '0')}`)
     }
     assert.deepStrictEqual(labels, ['09:57', '09:59', '10:01', '10:03', '10:05', '10:07', '10:09'])
-    assert.strictEqual(sent.length, 8, '1 次开窗 + 7 个发送点')
+    assert.strictEqual(sent.length, 8, '1 次开窗 + 7 个网格发送点')
+    // 10:09 之后、窗口结束前入队的条目：B(10:10) 再来收尾发一次（不再漏到 10:30）。
+    NOW = T(10, 9, 50)
+    runtime.enqueue([mkRaw(8109)], { baseUrl: BASE })
     NOW = T(10, 10)
-    assert.strictEqual((await runtime.maybeFlush()).sent, false, 'B 不是网格点：10:10 不再发窗口聚合')
+    const closing = await runtime.maybeFlush()
+    assert.strictEqual(closing.sent, true, 'B(10:10) 是收尾发送点')
+    assert.strictEqual(closing.reason, 'early-minute')
+    assert.strictEqual(closing.count, 1)
+    assert.strictEqual(sent.length, 9, '1 次开窗 + 7 个网格点 + B 收尾')
     assert.strictEqual(runtime.status().pending, 0)
-    assert.strictEqual(runtime.status().lastEarlySlotAt, T(10, 9))
+    assert.strictEqual(runtime.status().lastEarlySlotAt, T(10, 10))
   } finally { cleanup(dir) }
 })
 
@@ -1608,16 +1622,19 @@ checkAsync('⑬ N=130（2:10）：57:10/59:20/01:30/03:40/05:50/08:00 逐点发�
       assert.strictEqual(r.reason, 'early-minute')
     }
     assert.strictEqual(sent.length, 7)
-    // 10:08 之后没有点：10:09 入队在窗口内不发，10:10 起恢复常规规则（这里三规则全关 ⇒ 等下次开窗）。
+    // 10:08 之后最后一段：10:09 入队等 B(10:10) 收尾发，不拖到下一个整点。
     NOW = T(10, 9)
     runtime.enqueue([mkRaw(8308)], { baseUrl: BASE })
     assert.strictEqual((await runtime.maybeFlush()).reason, 'early-wait')
-    NOW = T(10, 10, 30)
-    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+    NOW = T(10, 10)
+    const tail = await runtime.maybeFlush()
+    assert.strictEqual(tail.sent, true, 'B(10:10) 必须发最后一段')
+    assert.strictEqual(tail.reason, 'early-minute')
+    assert.strictEqual(tail.count, 1)
+    assert.strictEqual(sent.length, 8)
     const st = runtime.status()
-    assert.strictEqual(st.pending, 1)
-    assert.strictEqual(st.nextSendAt, T(10, 55), '过 B 后等下一小时 55 分开窗')
-    assert.strictEqual(st.lastEarlySlotAt, T(10, 8))
+    assert.strictEqual(st.pending, 0)
+    assert.strictEqual(st.lastEarlySlotAt, T(10, 10))
   } finally { cleanup(dir) }
 })
 
@@ -1717,31 +1734,37 @@ checkAsync('⑬ 静默叠加（N=120）：02:55 窗口不发，07:00 补发并�
   } finally { cleanup(dir) }
 })
 
-checkAsync('⑬ 过 B 恢复（N=120）：10:09 之后窗口里不再发，10:10 起条数立刻生效', async () => {
+checkAsync('⑬ 窗口结束点 B 收尾（N=120，B 不在网格）：10:09:50 入队在 B(10:10) 就发，不等 10:30 整点', async () => {
   const dir = tmpDir()
   try {
     let NOW = T(9, 54)
-    const { runtime } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY2, countEnabled: true, count: 5 } })
+    const { runtime } = mkRuntime(dir, { now: () => NOW, config: { ...EARLY2, timeEnabled: true, timeMinutes: 30, hourlyEnabled: true, hourlyMinute: 30, hourlySecond: 0, countEnabled: true, count: 30 } })
     runtime.enqueue([mkRaw(8701)], { baseUrl: BASE })
     NOW = T(9, 55)
     await runtime.maybeFlush()
-    // 10:09 这个点先发掉，保证接下来的条目落在「最后一段」里。
+    // 10:09 这个网格点先发掉，保证接下来的条目落在「最后一段」里。
     NOW = T(10, 8, 50)
     runtime.enqueue([mkRaw(8702)], { baseUrl: BASE })
     NOW = T(10, 9)
     assert.strictEqual((await runtime.maybeFlush()).reason, 'early-minute')
-    NOW = T(10, 9, 30)
+    NOW = T(10, 9, 50)
     runtime.enqueue([8703, 8704, 8705, 8706, 8707].map((id) => mkRaw(id)), { baseUrl: BASE })
-    assert.strictEqual((await runtime.maybeFlush()).reason, 'early-wait', '最后一段没有新的发送点')
+    assert.strictEqual((await runtime.maybeFlush()).reason, 'early-wait', 'B 之前的最后一段不发')
     const st = runtime.status()
-    assert.strictEqual(st.nextSendAt, T(10, 10), '等 B(10:10) 恢复常规规则，而不是更早')
-    assert.strictEqual(st.nextReason, 'count')
+    assert.strictEqual(st.nextSendAt, T(10, 10), '下一发送点就是 B(10:10)')
+    assert.strictEqual(st.nextReason, 'early-minute')
     NOW = T(10, 10)
     const fired = await runtime.maybeFlush()
-    assert.strictEqual(fired.sent, true)
-    assert.strictEqual(fired.reason, 'count')
+    assert.strictEqual(fired.sent, true, 'B(10:10) 必须收尾发')
+    assert.strictEqual(fired.reason, 'early-minute')
     assert.strictEqual(fired.count, 5)
     assert.strictEqual(runtime.status().pending, 0)
+    assert.strictEqual(runtime.status().lastEarlySlotAt, T(10, 10))
+    // 收尾期过后恢复常规规则：10:11 入队的条目按 10:30 整点/整点定时走，不再被窗口压住到未知时间。
+    NOW = T(10, 11)
+    runtime.enqueue([mkRaw(8708)], { baseUrl: BASE })
+    assert.strictEqual((await runtime.maybeFlush()).sent, false)
+    assert.strictEqual(runtime.status().nextSendAt, T(10, 30))
   } finally { cleanup(dir) }
 })
 

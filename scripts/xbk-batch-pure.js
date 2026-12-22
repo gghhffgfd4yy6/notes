@@ -257,10 +257,11 @@ function hourlyOccurrenceAtOrAfter (fromMs, minute, second) {
 //   · k = 0 的那一条（openAt 本身）是「A 分整释放」，内容是 A 之前攒的全部；
 //   · 之后第 k 个发送点 = openAt + k×N 秒（k = 1..floor(窗口长度/N)），发「上一段里攒的」聚合；
 //   · 空段不发；同一个发送点绝不发两条；每个条目只发一次。
-//   · 发送点**不越过 B**：`A=55,B=10,N=120` ⇒ 55:00/57:00/…/09:00（8 个点）；
-//     `N=150` ⇒ 55:00/57:30/00:00/…/10:00（7 个点，最后一个正好 B，跨小时按秒实际相加）。
-//   · 只有 B 正好落在网格上（窗口长度是 N 的整数倍）时才有 60s 收尾期：让「上一轮失败/进程刚醒」
-//     能补发 B 那一条；B 不在网格上时，到 B 就恢复常规规则（最后一段剩下的条目交给间隔/条数/整点）。
+//   · 发送点**不越过 B**：`A=55,B=10,N=120` ⇒ 55:00/57:00/…/09:00 + 结束点 B（10:10）收尾（9 个点）；
+//     把点铺满时 `N=150` ⇒ 55:00/57:30/00:00/…/10:10（7 个点，最后一个正好 B，跨小时按秒实际相加）；
+//   · B 永远是发送点：落在网格上时就是最后一个网格点；不在网格上时单独补一个 10:10 收尾点，
+//     把「最后一个网格点到 B 之间」的新增条目在 B 发出（不再等到 30 分整点/间隔）。
+//     收尾期 60 秒（B 到 B+60s）用于失败/进程刚醒的重试，之后恢复常规规则。
 // 静默 02:00–07:00 优先：窗口落在静默里也不发，07:00 补发（并记为「当前所在那一段」已发）。
 function normalizeStepSeconds (stepSeconds) {
   if (!Number.isInteger(stepSeconds)) return DEFAULTS.earlyStepSeconds
@@ -298,25 +299,29 @@ function earlyWindowInfo (nowMs, a, b, stepSeconds) {
   let openAt = base + (clock.hour * 60 + a) * 60000
   if (openAt > nowMs) openAt -= 3600000
   const closeAt = openAt + lengthMs
-  // 最后一个发送点相对 openAt 的偏移：k×N 不超过窗口长度。
+  // 最后一个网格点相对 openAt 的偏移：k×N 不超过窗口长度；B 不在网格上时再补一个结束点。
   const spanMs = Math.floor(lengthMs / stepMs) * stepMs
-  const slotCount = spanMs / stepMs
-  // active：三条规则被压住的区间 [openAt, closeAt)；closing：B 正好是发送点时的 60s 收尾期。
+  const hasTailSlot = spanMs < lengthMs
+  const gridSlotCount = spanMs / stepMs
+  const slotCount = gridSlotCount + (hasTailSlot ? 1 : 0)
+  // active：三条规则被压住的区间 [openAt, closeAt)；closing：B 边界后的 60s 收尾期（B 永远是发送点）。
   const active = nowMs >= openAt && nowMs < closeAt
-  const closing = spanMs === lengthMs && nowMs >= closeAt && nowMs < closeAt + 60000
+  const closing = nowMs >= closeAt && nowMs < closeAt + 60000
   const prevCloseAt = nowMs >= closeAt ? closeAt : closeAt - 3600000
   let slotIndex = -1
   let slotAt = 0
   if (active) {
-    // active ⇒ 0 ≤ elapsed < lengthMs；最后一段（尾巴）夹到最后一个发送点。
-    slotIndex = Math.min(slotCount, Math.floor((nowMs - openAt) / stepMs))
+    // active ⇒ 0 ≤ elapsed < lengthMs；最后一段（尾巴）夹到最后一个网格点，等结束点 B 收尾。
+    slotIndex = Math.min(gridSlotCount, Math.floor((nowMs - openAt) / stepMs))
     slotAt = openAt + slotIndex * stepMs
   } else if (closing) {
     slotIndex = slotCount
     slotAt = closeAt
   }
-  const slotEnd = slotAt > 0 ? (closing ? closeAt + 60000 : Math.min(slotAt + stepMs, closeAt)) : 0
-  const nextSlotAt = slotAt > 0 && slotAt + stepMs <= openAt + spanMs ? slotAt + stepMs : 0
+  const slotEnd = slotAt > 0 ? (slotAt === closeAt ? closeAt + 60000 : Math.min(slotAt + stepMs, closeAt)) : 0
+  const nextSlotAt = slotAt > 0 && slotAt < closeAt
+    ? Math.min(slotAt + stepMs, closeAt)
+    : 0
   return {
     disabled: false,
     active,
@@ -470,7 +475,7 @@ function nextSendAt ({ state, config, nowMs }) {
     // 本段已处理：下一次是下一个发送点（窗口内）。
     if (win.active && win.nextSlotAt > 0) return { at: win.nextSlotAt, reason: 'early-minute' }
   }
-  // 窗口内三条规则不参与：B 收尾期最早 closeAt+60s 恢复；最后一段（B 不在网格上）到 closeAt 恢复。
+  // 窗口内三条规则不参与：B 收尾期最早 closeAt+60s 恢复（B 永远是发送点）。
   // v3.553：尾部一段（最后一个发送点已发、还没到 B）也必须压住常规规则，下次预计只能等 closeAt。
   const releaseAt = win && !win.disabled && (win.active || win.closing)
     ? (win.closing ? win.closeAt + 60000 : win.closeAt)
