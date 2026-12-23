@@ -17,6 +17,9 @@ const zlib = require('node:zlib')
 const net = require('node:net')
 const acorn = require('acorn')
 const { spawn, spawnSync } = require('node:child_process')
+const nodeCrypto = require('node:crypto')
+const sha256Text = (s) => nodeCrypto.createHash('sha256').update(s).digest('hex')
+const sha256File = (p) => nodeCrypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')
 
 // C5-020：源码锁的两条纪律。
 // ① 切片的锚点必须先存在：`src.slice(src.indexOf(a), src.indexOf(b))` 在锚点消失时 indexOf
@@ -5910,7 +5913,7 @@ async function reworkRegressionTests () {
       assert.strictEqual(disk.filter.pingbibiaoti, '永久P\n活跃Z', '同刻到期多条一次清理')
       assert.strictEqual(disk.filter.pingbineirong, 'X', '其他字段保留')
       assert.deepStrictEqual(disk.ttl.entries.map((e) => e.line), ['活跃Z'], '孤儿记录只删记录，活跃条目保留')
-      assert.strictEqual(fs.readFileSync(paths.backupFor(1), 'utf8'), rawBefore, '清理前一代必须写备份')
+      assert.strictEqual(sha256File(paths.backupFor(1)), sha256Text(rawBefore), '清理前一代必须写备份')
       const audit = fs.readFileSync(paths.audit, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
       const last = audit[audit.length - 1]
       assert.strictEqual(last.action, 'ttl_expire')
@@ -5975,7 +5978,7 @@ async function reworkRegressionTests () {
       assert.ok(!disk.filter.pingbibiaoti.includes('到期B') && !disk.filter.pingbineirong.includes('到期E'),
         '到期行必须物理删除')
       assert.deepStrictEqual(disk.ttl.entries.map((e) => e.line), ['活跃H'], '仅保留未到期记录')
-      assert.strictEqual(fs.readFileSync(paths.backupFor(1), 'utf8'), rawBefore, '清理前原文必须备份')
+      assert.strictEqual(sha256File(paths.backupFor(1)), sha256Text(rawBefore), '清理前原文必须备份')
       const afterActive = FilterStore.mergeActiveFilterWithTtl({
         defaults: {}, keyword: {}, override: disk.filter, ttl: disk.ttl, now
       })
@@ -6168,7 +6171,7 @@ async function reworkRegressionTests () {
       let res = consoleApi.sweepExpiredTtlOnce()
       assert.strictEqual(res.ok, true)
       assert.strictEqual(res.skipped, 'corrupt')
-      assert.strictEqual(fs.readFileSync(paths.file, 'utf8'), '{broken-json')
+      assert.strictEqual(sha256File(paths.file), sha256Text('{broken-json'), '损坏文件不得被改写')
       assert.deepStrictEqual(baksOf(), [], '损坏跳过不得写备份')
       assert.strictEqual(fs.existsSync(paths.audit), false, '损坏跳过不得写审计')
       fs.unlinkSync(paths.file)
