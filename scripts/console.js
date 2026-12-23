@@ -4630,7 +4630,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
     if (saved.ttl !== undefined) {
       const ttlCheck = FilterStore.validateTtl(saved.ttl, { forWrite: false })
       if (!ttlCheck.ok) return null
-      draftTtl = FilterStore.reconcileTtl(ttlCheck.ttl, normalized.filter)
+      draftTtl = FilterStore.reconcileTtl(ttlCheck.ttl, FilterStore.mergeFilterDraftPatch(loadCurrentFilter(), normalized.filter))
     }
     return { filter: normalized.filter, baseRevision: saved.baseRevision, savedAt, ttl: draftTtl }
   }
@@ -4661,7 +4661,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       if (Object.prototype.hasOwnProperty.call(body, 'ttl') && body.ttl !== undefined) {
         const ttlCheck = FilterStore.validateTtl(body.ttl, { forWrite: false })
         if (!ttlCheck.ok) { sendFilterValidation(res, ttlCheck.errors); return }
-        draftTtl = FilterStore.reconcileTtl(ttlCheck.ttl, normalized.filter)
+        draftTtl = FilterStore.reconcileTtl(ttlCheck.ttl, FilterStore.mergeFilterDraftPatch(loadCurrentFilter(), normalized.filter))
       }
       const current = currentFilterRevision()
       if (baseRevision !== current) {

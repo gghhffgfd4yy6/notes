@@ -4546,7 +4546,35 @@ function ttlProblemText (problem) {
 function ttDeletePreviewText (preview) {
   if (preview && preview.available === false) return reEvalText(preview)
   const n = preview && preview.capped === true ? `≥${fmtNum(preview.reEvalCount)}` : fmtNum(preview ? preview.reEvalCount : null)
-  return `试算会命中 ${n} 条历史被过滤记录；临时屏蔽词到期/删除不改变过滤指纹，可能放出的历史条目不会补推，仅影响之后的新条目。`
+  return `试算可能放出 ${n} 条历史被过滤记录；临时屏蔽词到期/删除不改变过滤指纹，可能放出的历史条目不会补推，仅影响之后的新条目。`
+}
+
+// 服务端时钟锚点：同一 serverNow（304 缓存回放/轮询复用）保留原 localAt 继续外推；
+// fresh（刚保存/GET 新响应）或 serverNow 真的变化才重置锚点。独立纯函数便于直测接线。
+function ttlAnchorNext (cur, serverNow, fresh, localNow) {
+  const prev = cur && typeof cur === 'object' ? cur : {}
+  const sn = Math.floor(Number(serverNow))
+  if (!Number.isFinite(sn) || sn <= 0) return prev
+  const prevServer = Number(prev.serverNow)
+  const prevLocal = Number(prev.localAt)
+  if (fresh || prevServer !== sn || !Number.isFinite(prevLocal) || prevLocal <= 0) {
+    return { serverNow: sn, localAt: Number(localNow) }
+  }
+  return prev
+}
+
+// 删除确认竞态守卫：确认时若本机有未保存修改或正式 revision 已变（轮询/其它标签页保存），
+// 必须拒绝用旧预览候选覆盖新状态；'ok' 才可使用候选构建时的 baseRevision 提交。
+function ttlDeleteGuard (dirty, currentRevision, baseRevision) {
+  if (dirty) return 'dirty'
+  if (!Number.isSafeInteger(currentRevision) || !Number.isSafeInteger(baseRevision) || currentRevision !== baseRevision) return 'stale'
+  return 'ok'
+}
+
+// 过期组转永久点击时复检：渲染时未过期不等于点击时仍有效（按服务端时钟外推的 nowMs）。
+function ttlConvertAllowed (group, nowMs) {
+  return !!(group && typeof group === 'object' && Number.isFinite(nowMs) && nowMs > 0 &&
+    !group.expired && Number.isFinite(group.expiresAt) && nowMs < group.expiresAt)
 }
 
 function FilterTtlSection ({ entries, serverNow, receivedAtLocal, active, dirty, busy, ttlSaving, onAdd, onRenew, onConvert, onDelete }) {
@@ -4779,10 +4807,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     setTtlEntries(ttl.entries.filter((e) => e && typeof e === 'object').map((e) => ({ ...e })))
     const serverNow = Number(ttl.serverNow)
     if (!Number.isFinite(serverNow) || serverNow <= 0) return
-    const cur = ttlClockRef.current
-    if (fresh || cur.serverNow !== Math.floor(serverNow) || !cur.localAt) {
-      ttlClockRef.current = { serverNow: Math.floor(serverNow), localAt: Date.now() }
-    }
+    ttlClockRef.current = ttlAnchorNext(ttlClockRef.current, serverNow, fresh, Date.now())
   }, [])
   const ttlServerNowNow = () => ttlServerNow(ttlClockRef.current.serverNow, ttlClockRef.current.localAt, Date.now())
   // 表单入场（v3.360）：分组先到、字段随后到，只播一次（轮询重拉不重播）。
@@ -4855,7 +4880,12 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     let restoreNotice = null
     if (saved) {
       const draftTtl = d && d.ttl && typeof d.ttl === 'object' ? d.ttl : null
-      const draftNow = draftTtl ? Number(draftTtl.serverNow) : 0
+      // 草稿里的 ttl 可能来自 304 缓存副本：与 setTtlFromServer 同口径——同 serverNow 沿用原锚点外推，
+      // 不能用可能陈旧的原始 serverNow 直接当过期的 now（会漏剔除/误剔除）。
+      const draftServerNow = draftTtl ? Math.floor(Number(draftTtl.serverNow)) : 0
+      const anchor = ttlClockRef.current
+      const draftReceivedAt = anchor && anchor.serverNow === draftServerNow && anchor.localAt ? anchor.localAt : Date.now()
+      const draftNow = draftServerNow > 0 ? ttlServerNow(draftServerNow, draftReceivedAt, Date.now()) : 0
       const savedDraft = ttlPruneExpiredLines(
         filterDraftFrom({ filter: saved.filter }),
         draftTtl && Array.isArray(draftTtl.entries) ? draftTtl.entries : [],
@@ -5357,21 +5387,20 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
       }
       const code = showFailure(res, ttlMode ? '临时屏蔽词保存失败' : (copy ? '复制默认规则失败' : '保存失败'))
       const errors = res.data && Array.isArray(res.data.errors) ? res.data.errors : []
-      if (ttlMode) {
-        if (code === 'validation_failed' && errors.some((x) => x && x.code === 'wide_match_confirm_required')) {
-          setNotice({ tone: 'warn', text: '当前规则含 .* 全命中字段：请先用表单底部「校验并保存」完成一次二次确认，再管理临时屏蔽词。' })
-        }
-        return false
-      }
       if (code === 'store_corrupt') {
         // 直接保存并继续时：保持等待者，用户确认覆盖并成功后还能继续原切页。
-        // 取消由 closeDialog() 统一 resolve(false)。
-        setDialog({ kind: 'corrupt', filter, baseRevision, confirmWideMatch })
+        // 取消由 closeDialog() 统一 resolve(false)。TTL 操作同样走「确认覆盖」确认。
+        setDialog({ kind: 'corrupt', filter, baseRevision, confirmWideMatch, ttl, successText, ttlMode })
         return false
       }
       if (code === 'validation_failed' && errors.some((x) => x && x.code === 'wide_match_confirm_required')) {
         // 同理：让保存请求保持 pending，确认后成功再放行；不能提前 resolve(false)。
-        setDialog({ kind: 'copyWide', filter, baseRevision, copy: copy === true })
+        // TTL 操作（含删除预览后的最终保存）复用同一条宽匹配二次确认，确认后以 confirmWideMatch:true 提交。
+        setDialog({ kind: 'copyWide', filter, baseRevision, copy: copy === true, ttl, successText, ttlMode })
+        return false
+      }
+      if (ttlMode) {
+        setDialog(null)
         return false
       }
       // 其余失败（revision_mismatch / write_busy / validation_failed / 503…）关掉确认弹窗，
@@ -5575,13 +5604,13 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     }
     return true
   }
-  const saveTtl = async ({ candidate, entries, successText }) => {
+  const saveTtl = async ({ candidate, entries, successText, baseRevision }) => {
     if (!data || ttlOpRef.current || busy) return false
     ttlOpRef.current = true
     try {
       return await submitSave({
         filter: candidate,
-        baseRevision: data.revision,
+        baseRevision: Number.isSafeInteger(baseRevision) ? baseRevision : data.revision,
         confirmWideMatch: false,
         ttl: { schema: 1, entries },
         successText,
@@ -5635,6 +5664,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     return saveTtl({
       candidate,
       entries: plan.ttl.entries,
+      baseRevision: data.revision,
       successText: `已保存临时屏蔽词「${line}」（${labels}${extended}，绝对到期 ${fmtTime(expiresAt)} 北京时间）；到期自动失效、不补推历史`
     })
   }
@@ -5670,15 +5700,22 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     return saveTtl({
       candidate,
       entries: renew.ttl.entries,
+      baseRevision: data.revision,
       successText: `已续期临时屏蔽词「${group.line}」至 ${fmtTime(target)} 北京时间（取 max，不缩短）；到期自动失效、不补推历史`
     })
   }
   const onTtlConvert = async (group) => {
     if (!guardTtl()) return false
-    if (group.expired) {
+    const clickNow = ttlServerNowNow()
+    if (!clickNow) {
+      setErr('转永久失败：服务端时间尚未就绪，请稍后重试。')
+      return false
+    }
+    if (!ttlConvertAllowed(group, clickNow)) {
       setErr('')
       setFieldErrors({})
       setNotice({ tone: 'warn', text: `「${group.line}」已过期·不生效，不能直接转永久（该行已按到期规则失效）；如需永久请重新添加到普通规则。` })
+      load().catch(() => {})
       return false
     }
     const dropped = ttlDropGroupEntries(ttlEntries, group)
@@ -5689,15 +5726,18 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     return saveTtl({
       candidate,
       entries: dropped.entries,
+      baseRevision: data.revision,
       successText: `已将「${group.line}」转为永久规则（只删 TTL 记录、保留 ${labels} 的规则行）`
     })
   }
   const onTtlDelete = async (group) => {
     if (!guardTtl()) return
+    const baseRevision = data.revision
     const plan = ttlDeletePlan({ filter: draft, entries: ttlEntries, group })
     if (!plan.ok) { setErr('删除临时屏蔽词失败：条目信息不完整。'); return }
     const candidate = buildTtlCandidate(plan.filter, plan.fields)
     const ttlNext = { schema: 1, entries: plan.ttl.entries }
+    const deleteCount = Math.max(0, ttlEntries.length - ttlNext.entries.length)
     ttlOpRef.current = true
     setBusy('ttl-preview')
     setErr('')
@@ -5706,7 +5746,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     try {
       const pv = await apiPostFilterPreview({ schema: 1, filter: candidate, ttl: ttlNext, confirmWideMatch: true })
       if (!pv.ok) { showFailure(pv, '删除前预览失败'); return }
-      setDialog({ kind: 'ttlDelete', group, filter: candidate, entries: ttlNext.entries, preview: pv.data, baseRevision: data.revision })
+      setDialog({ kind: 'ttlDelete', group, filter: candidate, entries: ttlNext.entries, deleteCount, preview: pv.data, baseRevision })
     } catch (e) {
       setErr(`删除前预览失败：${e.message}`)
     } finally {
@@ -5717,12 +5757,28 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
   const confirmTtlDelete = async () => {
     const d = dialog
     if (!d || d.kind !== 'ttlDelete' || busy) return
+    const guard = ttlDeleteGuard(
+      dirtyRef.current || dirtyFields.length > 0,
+      data ? data.revision : null,
+      d.baseRevision
+    )
+    if (guard === 'dirty') {
+      setNotice({ tone: 'warn', text: '规则已有未保存修改，已取消本次删除；请先保存或放弃草稿后重新打开删除预览。' })
+      setDialog((cur) => (cur && cur.kind === 'ttlDelete' ? null : cur))
+      return
+    }
+    if (guard === 'stale') {
+      setNotice({ tone: 'warn', text: `规则版本已变化（预览基于 r${d.baseRevision}${data ? `，当前 r${data.revision}` : ''}），已取消本次删除；请重新打开删除预览确认。` })
+      setDialog((cur) => (cur && cur.kind === 'ttlDelete' ? null : cur))
+      return
+    }
     const ok = await saveTtl({
       candidate: d.filter,
       entries: d.entries,
+      baseRevision: d.baseRevision,
       successText: `已删除临时屏蔽词「${d.group.line}」（同步删除规则行与 TTL 记录；仅影响之后的新条目，不补推历史）`
     })
-    if (!ok) setDialog(null)
+    if (!ok) setDialog((cur) => (cur && cur.kind === 'ttlDelete' ? null : cur))
   }
 
   const closeDialog = () => {
@@ -5804,7 +5860,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
       return html`<${ConfirmDialog} open=${true} title="覆盖已损坏的规则文件？"
         confirmLabel=${busy === 'save' ? '覆盖中…' : '确认覆盖'} busy=${busy === 'save'}
         onCancel=${closeDialog}
-        onConfirm=${() => submitSave({ filter: dialog.filter, baseRevision: dialog.baseRevision, confirmWideMatch: dialog.confirmWideMatch, confirmReplaceCorrupt: true })}>
+        onConfirm=${() => submitSave({ filter: dialog.filter, baseRevision: dialog.baseRevision, confirmWideMatch: dialog.confirmWideMatch, confirmReplaceCorrupt: true, ttl: dialog.ttl, successText: dialog.successText, ttlMode: dialog.ttlMode === true })}>
         <div class="fr-dialog-line">覆盖文件已损坏，不能作为可回滚版本。确认后用当前编辑内容重建覆盖文件（confirmReplaceCorrupt:true）。</div>
         <div class="modal-note">重建后同样下一轮生效；损坏内容不会被保留。</div>
       <//>`
@@ -5813,7 +5869,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
       return html`<${ConfirmDialog} open=${true} title="含 .* 全命中字段"
         confirmLabel=${busy === 'save' ? (dialog.copy ? '复制中…' : '保存中…') : (dialog.copy ? '确认复制' : '确认保存')} busy=${busy === 'save'}
         onCancel=${closeDialog}
-        onConfirm=${() => submitSave({ filter: dialog.filter, baseRevision: dialog.baseRevision, confirmWideMatch: true, copy: dialog.copy === true })}>
+        onConfirm=${() => submitSave({ filter: dialog.filter, baseRevision: dialog.baseRevision, confirmWideMatch: true, copy: dialog.copy === true, ttl: dialog.ttl, successText: dialog.successText, ttlMode: dialog.ttlMode === true })}>
         <div class="fr-dialog-line">以下字段 trim 后是 .* / ^.*$：${wideFieldsOf(dialog.filter).join('、') || '（未知）'}。保存后几乎所有记录都会被命中。</div>
         <div class="modal-note">确认后以 confirmWideMatch:true 写入覆盖文件；同样下一轮生效。</div>
       <//>`
@@ -5846,11 +5902,14 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
         : ''
       const preview = dialog.preview && typeof dialog.preview === 'object' ? dialog.preview : {}
       const deleting = busy === 'ttl'
+      const deleteCount = Number.isSafeInteger(dialog.deleteCount)
+        ? dialog.deleteCount
+        : (Array.isArray(group.entries) ? group.entries.length : 0)
       return html`<${ConfirmDialog} open=${true} title="确认删除临时屏蔽词"
         confirmLabel=${deleting ? '删除中…' : '确认删除'} busy=${deleting}
         onCancel=${closeDialog}
         onConfirm=${() => { confirmTtlDelete().catch(() => {}) }}>
-        <div class="fr-dialog-line">将删除「${group.line || ''}」在 ${labels || '所选字段'} 的规则行与 TTL 记录（共 ${Array.isArray(dialog.entries) ? dialog.entries.length : 0} 条记录）。</div>
+        <div class="fr-dialog-line">将删除「${group.line || ''}」在 ${labels || '所选字段'} 的规则行与 TTL 记录（共 ${deleteCount} 条记录）。</div>
         <div class="fr-dialog-line">${ttDeletePreviewText(preview)}</div>
         ${preview.available !== false && html`<div class="fr-field-hint">已扫描 ${fmtNum(preview.scanned)} 条历史被过滤记录${preview.capped ? '（已达单次扫描预算，实际可能更多）' : ''}；预览只在内存试算，不落盘、不推进过滤 hash、不触发推送。</div>`}
         <div class="modal-note">删除后不影响已推送历史、不补推历史条目，只对之后的新条目生效；当前正在跑的一轮不换规则。</div>

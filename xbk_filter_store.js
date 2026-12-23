@@ -1294,6 +1294,22 @@ function reconcileTtl (ttl, filter) {
 }
 
 /**
+ * 草稿只提交 dirty 字段（patch），服务端 reconcile ttl 必须按「当前生效覆盖规则 + patch」合并后的
+ * 草稿生效规则判断行是否存在，否则只改 A 字段时 B 字段的 TTL 记录会被误当孤儿清掉。
+ * 当前覆盖文件损坏/degraded 时没有可信基线，只按 patch 本身算（不得借用 LKG/代码默认冒充已存规则）。
+ */
+function mergeFilterDraftPatch (loaded, patch) {
+  const base = loaded && loaded.source !== 'corrupt' && loaded.filter && typeof loaded.filter === 'object' ? loaded.filter : {}
+  const add = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {}
+  const out = {}
+  for (const field of FILTER_RULE_FIELDS) {
+    if (typeof add[field] === 'string') out[field] = add[field]
+    else if (typeof base[field] === 'string') out[field] = base[field]
+  }
+  return out
+}
+
+/**
  * 校验 ttl 形状；forWrite=true 时追加写路径约束：
  *   · 新条目（或改写过的条目）到期时间距 now 必须在 [1h, 365d]；
  *   · 新条目对应的行若已是「已有永久规则行」（previousFilter 有该行且 previousTtl 无该记录）则拒绝；
@@ -2727,6 +2743,7 @@ module.exports = {
   // 保分隔符行剥离纯函数：控制台 sweep 物理清理直接复用，避免 split/join 把未动行的 <br>/CRLF 归一成 \n 漂移 hash。
   stripRuleLinesByKeySet,
   reconcileTtl,
+  mergeFilterDraftPatch,
   mergeActiveFilterWithTtl,
   loadFilterRules,
   // O1：常驻进程内的「签名不变 ⇒ 复用上一轮 active」入口与它的进程内状态工厂。
