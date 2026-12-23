@@ -4388,6 +4388,106 @@ test('TTL：loadFilterRulesCached 到 nextExpiryMs 时即使文件签名不变�
   assert.strictEqual(again.active, after.active)
 })
 
+test('TTL：磁盘覆盖文件 ttl 结构非法（field/缺键/entries 非数组）判 corrupt；LKG ttl 形状非法 readLastGood 返回 null', () => {
+  const t0 = TTL_T0
+  const badTtls = [
+    { label: 'field 不在 11 字段内', ttl: { schema: 1, entries: [{ field: 'nope', line: 'x', createdAt: t0, expiresAt: t0 + 3600000 }] } },
+    { label: '条目缺 expiresAt', ttl: { schema: 1, entries: [{ field: 'pingbibiaoti', line: 'x', createdAt: t0 }] } },
+    { label: 'entries 非数组', ttl: { schema: 1, entries: 'x' } }
+  ]
+  for (const item of badTtls) {
+    const dir = makeDir()
+    const paths = filterRulesPaths(dir)
+    fs.writeFileSync(paths.file, JSON.stringify({
+      schema: 1,
+      revision: 2,
+      filter: { pingbibiaoti: '覆盖词' },
+      ttl: item.ttl
+    }), { mode: 0o600 })
+    const loaded = loadFilterRules({
+      cacheDir: dir, defaults: { pingbibiaoti: '默认词' }, keyword: {}, deps, now: t0, persistLastGood: false
+    })
+    assert.strictEqual(loaded.source, 'corrupt', `${item.label}：必须判 corrupt`)
+    assert.strictEqual(loaded.degraded, true, `${item.label}：必须 degraded`)
+    assert.strictEqual(loaded.lastGoodUsed, false, `${item.label}：无 LKG 时不得冒充沿用`)
+    assert.strictEqual(loaded.filter.pingbibiaoti, '默认词', `${item.label}：损坏必须回落代码默认`)
+    assert.ok(loaded.error && /ttl/.test(loaded.error.message), `${item.label}：错误必须点明 ttl：${JSON.stringify(loaded.error)}`)
+  }
+  // LKG 里的 ttl 形状非法 ⇒ readLastGood 必须返回 null（不得把坏 ttl 当合法兜底）
+  const lkgDir = makeDir()
+  const lkgPaths = filterRulesPaths(lkgDir)
+  const goodTtl = { schema: 1, entries: [ttlEntry('临时L', t0 + 3600000)] }
+  assert.strictEqual(writeLastGoodFile(lkgPaths.lastgood, { pingbibiaoti: '临时L' }, 3, goodTtl), true)
+  const baseLkg = JSON.parse(fs.readFileSync(lkgPaths.lastgood, 'utf8'))
+  const badLkgTtls = [
+    { schema: 1, entries: 'x' },
+    { schema: 1, entries: [{ field: 'nope', line: 'x', createdAt: t0, expiresAt: t0 + 1000 }] },
+    { schema: 1, entries: [{ field: 'pingbibiaoti', line: 'x' }] }
+  ]
+  for (const badTtl of badLkgTtls) {
+    fs.writeFileSync(lkgPaths.lastgood, JSON.stringify({ ...baseLkg, ttl: badTtl }), { mode: 0o600 })
+    assert.strictEqual(readLastGood(lkgPaths.lastgood), null, `LKG ttl 形状非法必须判损坏：${JSON.stringify(badTtl)}`)
+  }
+  fs.writeFileSync(lkgPaths.lastgood, JSON.stringify(baseLkg), { mode: 0o600 })
+  assert.ok(readLastGood(lkgPaths.lastgood), '对照：原样合法的 LKG 必须仍可读')
+})
+
+test('TTL：readAppliedSnapshot 拒绝非法 ttlStats/nextExpiryAt；trustedTtl 接受未来超 365d 条目（窗口只在写路径生效）', () => {
+  const t0 = TTL_T0
+  const dir = makeDir()
+  const appliedFile = filterRulesPaths(dir).applied
+  const snapFilter = {}
+  for (const f of FILTER_RULE_FIELDS) snapFilter[f] = ''
+  const baseSnap = {
+    schema: 1,
+    revision: 1,
+    source: 'override',
+    hash: 'h1',
+    appliedAt: '2026-12-23T00:00:00.000Z',
+    lastGoodUsed: false,
+    filter: snapFilter,
+    keyword: { zkt_gjc: '' }
+  }
+  const writeSnap = (extra) => fs.writeFileSync(appliedFile, JSON.stringify({ ...baseSnap, ...extra }), { mode: 0o600 })
+  const invalidCases = [
+    ['entries≠active+expired', { ttlStats: { entries: 3, active: 1, expired: 1 } }],
+    ['active 为负', { ttlStats: { entries: 2, active: -1, expired: 3 } }],
+    ['expired 为负', { ttlStats: { entries: 1, active: 2, expired: -1 } }],
+    ['entries 为 0', { ttlStats: { entries: 0, active: 0, expired: 0 } }],
+    ['ttlStats 非对象', { ttlStats: 'x' }],
+    ['nextExpiryAt 为 0', { nextExpiryAt: 0 }],
+    ['nextExpiryAt 为负', { nextExpiryAt: -5 }],
+    ['nextExpiryAt 非整数', { nextExpiryAt: 1.5 }],
+    ['nextExpiryAt 为字符串', { nextExpiryAt: '100' }]
+  ]
+  for (const [label, extra] of invalidCases) {
+    writeSnap(extra)
+    const got = readAppliedSnapshot(dir)
+    assert.strictEqual(got.status, 'invalid', `${label}：必须判 invalid，实际 ${JSON.stringify(got)}`)
+    assert.strictEqual(got.error.code, 'invalid_schema')
+  }
+  writeSnap({ ttlStats: { entries: 2, active: 1, expired: 1 }, nextExpiryAt: t0 })
+  const okSnap = readAppliedSnapshot(dir)
+  assert.strictEqual(okSnap.status, 'ok', JSON.stringify(okSnap))
+  assert.deepStrictEqual(okSnap.snapshot.ttlStats, { entries: 2, active: 1, expired: 1 })
+  assert.strictEqual(okSnap.snapshot.nextExpiryAt, t0)
+
+  // trustedTtl（备份/导入/恢复路径）：未来但超过 365d 写窗口的条目必须被接受
+  const farExpires = t0 + 400 * 86400000
+  const farInput = {
+    schema: 1,
+    filter: { pingbibiaoti: '临时远' },
+    ttl: { schema: 1, entries: [ttlEntry('临时远', farExpires, 'pingbibiaoti', t0)] }
+  }
+  const trusted = validateFilterRules(farInput, deps, { now: t0, trustedTtl: true })
+  assert.strictEqual(trusted.ok, true, `trustedTtl 必须跳过 365d 写窗口：${JSON.stringify(trusted.errors)}`)
+  assert.deepStrictEqual(trusted.ttl.entries.map((e) => e.expiresAt), [farExpires])
+  // 对照：同一份输入走普通写路径必须被窗口拒绝（证明窗口确实只在写路径生效）
+  const writePath = validateFilterRules(farInput, deps, { now: t0 })
+  assert.strictEqual(writePath.ok, false)
+  assert.ok(writePath.errors.some((e) => e.code === 'ttl_expires_too_far' && e.field === 'ttl'), JSON.stringify(writePath.errors))
+})
+
 // C5-023 自测接缝：harness 的「异步用例必须判红」只能在子进程里证明（本进程里注入一条失败用例会
 // 直接把整套变红）。探针子进程用 XBK_FILTER_STORE_ASYNC_PROBE=1 注入两条用例，见下方注入块。
 if (process.env.XBK_FILTER_STORE_ASYNC_PROBE !== '1') {

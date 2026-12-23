@@ -5397,7 +5397,15 @@ async function reworkRegressionTests () {
       const get1 = await request(port, 'GET', '/api/config/filter', { token: TOKEN })
       const tag = get1.headers.etag
       assert.ok(tag, 'GET 必须带 ETag')
-      assert.strictEqual(JSON.parse(get1.text).ttl.entries.length, 2)
+      const get1Body = JSON.parse(get1.text)
+      assert.strictEqual(get1Body.ttl.entries.length, 2)
+      // 时间必须真的推进（≥2ms）再断言 ETag 相同/304：同一毫秒内两次请求即使 ETag 混入 serverNow 也会恒 304。
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      const get2 = await request(port, 'GET', '/api/config/filter', { token: TOKEN })
+      const get2Body = JSON.parse(get2.text)
+      assert.ok(get2Body.ttl.serverNow > get1Body.ttl.serverNow,
+        `两次 GET 的 serverNow 必须推进（否则 ETag 排除 serverNow 的断言恒真）：${get1Body.ttl.serverNow} → ${get2Body.ttl.serverNow}`)
+      assert.strictEqual(get2.headers.etag, tag, 'serverNow 推进但 ETag 必须相同')
       const cond = await request(port, 'GET', '/api/config/filter', { token: TOKEN, headers: { 'if-none-match': tag } })
       assert.strictEqual(cond.status, 304, 'serverNow 每拍变化，但不得参与 ETag（否则 304 永不命中）')
       // view=merged 同样下发 ttl.entries + serverNow，且 serverNow 不参与 ETag
@@ -5408,6 +5416,12 @@ async function reworkRegressionTests () {
       assert.deepStrictEqual(mergedBody.ttl.entries.map((e) => e.line), ['临时A', '临时B'], 'merged 视图必须保留 ttl 原始条目')
       assert.ok(Number.isFinite(mergedBody.ttl.serverNow), 'merged 视图必须带 serverNow')
       assert.strictEqual(mergedBody.overrideFields.includes('pingbibiaoti'), true)
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      const mergedGet2 = await request(port, 'GET', '/api/config/filter?view=merged', { token: TOKEN })
+      const mergedBody2 = JSON.parse(mergedGet2.text)
+      assert.ok(mergedBody2.ttl.serverNow > mergedBody.ttl.serverNow,
+        `merged 两次 GET 的 serverNow 必须推进：${mergedBody.ttl.serverNow} → ${mergedBody2.ttl.serverNow}`)
+      assert.strictEqual(mergedGet2.headers.etag, mergedGet.headers.etag, 'merged 视图 serverNow 推进但 ETag 必须相同')
       const mergedCond = await request(port, 'GET', '/api/config/filter?view=merged', {
         token: TOKEN, headers: { 'if-none-match': mergedGet.headers.etag }
       })
@@ -5453,7 +5467,7 @@ async function reworkRegressionTests () {
         ttl: { schema: 1, entries: [{ field: 'pingbibiaoti', line: '新词', createdAt: Date.now(), expiresAt: Date.now() + 10 }] }
       })
       assert.strictEqual(bad.status, 400)
-      assert.ok(JSON.parse(bad.text).errors.some((e) => String(e.code).startsWith('ttl_')), bad.text)
+      assert.ok(JSON.parse(bad.text).errors.some((e) => String(e.code).startsWith('ttl_') && e.field === 'ttl'), bad.text)
       assert.strictEqual(fs.readFileSync(paths.file, 'utf8'), beforeBad, '非法 ttl 不得落盘')
       // 显式 ttl 省略上一代已过期记录但 filter 仍带旧行 ⇒ 强制剔除，不得复活成永久
       const a3Now = Date.now()
@@ -5485,6 +5499,50 @@ async function reworkRegressionTests () {
       })
       assert.strictEqual(missingLine.status, 400, missingLine.text)
       assert.ok(JSON.parse(missingLine.text).errors.some((e) => e.code === 'ttl_line_missing' && e.field === 'ttl'), missingLine.text)
+    } finally { server.close() }
+  })
+
+  await aok('过滤规则 TTL: POST 显式 ttl 续期已存在条目（延长 expiresAt、保留 createdAt、不重复加记录）', async () => {
+    const dir = mkTmp('xbk-console-filter-ttl-renew-')
+    const { server, port } = await filterServer(dir)
+    const paths = filterPaths(dir)
+    try {
+      const now = Date.now()
+      const created = now - 10000
+      const exp1 = now + 2 * 3600 * 1000
+      const exp2 = now + 5 * 3600 * 1000
+      const entry = (expiresAt) => ({ field: 'pingbibiaoti', line: '续期词', createdAt: created, expiresAt })
+      const first = await postFilterJson(port, '/api/config/filter', {
+        schema: 1,
+        baseRevision: 0,
+        filter: { pingbibiaoti: '永久R\n续期词' },
+        ttl: { schema: 1, entries: [entry(exp1)] }
+      })
+      assert.strictEqual(first.status, 200, first.text)
+      const disk1 = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.strictEqual(disk1.revision, 1)
+      assert.strictEqual(disk1.ttl.entries.length, 1)
+      assert.strictEqual(disk1.ttl.entries[0].expiresAt, exp1)
+      assert.strictEqual(disk1.ttl.entries[0].createdAt, created)
+      const renewed = await postFilterJson(port, '/api/config/filter', {
+        schema: 1,
+        baseRevision: 1,
+        filter: { pingbibiaoti: '永久R\n续期词' },
+        ttl: { schema: 1, entries: [entry(exp2)] }
+      })
+      assert.strictEqual(renewed.status, 200, renewed.text)
+      const body = JSON.parse(renewed.text)
+      assert.strictEqual(body.ttl.entries.length, 1, '续期不得重复加记录')
+      assert.strictEqual(body.ttl.entries[0].expiresAt, exp2, '续期响应必须回新 expiresAt')
+      const disk2 = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.strictEqual(disk2.revision, 2)
+      assert.strictEqual(disk2.filter.pingbibiaoti, '永久R\n续期词', '续期不得改动规则行')
+      assert.strictEqual(disk2.ttl.entries.length, 1)
+      assert.strictEqual(disk2.ttl.entries[0].expiresAt, exp2, '续期必须把延长后的 expiresAt 落盘')
+      assert.strictEqual(disk2.ttl.entries[0].createdAt, created, '续期保留原 createdAt（同一 createdAt 更新）')
+      const get = JSON.parse((await request(port, 'GET', '/api/config/filter', { token: TOKEN })).text)
+      assert.strictEqual(get.ttl.entries.length, 1)
+      assert.strictEqual(get.ttl.entries[0].expiresAt, exp2)
     } finally { server.close() }
   })
 
@@ -5659,6 +5717,24 @@ async function reworkRegressionTests () {
       assert.strictEqual(afterOldImport.ttl, undefined, '旧包无 ttl 必须清空当前 ttl')
       assert.strictEqual(Object.prototype.hasOwnProperty.call(afterOldImport, 'ttl'), false, '旧包导入后文件不得出现 ttl 键')
       assert.strictEqual(afterOldImport.filter.pingbibiaoti, '旧包永久')
+      // 导入带「未来但超出 365d 写窗口」的 ttl：trustedTtl 路径必须接受（窗口只约束写路径）
+      const farBundle = JSON.parse(exported.text)
+      const farExpires = Date.now() + 400 * 86400000
+      farBundle.data.filter.text = JSON.stringify({
+        schema: 1,
+        revision: 1,
+        filter: { pingbibiaoti: '远期永久\n远期临时' },
+        ttl: { schema: 1, entries: [entry('远期临时', farExpires)] }
+      })
+      const farImport = await request(port, 'POST', '/api/backup/import', {
+        token: TOKEN,
+        body: JSON.stringify(farBundle),
+        headers: { 'content-type': 'application/json' }
+      })
+      assert.strictEqual(farImport.status, 200, `trustedTtl 导入必须接受超 365d 条目：${farImport.text}`)
+      const afterFarImport = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.deepStrictEqual(afterFarImport.ttl.entries.map((e) => e.line), ['远期临时'], '导入必须保留超 365d 的 ttl 条目')
+      assert.strictEqual(afterFarImport.ttl.entries[0].expiresAt, farExpires)
     } finally { server.close() }
   })
 
@@ -5668,6 +5744,7 @@ async function reworkRegressionTests () {
     const paths = filterPaths(dir)
     try {
       const now = Date.now()
+      const activeExpiry = now + 2 * 3600 * 1000
       const fixture = {
         schema: 1,
         revision: 1,
@@ -5677,7 +5754,7 @@ async function reworkRegressionTests () {
           entries: [
             { field: 'pingbibiaoti', line: '到期X', createdAt: now - 5000, expiresAt: now - 2000 },
             { field: 'pingbibiaoti', line: '到期Y', createdAt: now - 5000, expiresAt: now - 2000 },
-            { field: 'pingbibiaoti', line: '活跃Z', createdAt: now, expiresAt: now + 2 * 3600 * 1000 },
+            { field: 'pingbibiaoti', line: '活跃Z', createdAt: now, expiresAt: activeExpiry },
             { field: 'pingbibiaoti', line: '孤儿Q', createdAt: now, expiresAt: now + 2 * 3600 * 1000 },
             { field: 'pingbineirong', line: '孤儿R', createdAt: now, expiresAt: now + 2 * 3600 * 1000 }
           ]
@@ -5693,6 +5770,7 @@ async function reworkRegressionTests () {
       assert.strictEqual(res.revision, 2, '合并同刻到期必须只提交一代')
       assert.strictEqual(res.expired, 2)
       assert.strictEqual(res.orphans, 2)
+      assert.strictEqual(res.nextExpiryMs, activeExpiry, 'sweep 必须返回剩余活跃条目的最近到期时刻（调度器依赖）')
       const disk = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
       assert.strictEqual(disk.revision, 2)
       assert.strictEqual(disk.filter.pingbibiaoti, '永久P\n活跃Z', '同刻到期多条一次清理')
@@ -5903,6 +5981,13 @@ async function reworkRegressionTests () {
         ttl: { schema: 1, entries: [{ field: 'pingbibiaoti', line: '(a+)+', createdAt: now, expiresAt: exp }] }
       })
       assert.strictEqual(vNestedFuture.status, 400, '未到期嵌套量词必须照常 400')
+      // validate 端点带 ttl 且新条目缺行 ⇒ 400 ttl_line_missing（与 save/preview 同一校验链的回归保护）
+      const vMissing = await postFilterJson(port, '/api/config/filter/validate', {
+        filter: { pingbibiaoti: '永久V' },
+        ttl: { schema: 1, entries: [{ field: 'pingbibiaoti', line: '缺行V', createdAt: now, expiresAt: exp }] }
+      })
+      assert.strictEqual(vMissing.status, 400, vMissing.text)
+      assert.ok(JSON.parse(vMissing.text).errors.some((e) => e.code === 'ttl_line_missing' && e.field === 'ttl'), vMissing.text)
       // preview 带 ttl：过期行剔除后 _f 按生效规则重算；未到期行仍生效
       fs.writeFileSync(paths.file, JSON.stringify({
         schema: 1,
@@ -5941,7 +6026,7 @@ async function reworkRegressionTests () {
 
   await aok('过滤规则 TTL sweep: 损坏/缺失/超限跳过且不写备份/审计', async () => {
     const dir = mkTmp('xbk-console-filter-ttl-sweep-corrupt-')
-    const { server, consoleApi } = await filterServer(dir)
+    const { server, port, consoleApi } = await filterServer(dir)
     const paths = filterPaths(dir)
     try {
       const baksOf = () => fs.readdirSync(dir).filter((n) => /^filter-rules\.bak\.\d+\.json$/.test(n)).sort()
@@ -5964,6 +6049,21 @@ async function reworkRegressionTests () {
       assert.strictEqual(res.skipped, 'corrupt', '超过读硬顶必须按损坏跳过')
       assert.deepStrictEqual(baksOf(), [], '超限跳过不得写备份')
       assert.strictEqual(fs.existsSync(paths.audit), false, '超限跳过不得写审计')
+      // 磁盘 ttl 结构非法（field 不在 11 字段内）：GET 必须报 corrupt、sweep 必须跳过且不写备份/审计
+      const ttlBadNow = Date.now()
+      fs.writeFileSync(paths.file, JSON.stringify({
+        schema: 1,
+        revision: 1,
+        filter: { pingbibiaoti: '非法ttl行' },
+        ttl: { schema: 1, entries: [{ field: 'nope', line: 'x', createdAt: ttlBadNow, expiresAt: ttlBadNow + 3600000 }] }
+      }), { mode: 0o600 })
+      const badGet = JSON.parse((await request(port, 'GET', '/api/config/filter', { token: TOKEN })).text)
+      assert.strictEqual(badGet.source, 'corrupt', '磁盘 ttl 结构非法必须让 GET 报 corrupt')
+      res = consoleApi.sweepExpiredTtlOnce()
+      assert.strictEqual(res.ok, true)
+      assert.strictEqual(res.skipped, 'corrupt', '磁盘 ttl 结构非法必须按损坏跳过')
+      assert.deepStrictEqual(baksOf(), [], 'ttl 结构非法跳过不得写备份')
+      assert.strictEqual(fs.existsSync(paths.audit), false, 'ttl 结构非法跳过不得写审计')
     } finally { server.close() }
   })
 
@@ -6018,9 +6118,9 @@ async function reworkRegressionTests () {
       const skip = consoleApi.sweepExpiredTtlOnce()
       assert.strictEqual(skip.skipped, 'draft')
       const d1 = consoleApi.scheduleFilterTtlSweep({ sweepResult: skip })
-      assert.ok(d1 >= 5000 && d1 <= 60000, `跳过首拍必须 ≥5s 退避，实际 ${d1}`)
+      assert.strictEqual(d1, 5000, `跳过首拍必须恰好 5s 退避，实际 ${d1}`)
       const d2 = consoleApi.scheduleFilterTtlSweep({ sweepResult: skip })
-      assert.ok(d2 > d1 && d2 <= 60000, `连续跳过必须指数退避，实际 ${d1} → ${d2}`)
+      assert.strictEqual(d2, 10000, `连续跳过第二拍必须恰好 10s（5s→10s 指数步长），实际 ${d1} → ${d2}`)
       let last = d2
       for (let i = 0; i < 6; i++) last = consoleApi.scheduleFilterTtlSweep({ sweepResult: skip })
       assert.strictEqual(last, 60000, `退避必须封顶 60s，实际 ${last}`)
@@ -6032,6 +6132,156 @@ async function reworkRegressionTests () {
       const dExternal = consoleApi.scheduleFilterTtlSweep()
       assert.ok(dExternal >= 5000, `expired>0 外部排期也不得 100ms 自旋，实际 ${dExternal}`)
     } finally { server.close() }
+  })
+
+  await aok('过滤规则 TTL sweep: 定时器回调把本轮 sweep 结果传给下一拍排期（跳过退避 5s→10s）', async () => {
+    const dir = mkTmp('xbk-console-filter-ttl-sweep-callback-')
+    const { server, consoleApi } = await filterServer(dir)
+    const paths = filterPaths(dir)
+    const origSetTimeout = global.setTimeout
+    const origClearTimeout = global.clearTimeout
+    const scheduled = []
+    try {
+      const now = Date.now()
+      fs.writeFileSync(paths.file, JSON.stringify({
+        schema: 1,
+        revision: 1,
+        filter: { pingbibiaoti: '永久CB\n到期CB' },
+        ttl: { schema: 1, entries: [{ field: 'pingbibiaoti', line: '到期CB', createdAt: now - 5000, expiresAt: now - 1000 }] }
+      }), { mode: 0o600 })
+      fs.writeFileSync(paths.draft, JSON.stringify({ schema: 1, baseRevision: 1, savedAt: Date.now(), filter: { pingbibiaoti: '到期CB' } }), { mode: 0o600 })
+      const skip = consoleApi.sweepExpiredTtlOnce()
+      assert.strictEqual(skip.skipped, 'draft')
+      global.setTimeout = (fn, delay) => {
+        const handle = { fn, delay, unrefed: false, unref () { this.unrefed = true } }
+        scheduled.push(handle)
+        return handle
+      }
+      global.clearTimeout = (handle) => {
+        try { origClearTimeout(handle) } catch (e) { /* 假 handle */ }
+      }
+      const firstDelay = consoleApi.scheduleFilterTtlSweep({ sweepResult: skip })
+      assert.strictEqual(firstDelay, 5000)
+      assert.strictEqual(scheduled.length, 1, '必须用 setTimeout 排期一次')
+      assert.strictEqual(scheduled[0].delay, 5000)
+      assert.strictEqual(scheduled[0].unrefed, true, 'TTL sweep 定时器必须 unref')
+      // 真正驱动 setTimeout 回调链路：回调里必须重新 sweep 并把结果交给 scheduleFilterTtlSweep({sweepResult})。
+      // 若退回 scheduleFilterTtlSweep()（不传结果），退避会退化为固定 5s，下面的 10000 断言会红。
+      scheduled[0].fn()
+      assert.strictEqual(scheduled.length, 2, '定时器回调必须再排下一拍')
+      assert.strictEqual(scheduled[1].delay, 10000,
+        '回调必须把本轮 sweep 结果传给下一拍排期（跳过退避 5s→10s），实际 ' + scheduled[1].delay)
+      assert.strictEqual(scheduled[1].unrefed, true)
+    } finally {
+      global.setTimeout = origSetTimeout
+      global.clearTimeout = origClearTimeout
+      server.close()
+    }
+  })
+
+  await aok('过滤规则 TTL sweep: shuttingDown 后 schedule 返回 0 并清定时器；server close 清掉定时器', async () => {
+    const origSetTimeout = global.setTimeout
+    const origClearTimeout = global.clearTimeout
+    const makeFakeTimers = () => {
+      const scheduled = []
+      const cleared = []
+      global.setTimeout = (fn, delay) => {
+        const handle = { fn, delay, unrefed: false, unref () { this.unrefed = true } }
+        scheduled.push(handle)
+        return handle
+      }
+      global.clearTimeout = (handle) => {
+        cleared.push(handle)
+        try { origClearTimeout(handle) } catch (e) { /* 假 handle */ }
+      }
+      return { scheduled, cleared }
+    }
+    const dir = mkTmp('xbk-console-filter-ttl-sweep-close-')
+    const first = await filterServer(dir)
+    try {
+      const { scheduled, cleared } = makeFakeTimers()
+      const d1 = first.consoleApi.scheduleFilterTtlSweep({ sweepResult: { ok: true, skipped: 'no_ttl', nextExpiryMs: 0 } })
+      assert.strictEqual(d1, 60000)
+      assert.strictEqual(scheduled.length, 1)
+      const handle = scheduled[0]
+      first.consoleApi.setShuttingDown()
+      const d0 = first.consoleApi.scheduleFilterTtlSweep({ sweepResult: { ok: true, skipped: 'no_ttl', nextExpiryMs: 0 } })
+      assert.strictEqual(d0, 0, 'shuttingDown 后 schedule 必须返回 0')
+      assert.ok(cleared.includes(handle), 'shuttingDown 后 schedule 必须先清掉旧定时器')
+      assert.strictEqual(scheduled.length, 1, 'shuttingDown 后不得再创建定时器')
+    } finally {
+      global.setTimeout = origSetTimeout
+      global.clearTimeout = origClearTimeout
+      first.server.close()
+    }
+    const dir2 = mkTmp('xbk-console-filter-ttl-sweep-close2-')
+    const second = await filterServer(dir2)
+    let closed = false
+    try {
+      const { scheduled, cleared } = makeFakeTimers()
+      const d2 = second.consoleApi.scheduleFilterTtlSweep({ sweepResult: { ok: true, skipped: 'no_ttl', nextExpiryMs: 0 } })
+      assert.strictEqual(d2, 60000)
+      assert.strictEqual(scheduled.length, 1)
+      const pendingHandle = scheduled[0]
+      await new Promise((resolve) => second.server.close(() => resolve()))
+      closed = true
+      assert.ok(cleared.includes(pendingHandle), 'server close 事件必须清掉 TTL sweep 定时器')
+    } finally {
+      global.setTimeout = origSetTimeout
+      global.clearTimeout = origClearTimeout
+      if (!closed) second.server.close()
+    }
+  })
+
+  await aok('过滤规则 TTL sweep: 同词手改同时存在未到期与到期记录 ⇒ 保留规则行，只删到期记录', async () => {
+    const dir = mkTmp('xbk-console-filter-ttl-sweep-activekey-')
+    const { server, consoleApi } = await filterServer(dir)
+    const paths = filterPaths(dir)
+    const now = Date.now()
+    const activeExpiry = now + 2 * 3600 * 1000
+    const fixtureFilter = { pingbibiaoti: '永久M\n同词R' }
+    // 磁盘放一份合法单记录夹具；「手改重复记录」通过注入 loadFilterRules 的解析结果表达
+    // （严格 parseStoredRules 会拒绝重复 key，这里专测 sweep 在锁内遇到该形状时的保留行分支）。
+    fs.writeFileSync(paths.file, JSON.stringify({
+      schema: 1,
+      revision: 1,
+      filter: fixtureFilter,
+      ttl: { schema: 1, entries: [{ field: 'pingbibiaoti', line: '同词R', createdAt: now, expiresAt: activeExpiry }] }
+    }), { mode: 0o600 })
+    const ttlWithDup = {
+      schema: 1,
+      entries: [
+        { field: 'pingbibiaoti', line: '同词R', createdAt: now - 5000, expiresAt: now - 2000 },
+        { field: 'pingbibiaoti', line: '同词R', createdAt: now, expiresAt: activeExpiry }
+      ]
+    }
+    const injectedLoaded = {
+      source: 'override',
+      revision: 1,
+      degraded: false,
+      override: fixtureFilter,
+      filter: fixtureFilter,
+      ttl: ttlWithDup,
+      ttlStats: { entries: 2, active: 1, expired: 1 },
+      nextExpiryMs: activeExpiry
+    }
+    const origLoad = FilterStore.loadFilterRules
+    FilterStore.loadFilterRules = () => injectedLoaded
+    try {
+      const res = consoleApi.sweepExpiredTtlOnce()
+      assert.strictEqual(res.ok, true, JSON.stringify(res))
+      assert.strictEqual(res.revision, 2)
+      assert.strictEqual(res.expired, 1)
+      assert.strictEqual(res.nextExpiryMs, activeExpiry)
+      const disk = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.strictEqual(disk.filter.pingbibiaoti, '永久M\n同词R', '同词仍有未到期记录：规则行必须保留（不得物理删行）')
+      assert.deepStrictEqual(disk.ttl.entries,
+        [{ field: 'pingbibiaoti', line: '同词R', createdAt: now, expiresAt: activeExpiry }],
+        '只删到期记录，未到期记录保留')
+    } finally {
+      FilterStore.loadFilterRules = origLoad
+      server.close()
+    }
   })
 
   await aok('过滤规则 TTL sweep: 定时器按 nextExpiryMs 唤醒并清理；无到期不刷 revision', async () => {

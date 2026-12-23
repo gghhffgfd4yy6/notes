@@ -5633,7 +5633,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
         }
         if (filterAuditAtLimit(paths.audit)) return { ok: true, skipped: 'audit_full' }
         const activeKeys = new Set(entries.filter((e) => e.expiresAt > now).map(ttlEntryKeyOf))
-        const dropKeys = new Set()
+        const dropEntries = new Set() // 按条目对象标记删除：同 key 的「到期+未到期」只删到期那条，未到期记录保留
         const lineKeysByField = new Map()
         let expiredCount = 0
         // 合并同刻到期：本次所有到期条目在同一代文件里一起清理（只一次 revision+1 / 备份 / 审计）。
@@ -5642,7 +5642,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
           const orphan = orphanSet.has(key)
           const expired = entry.expiresAt <= now
           if (!orphan && !expired) continue
-          dropKeys.add(key)
+          dropEntries.add(entry)
           if (orphan) continue
           expiredCount += 1
           // 手改造成同词还有未过期记录：保留该行（仍被临时规则管理），只删到期记录。
@@ -5650,7 +5650,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
           if (!lineKeysByField.has(entry.field)) lineKeysByField.set(entry.field, new Set())
           lineKeysByField.get(entry.field).add(String(entry.line).trim().toLowerCase())
         }
-        const finalEntries = entries.filter((e) => !dropKeys.has(ttlEntryKeyOf(e)))
+        const finalEntries = entries.filter((e) => !dropEntries.has(e))
         const nextFilter = {}
         for (const field of FilterStore.FILTER_RULE_FIELDS) {
           if (!Object.prototype.hasOwnProperty.call(override, field)) continue
