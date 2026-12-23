@@ -3379,3 +3379,12 @@ PR #462 的门禁收口（不改攒批行为，只修「慢机误红」与静态
 - **CI 变异矩阵（修 Mutation 常红，不 bump 版本）**：`qinglong-push` 拆为 `qinglong-push-part1`（`qinglong/xbk_push.js:1-316`）与 `qinglong-push-part2`（`:317-658`，809 = 467 + 342 个变异体，避免单段 330min 超时）；command 档 4 段变 5 段（总计 36 段 = 31 TAP + 5 command），同步 `mutation.yml`、`EXPECTED_SEGMENTS` 与各消费方/文档。
 - **Mutation dry-run 误红**：`test_console.js` 的 `STATIC_ASSETS` / `flatpickr.css` 源码形状断言改运行时断言，只对真正读 `scripts/console.js` AST 的窄片段加插桩闸；新增 `hasMutantMarker` / `skipIfInstrumented` 单测。
 - **flaky**：`test_app_unit.js` 的 `filter.hash` mtime 断言改为钉旧 mtime 后看推进；FIFO 探针统一 `timeout 15s` + 内部上限 10s（`test_filter_store.js` / `test_filter.js` / `test_app_unit.js` / `test_message_store_utils.js`），保留 `exit=124` 判挂死。
+
+## v3.561
+
+- **临时屏蔽词（TTL）**：过滤规则新增 11 个字段的临时条目（分类、标题、内容、plus、楼主、时间、保护标题/内容/楼主），有效期默认 30 天，可选 1/7/30 天或自定义；到期自动失效并从规则中物理删除。
+- **到期语义**：读取规则时即判定过期并缓存 `nextExpiryMs` 强制重载，定时 sweep 只负责删行；到期不补推、不影响 `filterHash`（`filterForHash` 剔除全部 TTL 管理行）；续期取 max 不缩短，转永久只删 TTL 记录保留规则行。
+- **存储与降级**：`ttl` 与规则同文件（备份/导入/恢复天然一致），读取路径校验并 reconcile；孤儿/缺行/非法形状/锁忙/审计满等按退避策略跳过；sweep 提交复用 revision+1、备份与审计（`action=ttl_expire`），失败原子回滚；sweep 合并按条目对象删除，避免同词「到期+未到期」记录一并误删。
+- **控制台 UI**：过滤规则页新增「临时屏蔽词（TTL）」区（11 字段多选、有效期 pill、绝对到期北京时间、倒计时锚点/304 外推、续期/转永久/删除前预览、重复与过期状态、移动端 ≥44px、IME composing 防误提交）；删除确认使用候选 `baseRevision` 并复检 dirty/revision，宽匹配/损坏二次确认弹窗纳入 TTL 忙碌态与单飞守卫；草稿 TTL 按「当前生效规则 + 草稿 patch」合并 reconcile，不丢未改字段。
+- **测试**：`test_filter_store` 144、`test_console` 422、`test_app` 203、`test_filter` 965、`test_check_mutation_ranges` 通过；新增 TTL 到期正证据、缺失用例与前端接线 AST/行为断言。
+- **版本**：`v3-entry` 行段 1-854 → 1-855（版本头新增一行）。
