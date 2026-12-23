@@ -6,7 +6,7 @@ import { BACKUP_FILE_MAX_BYTES, NOTIFY_WINDOW_MAX_S, NOTIFY_WINDOW_MIN_S, OBJECT
 import { BOOT, DAY_KEY_RE, apiCancelRun, apiDeleteFilterDraft, apiGetAccessLog, apiGetCacheHealth, apiGetConfig, apiGetConsoleSettings, apiGetFiles, apiGetFilter, apiGetFilterDraft, apiGetLineWatch, apiGetLogs, apiGetLogFiles, apiGetLogPage, apiGetMessages, apiGetRunDetail, apiGetRunHistory, apiGetSys, apiGetTrends, apiGetTwoFactorStatus, apiPostBackupExport, apiPostBackupImport, apiPostConsoleSettings, apiPostDevicesRevoke, apiPostFilterDraft, apiPostFilterPreview, apiPostFilterRestore, apiPostFilterSave, apiPostFilterValidate, apiPostLineWatch, apiPostTwoFactorDisable, apiPostTwoFactorEnable, apiPostTwoFactorSetup, apiSearchLines, AUTH_HEADER, timedRequest } from './api.js'
 import { Badge, Button, ConfirmDialog, DateRange, Drawer, EMPTY_RANGE, Hint, LoadError, MiniSelect, PanelHead, PanelSkeleton, RUN_LOG_WAIT_MS, Reveal, channelLabel, inDayRange, placeAt, scrollIntoBox, stickyPad, useHoldRepeat } from './components.js'
 import { MOTION, flash, useFlipList, useRevealWhen } from './motion.js'
-import { FILTER_FIELD_PAGE_LINES, backupImportProblem, backupPasswordProblem, buildSaveCandidate as buildSaveCandidateOf, cacheWriteInfo, decryptBackup, effectiveFilterRows, encryptBackup, fieldPageOf, filterCorruptNotice, filterDraftPatch, filterLogLines, filterOverrideFrom, filterRunItems, filterSourceNote, fmtAge, isEncryptedBackup, isNewerThan, isTimeoutError, logLineCounts, logLineTone, mergeFilterDraft, searchBodyView, searchRefreshError, shouldPageField, splitHits } from './pure.mjs'
+import { FILTER_FIELD_PAGE_LINES, addRuleLineToValue, backupImportProblem, backupPasswordProblem, buildSaveCandidate as buildSaveCandidateOf, cacheWriteInfo, decryptBackup, effectiveFilterRows, encryptBackup, fieldPageOf, filterCorruptNotice, filterDraftPatch, filterLogLines, filterOverrideFrom, filterRunItems, filterSourceNote, fmtAge, isEncryptedBackup, isNewerThan, isTimeoutError, logLineCounts, logLineTone, mergeFilterDraft, searchBodyView, searchRefreshError, shouldPageField, splitHits, ttlAddPlan, ttlDeletePlan, ttlDraftEntriesPayload, ttlDropGroupEntries, ttlExpiryFromDays, ttlExpiryProblem, ttlGroupEntries, ttlPruneExpiredLines, ttlRemainingDays, ttlRenewEntriesForGroup, ttlRenewTargetByDays, ttlRenewTargetFromDate, ttlResolveCustomExpiry, ttlServerNow } from './pure.mjs'
 import { fmtBytes, fmtIsoStamp, fmtLocalTime, fmtNum, fmtTime } from './format.js'
 // 定位引擎（同 MiniSelect）：分类弹层的翻上/夹取/压高都交给中间件，不再自己量 below/above。
 import { computePosition, flip, offset, shift, size } from './floating-ui.module.js'
@@ -4519,6 +4519,247 @@ function FilterField ({ def, value, saved, error, onChange, maxLen }) {
   </div>`
 }
 
+// ── 临时屏蔽词（TTL）管理区：11 字段多选 / 有效期 / 列表 / 续期 / 转永久 / 删除 ─────
+const TTL_FIELD_OPTIONS = FILTER_GROUPS.reduce((acc, g) => {
+  for (const f of g.fields) acc.push({ name: f.name, label: f.label })
+  return acc
+}, [])
+const TTL_DEFAULT_FIELDS = ['pingbibiaoti', 'pingbineirong']
+const TTL_EXPIRY_PILLS = [
+  { value: '1', label: '1 天' },
+  { value: '7', label: '7 天' },
+  { value: '30', label: '30 天' },
+  { value: 'custom', label: '自定义' }
+]
+
+function ttlExpiryLabel (ts) {
+  const s = fmtTime(ts)
+  return s === '—' ? '—' : `${s.slice(0, 19)}（北京时间）`
+}
+
+function ttlProblemText (problem) {
+  if (problem === 'too_soon') return '到期时间距现在不足 1 小时（至少保留 1 小时）'
+  if (problem === 'too_far') return '到期时间距现在超过 365 天上限'
+  return '到期时间无效'
+}
+
+function ttDeletePreviewText (preview) {
+  if (preview && preview.available === false) return reEvalText(preview)
+  const n = preview && preview.capped === true ? `≥${fmtNum(preview.reEvalCount)}` : fmtNum(preview ? preview.reEvalCount : null)
+  return `试算会命中 ${n} 条历史被过滤记录；临时屏蔽词到期/删除不改变过滤指纹，可能放出的历史条目不会补推，仅影响之后的新条目。`
+}
+
+function FilterTtlSection ({ entries, serverNow, receivedAtLocal, active, dirty, busy, ttlSaving, onAdd, onRenew, onConvert, onDelete }) {
+  // 只在组件内每秒重渲染倒计时，避免整张过滤表单（11 个 textarea）每秒重渲染。
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    if (!active) return undefined
+    const t = window.setInterval(() => setTick((n) => (n + 1) % 1000000), 1000)
+    return () => window.clearInterval(t)
+  }, [active])
+  const nowMs = ttlServerNow(serverNow, receivedAtLocal, Date.now())
+  const ready = Number.isFinite(nowMs) && nowMs > 0
+  const groups = ttlGroupEntries(entries, nowMs)
+  const [selected, setSelected] = useState(TTL_DEFAULT_FIELDS)
+  const [pattern, setPattern] = useState('')
+  const [expiryMode, setExpiryMode] = useState('30')
+  const [customDays, setCustomDays] = useState('')
+  const [customDate, setCustomDate] = useState('')
+  const [renewKey, setRenewKey] = useState('')
+  const [renewDays, setRenewDays] = useState('')
+  const [renewDate, setRenewDate] = useState('')
+
+  const selectedFields = TTL_FIELD_OPTIONS.filter((f) => selected.includes(f.name)).map((f) => f.name)
+  const toggleField = (name) => {
+    setSelected((cur) => (cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name]))
+  }
+
+  let addExpiresAt = 0
+  let addHint = '等待服务端时间…'
+  if (ready) {
+    if (expiryMode === 'custom') {
+      const res = ttlResolveCustomExpiry({ nowMs, days: customDays, date: customDate })
+      if (res.ok) {
+        addExpiresAt = res.expiresAt
+        addHint = `绝对到期：${ttlExpiryLabel(addExpiresAt)}`
+      } else {
+        addHint = res.error === 'invalid_date'
+          ? '日期格式不正确（YYYY-MM-DD）'
+          : (res.error === 'invalid_days' ? '天数需为大于 0 的数字' : '请填写天数或选择到期日期')
+      }
+    } else {
+      addExpiresAt = ttlExpiryFromDays(nowMs, Number(expiryMode)) || 0
+      addHint = addExpiresAt > 0 ? `绝对到期：${ttlExpiryLabel(addExpiresAt)}` : '有效期无效'
+    }
+  }
+  const addProblem = ready && addExpiresAt > 0 ? ttlExpiryProblem(addExpiresAt, nowMs) : null
+  if (addProblem) addHint += ` · ${ttlProblemText(addProblem)}（不会提交）`
+
+  const submitAdd = async () => {
+    if (busy) return
+    const clickNow = ttlServerNow(serverNow, receivedAtLocal, Date.now())
+    let expiresAt = 0
+    if (clickNow > 0) {
+      if (expiryMode === 'custom') {
+        const res = ttlResolveCustomExpiry({ nowMs: clickNow, days: customDays, date: customDate })
+        if (res.ok) expiresAt = res.expiresAt
+      } else {
+        expiresAt = ttlExpiryFromDays(clickNow, Number(expiryMode)) || 0
+      }
+    }
+    const ok = await onAdd({ fields: selectedFields, line: pattern, expiresAt })
+    if (ok) setPattern('')
+  }
+  // 中文输入法组字期间的回车只是确认候选词，绝不提交（keyCode 229 是 Safari/部分安卓的 composing 标记）。
+  const onPatternKeyDown = (e) => {
+    if (e.key !== 'Enter') return
+    if (e.isComposing || e.keyCode === 229 || (e.nativeEvent && (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229))) return
+    e.preventDefault()
+    submitAdd().catch(() => {})
+  }
+  const quickRenew = (g, days) => {
+    if (busy) return
+    const clickNow = ttlServerNow(serverNow, receivedAtLocal, Date.now())
+    const target = ttlRenewTargetByDays(g.expiresAt, clickNow, days)
+    onRenew(g, target).catch(() => {})
+  }
+  const submitRenewCustom = async (g) => {
+    if (busy) return
+    const clickNow = ttlServerNow(serverNow, receivedAtLocal, Date.now())
+    let target = 0
+    if (renewDate.trim() !== '') {
+      const res = ttlResolveCustomExpiry({ nowMs: clickNow, date: renewDate })
+      if (res.ok) target = ttlRenewTargetFromDate(g.expiresAt, res.expiresAt) || 0
+    } else if (renewDays.trim() !== '') {
+      const days = Number(renewDays)
+      if (Number.isFinite(days) && days > 0) target = ttlRenewTargetByDays(g.expiresAt, clickNow, days) || 0
+    }
+    const ok = await onRenew(g, target)
+    if (ok) {
+      setRenewKey('')
+      setRenewDays('')
+      setRenewDate('')
+    }
+  }
+  const renewPreviewOf = (g) => {
+    if (!ready) return '等待服务端时间…'
+    if (renewDate.trim() !== '') {
+      const res = ttlResolveCustomExpiry({ nowMs, date: renewDate })
+      if (!res.ok) return '日期格式不正确（YYYY-MM-DD）'
+      const target = ttlRenewTargetFromDate(g.expiresAt, res.expiresAt)
+      if (!target || target <= g.expiresAt) return `所选日期不晚于当前到期（${ttlExpiryLabel(g.expiresAt)}），不会缩短`
+      return `续期后绝对到期：${ttlExpiryLabel(target)}`
+    }
+    if (renewDays.trim() !== '') {
+      const days = Number(renewDays)
+      if (!Number.isFinite(days) || days <= 0) return '天数需为大于 0 的数字'
+      const target = ttlRenewTargetByDays(g.expiresAt, nowMs, days)
+      return target ? `续期后绝对到期：${ttlExpiryLabel(target)}` : '续期天数无效'
+    }
+    return '填写续期天数或选择新到期日期（北京时间）'
+  }
+
+  return html`<fieldset class="fr-group fr-ttl-group">
+    <legend class="fr-group-title">临时屏蔽词（TTL）</legend>
+    <div class="fr-group-note">添加即保存到覆盖文件（同 POST /api/config/filter 校验）；到期自动失效、不补推历史。11 个规则字段均可选，默认屏蔽标题 + 内容。</div>
+    ${dirty && html`<${Hint} tone="warn">当前有未保存的规则草稿：请先「校验并保存」或放弃草稿，再添加 / 续期 / 转永久 / 删除临时屏蔽词。<//>`}
+    <div class="fr-ttl-add">
+      <label class="fr-ttl-label" for="fr-ttl-pattern">词 / 正则（单行）</label>
+      <input id="fr-ttl-pattern" class="fr-input fr-ttl-pattern-input" type="text" spellcheck="false"
+        autocomplete="off" placeholder="输入屏蔽词或正则（回车提交，输入法选词时不提交）"
+        value=${pattern} disabled=${busy} onInput=${(e) => setPattern(e.target.value)} onKeyDown=${onPatternKeyDown} />
+      <div class="fr-ttl-subhead">适用字段（可多选，默认屏蔽标题 + 内容）</div>
+      <div class="fr-ttl-fields" role="group" aria-label="临时屏蔽词适用字段">
+        ${TTL_FIELD_OPTIONS.map((f) => html`<label class="fr-ttl-check" key=${f.name}>
+          <input type="checkbox" checked=${selected.includes(f.name)} disabled=${busy} onChange=${() => toggleField(f.name)} />
+          <span>${f.label}</span>
+          <code class="fr-ttl-code">${f.name}</code>
+        </label>`)}
+      </div>
+      <div class="fr-ttl-expiry-row">
+        <span class="fr-ttl-subhead">有效期</span>
+        <div class="fr-ttl-pills" role="group" aria-label="有效期">
+          ${TTL_EXPIRY_PILLS.map((p) => html`<${Button} key=${p.value}
+            variant=${expiryMode === p.value ? 'primary' : 'secondary'} disabled=${busy}
+            onClick=${() => setExpiryMode(p.value)}>${p.label}<//>`)}
+        </div>
+      </div>
+      ${expiryMode === 'custom' && html`<div class="fr-ttl-custom">
+        <label class="fr-ttl-custom-item"><span>自定义天数</span>
+          <input class="fr-input" type="number" min="0.1" max="365" step="0.5" inputmode="decimal"
+            value=${customDays} disabled=${busy} onInput=${(e) => setCustomDays(e.target.value)} placeholder="如 14" />
+        </label>
+        <span class="fr-ttl-or">或</span>
+        <label class="fr-ttl-custom-item"><span>到期日期（北京时间，当天 23:59:59 到期）</span>
+          <input class="fr-input" type="text" inputmode="numeric" maxlength="10" placeholder="YYYY-MM-DD" aria-label="自定义到期日期（北京时间）" value=${customDate} disabled=${busy}
+            onInput=${(e) => setCustomDate(e.target.value)} />
+        </label>
+      </div>`}
+      <div class="fr-ttl-add-foot">
+        <div class=${'fr-ttl-expiry-note' + (addProblem ? ' bad' : '')}>${addHint} · 按服务端时钟计算（上下限 1 小时 ~ 365 天）</div>
+        <${Button} variant="primary" disabled=${busy} ariaBusy=${ttlSaving} onClick=${() => { submitAdd().catch(() => {}) }}>${ttlSaving ? '保存中…' : '添加并保存'}<//>
+      </div>
+    </div>
+
+    <div class="fr-ttl-list-head">
+      <span>当前临时屏蔽词（${groups.length} 组 · ${Array.isArray(entries) ? entries.length : 0} 条记录）</span>
+      <span class="fr-ttl-list-note">剩余天数按服务端时间每秒外推${ready ? '' : '（服务端时间未就绪）'}</span>
+    </div>
+    ${groups.length === 0
+      ? html`<div class="fr-ttl-empty">暂无临时屏蔽词。</div>`
+      : html`<div class="fr-ttl-list">
+        ${groups.map((g) => {
+          const remaining = ttlRemainingDays(g.expiresAt, nowMs)
+          const labels = g.fields.map((f) => FILTER_FIELD_LABELS[f] || f).join('、')
+          return html`<div class=${'fr-ttl-item' + (g.expired ? ' is-expired' : '')} key=${g.key}>
+            <div class="fr-ttl-item-head">
+              <span class="fr-ttl-pattern">${g.line}</span>
+              <span class="fr-ttl-badges">
+                ${g.fields.map((f) => html`<${Badge} key=${f} tone=${g.expired ? 'warn' : 'ok'}>${FILTER_FIELD_LABELS[f] || f}<//>`)}
+              </span>
+              ${g.expired
+                ? html`<${Badge} tone="bad">已过期·不生效<//>`
+                : html`<${Badge} tone="ok">生效中<//>`}
+            </div>
+            <div class="fr-ttl-meta">
+              ${g.expired
+                ? `已过期·不生效 · 已于 ${ttlExpiryLabel(g.expiresAt)} 到期，等待清理（清理只删该行与记录，不影响历史）`
+                : `剩余 ${remaining} 天 · 绝对到期 ${ttlExpiryLabel(g.expiresAt)}`}
+            </div>
+            <div class="fr-ttl-actions">
+              <span class="fr-ttl-actions-label">续期（只延长不缩短）· 字段：${labels}</span>
+              <${Button} variant="secondary" disabled=${busy} onClick=${() => quickRenew(g, 1)}>+1 天<//>
+              <${Button} variant="secondary" disabled=${busy} onClick=${() => quickRenew(g, 7)}>+7 天<//>
+              <${Button} variant="secondary" disabled=${busy} onClick=${() => quickRenew(g, 30)}>+30 天<//>
+              <${Button} variant="secondary" disabled=${busy}
+                onClick=${() => setRenewKey(renewKey === g.key ? '' : g.key)}>自定义续期<//>
+              <${Button} variant="secondary" disabled=${busy || g.expired}
+                title=${g.expired ? '已过期·不生效，不能直接转永久；请重新添加为普通规则' : '只删 ttl 记录并保留规则行'}
+                onClick=${() => { if (!busy) onConvert(g).catch(() => {}) }}>转永久<//>
+              <${Button} variant="danger" disabled=${busy}
+                title="删除规则行与 ttl 记录；不补推历史"
+                onClick=${() => { if (!busy) onDelete(g).catch(() => {}) }}>立即删除<//>
+            </div>
+            ${renewKey === g.key && html`<div class="fr-ttl-renew-custom">
+              <label class="fr-ttl-custom-item"><span>续期天数（在当前到期上累加）</span>
+                <input class="fr-input" type="number" min="0.1" max="365" step="0.5" inputmode="decimal"
+                  value=${renewDays} disabled=${busy} onInput=${(e) => setRenewDays(e.target.value)} placeholder="如 14" />
+              </label>
+              <span class="fr-ttl-or">或</span>
+              <label class="fr-ttl-custom-item"><span>新到期日期（北京时间）</span>
+                <input class="fr-input" type="text" inputmode="numeric" maxlength="10" placeholder="YYYY-MM-DD" aria-label="续期到指定日期（北京时间）" value=${renewDate} disabled=${busy}
+                  onInput=${(e) => setRenewDate(e.target.value)} />
+              </label>
+              <${Button} variant="primary" disabled=${busy} onClick=${() => { submitRenewCustom(g).catch(() => {}) }}>确认续期<//>
+              <${Button} variant="secondary" disabled=${busy} onClick=${() => setRenewKey('')}>取消<//>
+              <div class="fr-ttl-renew-preview">${renewPreviewOf(g)}</div>
+            </div>`}
+          </div>`
+        })}
+      </div>`}
+  </fieldset>`
+}
+
 function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLeaveRequest }) {
   const [data, setData] = useState(null)
   const [draft, setDraft] = useState(null)
@@ -4529,6 +4770,21 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
   const [backups, setBackups] = useState([])
   const [backupListKnown, setBackupListKnown] = useState(false)
   const [restoreTo, setRestoreTo] = useState('default')
+  // 临时屏蔽词（TTL）：entries 来自 GET/POST 的 ttl；时钟以服务端 serverNow 为基准，
+  // 记响应到达时的本地时刻作为锚点（304 时 serverNow 不变、锚点不动，按本地流逝外推）。
+  const [ttlEntries, setTtlEntries] = useState([])
+  const ttlClockRef = useRef({ serverNow: 0, localAt: 0 })
+  const setTtlFromServer = useCallback((ttl, fresh) => {
+    if (!ttl || typeof ttl !== 'object' || !Array.isArray(ttl.entries)) return
+    setTtlEntries(ttl.entries.filter((e) => e && typeof e === 'object').map((e) => ({ ...e })))
+    const serverNow = Number(ttl.serverNow)
+    if (!Number.isFinite(serverNow) || serverNow <= 0) return
+    const cur = ttlClockRef.current
+    if (fresh || cur.serverNow !== Math.floor(serverNow) || !cur.localAt) {
+      ttlClockRef.current = { serverNow: Math.floor(serverNow), localAt: Date.now() }
+    }
+  }, [])
+  const ttlServerNowNow = () => ttlServerNow(ttlClockRef.current.serverNow, ttlClockRef.current.localAt, Date.now())
   // 表单入场（v3.360）：分组先到、字段随后到，只播一次（轮询重拉不重播）。
   const formRef = useRef(null)
   useRevealWhen(formRef, !!draft, '.fr-group', { y: 16, step: 0.055, cap: 4 })
@@ -4553,6 +4809,9 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
   const revealFieldRef = useRef(false)
   // 「保存并继续」的等待者：只有真正保存成功才 resolve(true)；取消/失败/卸载 resolve(false)。
   const saveResultRef = useRef(null)
+  // 临时屏蔽词操作单飞（防双击）：busy 状态渲染前也不让第二个请求发出。
+  const ttlOpRef = useRef(false)
+  const ttlEntriesRef = useRef([])
   const settleSaveResult = useCallback((ok) => {
     const pending = saveResultRef.current
     saveResultRef.current = null
@@ -4595,7 +4854,13 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     let restored = null
     let restoreNotice = null
     if (saved) {
-      const savedDraft = filterDraftFrom({ filter: saved.filter })
+      const draftTtl = d && d.ttl && typeof d.ttl === 'object' ? d.ttl : null
+      const draftNow = draftTtl ? Number(draftTtl.serverNow) : 0
+      const savedDraft = ttlPruneExpiredLines(
+        filterDraftFrom({ filter: saved.filter }),
+        draftTtl && Array.isArray(draftTtl.entries) ? draftTtl.entries : [],
+        draftNow
+      )
       const changed = FILTER_FIELD_NAMES.filter((n) => String(savedDraft[n]) !== String(next[n]))
       if (changed.length > 0) {
         restored = savedDraft
@@ -4624,6 +4889,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     setData(d)
     setDraft(restored || next)
     setBase(next)
+    setTtlFromServer(d && d.ttl, false)
     // GET 载荷整份交进去：merged 视图没有 override 键，靠 overrideFields + filter 复原；
     // 只传 d.override 会让 override 恒 {}（保存时把已落盘字段静默删掉）。
     setOverride(filterOverrideFrom(d, FILTER_FIELD_NAMES))
@@ -4633,7 +4899,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     setBackups(list)
     setBackupListKnown(!!(files && Array.isArray(files.files)))
     setRestoreTo(list.length > 0 ? String(list[0]) : 'default')
-  }, [])
+  }, [setTtlFromServer])
 
   // 渲染期同步的「有未保存改动」标记：load 的回调闭包里读它，避免拿到旧值。
   const dirtyRef = useRef(false)
@@ -4647,11 +4913,13 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
   draftRef.current = draft
   baseRef.current = base
   dataRef.current = data
+  ttlEntriesRef.current = ttlEntries
   const saveDraftNow = useCallback(() => {
     if (!draftRef.current || !baseRef.current) return false
     const d = dataRef.current
     // F4：只写 dirty 字段（与已生效值不同的那些）——整份写每 500 ms 全量序列化 ≈333 K 码元，增量省掉这笔并为配额留余量。
-    const patch = filterDraftPatch(baseRef.current, draftRef.current, FILTER_FIELD_NAMES)
+    const cleanDraft = ttlPruneExpiredLines(draftRef.current, ttlEntriesRef.current, ttlServerNow(ttlClockRef.current.serverNow, ttlClockRef.current.localAt, Date.now()))
+    const patch = filterDraftPatch(baseRef.current, cleanDraft, FILTER_FIELD_NAMES)
     const ok = writeFilterDraft(patch, d && Number.isSafeInteger(d.revision) ? d.revision : null)
     if (ok) {
       setDraftSavedAt(Date.now())
@@ -4667,7 +4935,12 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     if (!snapshot || !baseRef.current) return Promise.resolve(false)
     // F4：服务器草稿同样只存 dirty 字段（服务端 normalizeFilterDraft 本来就按字段可选校验）。
     // 1 MiB 预算下整份 PUT 每 1.5 s 一次 ≈ 660 KB/s 的写盘 + 上行，且 GET 回读要再搬一遍。
-    const patch = filterDraftPatch(baseRef.current, snapshot, FILTER_FIELD_NAMES)
+    // TTL：先剔除已到期条目及对应行，避免过期行被草稿落成永久；提交形状严格为 {schema:1,entries}，
+    // 不把 GET 返回的 serverNow 原样回传；无有效条目时省略 ttl（null 亦当省略，POST 不收 null）。
+    const nowMs = ttlServerNow(ttlClockRef.current.serverNow, ttlClockRef.current.localAt, Date.now())
+    const cleanDraft = ttlPruneExpiredLines(snapshot, ttlEntriesRef.current, nowMs)
+    const patch = filterDraftPatch(baseRef.current, cleanDraft, FILTER_FIELD_NAMES)
+    const ttlPayload = ttlDraftEntriesPayload(ttlEntriesRef.current, nowMs)
     const d = dataRef.current
     const baseRevision = d && Number.isSafeInteger(d.revision) ? d.revision : 0
     const epoch = draftEpochRef.current
@@ -4676,7 +4949,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
       .catch(() => false)
       .then(() => {
         if (epoch !== draftEpochRef.current) return false
-        return apiPostFilterDraft(patch, baseRevision, { keepalive })
+        return apiPostFilterDraft(patch, baseRevision, { keepalive, ttl: ttlPayload })
           .then((res) => {
             // 发出去以后又改了/已经放弃：这次响应不能把状态改回「已同步」。
             if (epoch !== draftEpochRef.current || draftRef.current !== snapshot) return false
@@ -4872,7 +5145,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     })
   }, [])
 
-  const applySaved = useCallback((filter, revision, copy) => {
+  const applySaved = useCallback((filter, revision, copy, ttlPayload) => {
     const rev = Number.isSafeInteger(revision) ? revision : null
     const next = filterDraftFrom({ filter })
     // 同步把脏标记放掉：保存成功后的 doSwitchTab 可能在 React 重渲染前就触发
@@ -4893,11 +5166,15 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     // 覆盖文件现在就是这份 filter（整份替换）：同步 override，否则下一次保存会把
     // 这次刚写进去的字段当成「没改过」再删一遍。
     setOverride(filterOverrideFrom({ override: filter }, FILTER_FIELD_NAMES))
+    if (ttlPayload) setTtlFromServer(ttlPayload, true)
     setFieldErrors({})
     setPreview(null)
     setDialog(null)
-    setNotice({ tone: 'ok', text: `${copy ? '已把当前规则复制到覆盖文件' : '已保存'}${rev === null ? '' : ` r${rev}`}，下一轮生效（当前轮不换规则）。` })
-  }, [])
+    setNotice({
+      tone: 'ok',
+      text: `${copy ? '已把当前规则复制到覆盖文件' : '已保存'}${rev === null ? '' : ` r${rev}`}，下一轮生效（当前轮不换规则）。`
+    })
+  }, [setTtlFromServer])
 
   // 备份清单单独刷新：保存会新增一代备份，下拉必须跟着更新（不重读规则，避免覆盖草稿）。
   const refreshBackups = useCallback(async (revision) => {
@@ -5032,17 +5309,19 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     }
   }
 
-  const submitSave = async ({ filter, baseRevision, confirmWideMatch, confirmReplaceCorrupt, copy }) => {
-    setBusy('save')
+  const submitSave = async ({ filter, baseRevision, confirmWideMatch, confirmReplaceCorrupt, copy, ttl, successText, ttlMode }) => {
+    setBusy(ttlMode ? 'ttl' : 'save')
     setErr('')
     try {
-      const res = await apiPostFilterSave({
+      const body = {
         schema: 1,
         baseRevision,
         filter,
         confirmWideMatch: confirmWideMatch === true,
         confirmReplaceCorrupt: confirmReplaceCorrupt === true
-      })
+      }
+      if (ttl !== undefined) body.ttl = ttl
+      const res = await apiPostFilterSave(body)
       if (res.ok) {
         const payload = res.data && typeof res.data === 'object' ? res.data : {}
         // v3.391：服务端保存时自动去重，落盘的是去重后的正文。把这份正文接回编辑器，
@@ -5053,39 +5332,57 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
         const savedFilter = dedupedTotal > 0 && payload.dedupedFilter && typeof payload.dedupedFilter === 'object'
           ? { ...filter, ...payload.dedupedFilter }
           : filter
-        applySaved(savedFilter, payload.revision, copy === true)
-        // v3.392：把服务端算好的增/删摘要显示出来（没有变化就清空，别留上一版）。
-        const savedDiffData = payload.diff && typeof payload.diff === 'object' ? payload.diff : {}
-        setSavedDiff(Object.keys(savedDiffData).length > 0 ? savedDiffData : null)
-        if (dedupedTotal > 0) {
-          const fields = FILTER_FIELD_NAMES.filter((n) => Number(dedupedCounts[n]) > 0).map((n) => FILTER_FIELD_LABELS[n] || n)
-          setNotice({ tone: 'ok', text: `已自动去掉 ${dedupedTotal} 条重复规则（${fields.join('、')}），已保存${Number.isSafeInteger(payload.revision) ? ` r${payload.revision}` : ''}，下一轮生效。` })
+        applySaved(savedFilter, payload.revision, copy === true, payload.ttl)
+        if (ttlMode) {
+          setSavedDiff(null)
+          if (successText) {
+            const revText = Number.isSafeInteger(payload.revision) ? `（r${payload.revision}）` : ''
+            setNotice({ tone: 'ok', text: `${successText}${revText}，下一轮生效。` })
+          }
+          // 以服务端合并结果重新对齐（到期剔除行与 override 原文可能不同）。
+          load().catch(() => {})
+        } else {
+          // v3.392：把服务端算好的增/删摘要显示出来（没有变化就清空，别留上一版）。
+          const savedDiffData = payload.diff && typeof payload.diff === 'object' ? payload.diff : {}
+          setSavedDiff(Object.keys(savedDiffData).length > 0 ? savedDiffData : null)
+          if (dedupedTotal > 0) {
+            const fields = FILTER_FIELD_NAMES.filter((n) => Number(dedupedCounts[n]) > 0).map((n) => FILTER_FIELD_LABELS[n] || n)
+            setNotice({ tone: 'ok', text: `已自动去掉 ${dedupedTotal} 条重复规则（${fields.join('、')}），已保存${Number.isSafeInteger(payload.revision) ? ` r${payload.revision}` : ''}，下一轮生效。` })
+          }
+          // 保存并继续：真正落盘成功后才放行原来的切页/后退动作。
+          settleSaveResult(true)
         }
-        // 保存并继续：真正落盘成功后才放行原来的切页/后退动作。
-        settleSaveResult(true)
         refreshBackups(Number.isSafeInteger(payload.revision) ? payload.revision : data.revision)
-        return
+        return true
       }
-      const code = showFailure(res, copy ? '复制默认规则失败' : '保存失败')
+      const code = showFailure(res, ttlMode ? '临时屏蔽词保存失败' : (copy ? '复制默认规则失败' : '保存失败'))
       const errors = res.data && Array.isArray(res.data.errors) ? res.data.errors : []
+      if (ttlMode) {
+        if (code === 'validation_failed' && errors.some((x) => x && x.code === 'wide_match_confirm_required')) {
+          setNotice({ tone: 'warn', text: '当前规则含 .* 全命中字段：请先用表单底部「校验并保存」完成一次二次确认，再管理临时屏蔽词。' })
+        }
+        return false
+      }
       if (code === 'store_corrupt') {
         // 直接保存并继续时：保持等待者，用户确认覆盖并成功后还能继续原切页。
         // 取消由 closeDialog() 统一 resolve(false)。
         setDialog({ kind: 'corrupt', filter, baseRevision, confirmWideMatch })
-        return
+        return false
       }
       if (code === 'validation_failed' && errors.some((x) => x && x.code === 'wide_match_confirm_required')) {
         // 同理：让保存请求保持 pending，确认后成功再放行；不能提前 resolve(false)。
         setDialog({ kind: 'copyWide', filter, baseRevision, copy: copy === true })
-        return
+        return false
       }
       // 其余失败（revision_mismatch / write_busy / validation_failed / 503…）关掉确认弹窗，
       // 让顶部错误文案可见；草稿与 baseRevision 保留，用户可重新加载后再存。
       settleSaveResult(false)
       setDialog(null)
+      return false
     } catch (e) {
-      setErr(`保存请求失败：${e.message}`)
-      settleSaveResult(false)
+      setErr(`${ttlMode ? '临时屏蔽词保存失败' : '保存请求失败'}：${e.message}`)
+      if (!ttlMode) settleSaveResult(false)
+      return false
     } finally {
       setBusy('')
     }
@@ -5129,7 +5426,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
       const res = await apiPostFilterSave({ schema: 1, baseRevision: 0, filter: { ...base } })
       if (res.ok) {
         const payload = res.data && typeof res.data === 'object' ? res.data : {}
-        applySaved(base, payload.revision, true)
+        applySaved(base, payload.revision, true, payload.ttl)
         refreshBackups(Number.isSafeInteger(payload.revision) ? payload.revision : data.revision)
         return
       }
@@ -5260,6 +5557,174 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     load().catch(() => {})
   }
 
+  // ── 临时屏蔽词操作：与普通保存共用同一 POST /api/config/filter + 校验/错误条 ────
+  const buildTtlCandidate = (nextDraft, forceFields) => {
+    const changed = FILTER_FIELD_NAMES.filter((n) => String(nextDraft[n]) !== String(base[n]))
+    const names = [...new Set([...changed, ...(Array.isArray(forceFields) ? forceFields : [])])]
+    return buildSaveCandidateOf(override, names, nextDraft, FILTER_FIELD_NAMES)
+  }
+  const guardTtl = () => {
+    if (!data || !draft || !base) return false
+    if (ttlOpRef.current || busy) return false
+    if (dirtyRef.current || dirtyFields.length > 0) {
+      const n = FILTER_FIELD_NAMES.filter((name) => String(draft[name]) !== String(base[name])).length
+      setErr('')
+      setFieldErrors({})
+      setNotice({ tone: 'warn', text: `当前有 ${n} 个字段未保存的草稿：请先「校验并保存」或放弃草稿，再管理临时屏蔽词。` })
+      return false
+    }
+    return true
+  }
+  const saveTtl = async ({ candidate, entries, successText }) => {
+    if (!data || ttlOpRef.current || busy) return false
+    ttlOpRef.current = true
+    try {
+      return await submitSave({
+        filter: candidate,
+        baseRevision: data.revision,
+        confirmWideMatch: false,
+        ttl: { schema: 1, entries },
+        successText,
+        ttlMode: true
+      })
+    } finally {
+      ttlOpRef.current = false
+    }
+  }
+  const onTtlAdd = async (input) => {
+    if (!guardTtl()) return false
+    const nowMs = ttlServerNowNow()
+    if (!nowMs) { setErr('临时屏蔽词未保存：服务端时间尚未就绪，请稍后重试。'); return false }
+    const line = input && typeof input.line === 'string' ? input.line.trim() : ''
+    const expiresAt = Number(input && input.expiresAt)
+    const plan = ttlAddPlan({
+      filter: draft,
+      entries: ttlEntries,
+      fields: input && Array.isArray(input.fields) ? input.fields : [],
+      line,
+      expiresAt,
+      nowMs
+    })
+    if (!plan.ok) {
+      setFieldErrors({})
+      if (plan.code === 'empty_line') setErr('临时屏蔽词未保存：词 / 正则不能为空。')
+      else if (plan.code === 'multiline') setErr('临时屏蔽词未保存：必须是单行（不能含换行或 <br>）。')
+      else if (plan.code === 'no_fields') setErr('临时屏蔽词未保存：至少选择一个适用字段。')
+      else if (plan.code === 'permanent_conflict') {
+        const labels = plan.fields.map((f) => FILTER_FIELD_LABELS[f] || f).join('、')
+        setErr(`临时屏蔽词未保存：「${line}」已是永久规则行（${labels}）；要改成临时请先删除该永久行。`)
+      } else if (plan.code === 'invalid_expires') setErr('临时屏蔽词未保存：到期时间无效，请重新选择有效期。')
+      else setErr('临时屏蔽词未保存：输入无效。')
+      return false
+    }
+    if (!plan.changed) {
+      setErr('')
+      setFieldErrors({})
+      setNotice({ tone: 'warn', text: `「${line}」已是临时屏蔽词，当前到期时间更晚（续期取 max，不缩短）；无需重复添加。` })
+      return false
+    }
+    const problem = ttlExpiryProblem(expiresAt, nowMs)
+    if (problem) {
+      setFieldErrors({})
+      setErr(`临时屏蔽词未保存：${ttlProblemText(problem)}。`)
+      return false
+    }
+    const labels = plan.fields.map((f) => FILTER_FIELD_LABELS[f] || f).join('、')
+    const extended = plan.extendedFields.length > 0 ? '，重复项按 max 延长' : ''
+    const candidate = buildTtlCandidate(plan.filter, plan.fields)
+    return saveTtl({
+      candidate,
+      entries: plan.ttl.entries,
+      successText: `已保存临时屏蔽词「${line}」（${labels}${extended}，绝对到期 ${fmtTime(expiresAt)} 北京时间）；到期自动失效、不补推历史`
+    })
+  }
+  const onTtlRenew = async (group, nextExpiresAt) => {
+    if (!guardTtl()) return false
+    const nowMs = ttlServerNowNow()
+    if (!nowMs) { setErr('续期失败：服务端时间尚未就绪，请稍后重试。'); return false }
+    const target = Number(nextExpiresAt)
+    if (!Number.isSafeInteger(target) || target <= 0) {
+      setErr('续期失败：请填写有效的续期天数或新到期日期（北京时间）。')
+      return false
+    }
+    if (target <= group.expiresAt) {
+      setErr('')
+      setFieldErrors({})
+      setNotice({ tone: 'warn', text: `续期不缩短：「${group.line}」当前到期 ${fmtTime(group.expiresAt)} 北京时间，所选时间不晚于它，未修改。` })
+      return false
+    }
+    const problem = ttlExpiryProblem(target, nowMs)
+    if (problem) {
+      setErr(`续期失败：${ttlProblemText(problem)}。`)
+      return false
+    }
+    const renew = ttlRenewEntriesForGroup(ttlEntries, group, target)
+    if (!renew.changed) {
+      setNotice({ tone: 'warn', text: `续期不缩短：「${group.line}」没有可延长的 TTL 记录。` })
+      return false
+    }
+    // 已过期条目的行已从生效值里剔除：续期重新生效时必须把行加回候选 filter（且 ttl_line_missing 不允许缺行）。
+    const nextDraft = { ...draft }
+    for (const field of group.fields) nextDraft[field] = addRuleLineToValue(nextDraft[field], group.line)
+    const candidate = buildTtlCandidate(nextDraft, group.fields)
+    return saveTtl({
+      candidate,
+      entries: renew.ttl.entries,
+      successText: `已续期临时屏蔽词「${group.line}」至 ${fmtTime(target)} 北京时间（取 max，不缩短）；到期自动失效、不补推历史`
+    })
+  }
+  const onTtlConvert = async (group) => {
+    if (!guardTtl()) return false
+    if (group.expired) {
+      setErr('')
+      setFieldErrors({})
+      setNotice({ tone: 'warn', text: `「${group.line}」已过期·不生效，不能直接转永久（该行已按到期规则失效）；如需永久请重新添加到普通规则。` })
+      return false
+    }
+    const dropped = ttlDropGroupEntries(ttlEntries, group)
+    const nextDraft = { ...draft }
+    for (const field of group.fields) nextDraft[field] = addRuleLineToValue(nextDraft[field], group.line)
+    const candidate = buildTtlCandidate(nextDraft, group.fields)
+    const labels = group.fields.map((f) => FILTER_FIELD_LABELS[f] || f).join('、')
+    return saveTtl({
+      candidate,
+      entries: dropped.entries,
+      successText: `已将「${group.line}」转为永久规则（只删 TTL 记录、保留 ${labels} 的规则行）`
+    })
+  }
+  const onTtlDelete = async (group) => {
+    if (!guardTtl()) return
+    const plan = ttlDeletePlan({ filter: draft, entries: ttlEntries, group })
+    if (!plan.ok) { setErr('删除临时屏蔽词失败：条目信息不完整。'); return }
+    const candidate = buildTtlCandidate(plan.filter, plan.fields)
+    const ttlNext = { schema: 1, entries: plan.ttl.entries }
+    ttlOpRef.current = true
+    setBusy('ttl-preview')
+    setErr('')
+    setFieldErrors({})
+    setNotice(null)
+    try {
+      const pv = await apiPostFilterPreview({ schema: 1, filter: candidate, ttl: ttlNext, confirmWideMatch: true })
+      if (!pv.ok) { showFailure(pv, '删除前预览失败'); return }
+      setDialog({ kind: 'ttlDelete', group, filter: candidate, entries: ttlNext.entries, preview: pv.data, baseRevision: data.revision })
+    } catch (e) {
+      setErr(`删除前预览失败：${e.message}`)
+    } finally {
+      ttlOpRef.current = false
+      setBusy('')
+    }
+  }
+  const confirmTtlDelete = async () => {
+    const d = dialog
+    if (!d || d.kind !== 'ttlDelete' || busy) return
+    const ok = await saveTtl({
+      candidate: d.filter,
+      entries: d.entries,
+      successText: `已删除临时屏蔽词「${d.group.line}」（同步删除规则行与 TTL 记录；仅影响之后的新条目，不补推历史）`
+    })
+    if (!ok) setDialog(null)
+  }
+
   const closeDialog = () => {
     if (busy) return
     // 「保存并继续」后用户没确认保存：别把等待者一直挂着，也不能跳页。
@@ -5374,6 +5839,23 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
         <div class="modal-note">回滚前会先备份当前配置（r${dialog.baseRevision}）；同样下一轮生效，当前正在跑的一轮不换规则。</div>
       <//>`
     }
+    if (dialog.kind === 'ttlDelete') {
+      const group = dialog.group && typeof dialog.group === 'object' ? dialog.group : {}
+      const labels = Array.isArray(group.fields)
+        ? group.fields.map((f) => FILTER_FIELD_LABELS[f] || f).join('、')
+        : ''
+      const preview = dialog.preview && typeof dialog.preview === 'object' ? dialog.preview : {}
+      const deleting = busy === 'ttl'
+      return html`<${ConfirmDialog} open=${true} title="确认删除临时屏蔽词"
+        confirmLabel=${deleting ? '删除中…' : '确认删除'} busy=${deleting}
+        onCancel=${closeDialog}
+        onConfirm=${() => { confirmTtlDelete().catch(() => {}) }}>
+        <div class="fr-dialog-line">将删除「${group.line || ''}」在 ${labels || '所选字段'} 的规则行与 TTL 记录（共 ${Array.isArray(dialog.entries) ? dialog.entries.length : 0} 条记录）。</div>
+        <div class="fr-dialog-line">${ttDeletePreviewText(preview)}</div>
+        ${preview.available !== false && html`<div class="fr-field-hint">已扫描 ${fmtNum(preview.scanned)} 条历史被过滤记录${preview.capped ? '（已达单次扫描预算，实际可能更多）' : ''}；预览只在内存试算，不落盘、不推进过滤 hash、不触发推送。</div>`}
+        <div class="modal-note">删除后不影响已推送历史、不补推历史条目，只对之后的新条目生效；当前正在跑的一轮不换规则。</div>
+      <//>`
+    }
     if (dialog.kind === 'reload') {
       return html`<${ConfirmDialog} open=${true} title="放弃未保存的修改？"
         confirmLabel="放弃并重新加载" busy=${false}
@@ -5476,6 +5958,10 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
             error=${fieldErrors[f.name] || ''} onChange=${setFieldValue}
             maxLen=${filterFieldLimitOf(data, f.name)} />`)}
         </fieldset>`)}
+        <${FilterTtlSection} entries=${ttlEntries}
+          serverNow=${ttlClockRef.current.serverNow} receivedAtLocal=${ttlClockRef.current.localAt}
+          active=${active} dirty=${dirty} busy=${!!busy} ttlSaving=${busy === 'ttl'}
+          onAdd=${onTtlAdd} onRenew=${onTtlRenew} onConvert=${onTtlConvert} onDelete=${onTtlDelete} />
       </div>
 
       <div class="fr-readonly">

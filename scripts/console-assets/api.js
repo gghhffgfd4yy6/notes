@@ -503,11 +503,13 @@ function apiGetFilterDraft () {
   return consumeJson(fetch('/api/config/filter/draft', merged))
 }
 
-function apiPostFilterDraft (filter, baseRevision, { keepalive = false } = {}) {
+function apiPostFilterDraft (filter, baseRevision, { keepalive = false, ttl } = {}) {
+  const payload = { schema: 1, baseRevision, filter }
+  if (ttl !== undefined && ttl !== null) payload.ttl = ttl
   const merged = timedRequest({
     method: 'POST',
     headers: filterWriteHeaders(),
-    body: JSON.stringify({ schema: 1, baseRevision, filter }),
+    body: JSON.stringify(payload),
     keepalive
   })
   return consumeJsonResult(fetch('/api/config/filter/draft', merged))

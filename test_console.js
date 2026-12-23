@@ -6064,6 +6064,172 @@ async function reworkRegressionTests () {
       assert.strictEqual(disk.ttl, undefined)
     } finally { server.close() }
   })
+
+  await aok('控制台临时屏蔽词 pure 逻辑: 服务端时钟 / 自定义到期 / 添加取 max / 分组 / 续期 / 删除保持分隔符', async () => {
+    const pure = await import('./scripts/console-assets/pure.mjs')
+    const dayMs = 24 * 60 * 60 * 1000
+    const now = Date.UTC(2026, 11, 23, 4, 0, 0)
+    assert.strictEqual(pure.ttlServerNow(1000000, 5000, 8000), 1003000, '按本地流逝外推服务端时间')
+    assert.strictEqual(pure.ttlServerNow(1000000, 5000, 3000), 1000000, '本地时钟回拨不得让服务端时间倒退')
+    const dRes = pure.ttlResolveCustomExpiry({ nowMs: now, date: '2026-12-31' })
+    assert.strictEqual(dRes.ok, true)
+    assert.strictEqual(dRes.expiresAt, Date.UTC(2026, 11, 31, 23, 59, 59, 999) - 8 * 3600 * 1000, '日期按北京时间当天 23:59:59.999 到期')
+    assert.strictEqual(pure.ttlResolveCustomExpiry({ nowMs: now, days: '14' }).expiresAt, now + 14 * dayMs)
+    assert.strictEqual(pure.ttlResolveCustomExpiry({ nowMs: now, days: '0' }).ok, false)
+    assert.strictEqual(pure.ttlResolveCustomExpiry({ nowMs: now, date: '2026-02-30' }).ok, false, '不存在的日期必须拒绝')
+    assert.strictEqual(pure.ttlExpiryProblem(now + 30 * 60 * 1000, now), 'too_soon')
+    assert.strictEqual(pure.ttlExpiryProblem(now + 366 * dayMs, now), 'too_far')
+    assert.strictEqual(pure.ttlExpiryProblem(now + 30 * dayMs, now), null)
+    assert.strictEqual(pure.ttlRemainingDays(now + 2 * dayMs + 1, now), 3, '剩余天数向上取整')
+    const allFields = ['pingbitime', 'pingbifenlei', 'pingbilouzhu', 'zhanxianlouzhu', 'pingbilouzhuplus', 'pingbibiaoti', 'zhanxianbiaoti', 'pingbibiaotiplus', 'pingbineirong', 'zhanxianneirong', 'pingbineirongplus']
+    const exp = now + 30 * dayMs
+    const plan = pure.ttlAddPlan({ filter: { pingbibiaoti: '永久A', pingbineirong: '' }, entries: [], fields: allFields, line: '临时B', expiresAt: exp, nowMs: now })
+    assert.strictEqual(plan.ok, true)
+    assert.strictEqual(plan.ttl.entries.length, 11, '11 个规则字段全支持')
+    assert.strictEqual(plan.filter.pingbibiaoti, '永久A\n临时B')
+    assert.strictEqual(plan.filter.pingbineirong, '临时B')
+    const conflict = pure.ttlAddPlan({ filter: { pingbibiaoti: '临时C' }, entries: [], fields: ['pingbibiaoti'], line: '临时C', expiresAt: exp, nowMs: now })
+    assert.strictEqual(conflict.ok, false)
+    assert.strictEqual(conflict.code, 'permanent_conflict', '已有永久行必须拒绝临时添加')
+    const entries = [
+      { field: 'pingbibiaoti', line: '临时D', createdAt: now - dayMs, expiresAt: now + dayMs },
+      { field: 'pingbineirong', line: '临时D', createdAt: now - dayMs, expiresAt: now + dayMs }
+    ]
+    const later = pure.ttlAddPlan({ filter: { pingbibiaoti: '临时D', pingbineirong: '临时D' }, entries, fields: ['pingbibiaoti', 'pingbineirong', 'pingbilouzhu'], line: '临时D', expiresAt: now + 30 * dayMs, nowMs: now })
+    assert.strictEqual(later.ok && later.changed, true)
+    assert.strictEqual(later.ttl.entries.length, 3)
+    assert.strictEqual(later.ttl.entries.find((e) => e.field === 'pingbibiaoti').createdAt, now - dayMs, '重复临时保留 createdAt')
+    assert.strictEqual(later.ttl.entries.every((e) => e.expiresAt === now + 30 * dayMs), true)
+    assert.ok(later.filter.pingbilouzhu.includes('临时D'))
+    const earlier = pure.ttlAddPlan({ filter: { pingbibiaoti: '临时D', pingbineirong: '临时D' }, entries: later.ttl.entries, fields: ['pingbibiaoti', 'pingbineirong'], line: '临时D', expiresAt: now + 7 * dayMs, nowMs: now })
+    assert.strictEqual(earlier.ok, true)
+    assert.strictEqual(earlier.changed, false, '更短到期不覆盖也不缩短')
+    assert.strictEqual(earlier.ttl.entries.find((e) => e.field === 'pingbibiaoti').expiresAt, now + 30 * dayMs)
+    const sepPlan = pure.ttlAddPlan({ filter: { pingbibiaoti: '永久1<br>永久2' }, entries: [], fields: ['pingbibiaoti'], line: '临时E', expiresAt: exp, nowMs: now })
+    assert.strictEqual(sepPlan.filter.pingbibiaoti, '永久1<br>永久2<br>临时E', '添加沿用原分隔符')
+    assert.strictEqual(pure.removeRuleLineFromValue(sepPlan.filter.pingbibiaoti, '临时E'), '永久1<br>永久2', '删除临时行不得归一/改动永久行分隔符')
+    assert.strictEqual(pure.removeRuleLineFromValue('A\r\nB\r\nC', 'B'), 'A\r\nC', 'CRLF 保持')
+    const groups = pure.ttlGroupEntries([
+      { field: 'pingbibiaoti', line: 'X', createdAt: now - 10, expiresAt: now + dayMs },
+      { field: 'pingbineirong', line: 'x', createdAt: now - 5, expiresAt: now + dayMs },
+      { field: 'pingbibiaoti', line: 'Old', createdAt: now - 5 * dayMs, expiresAt: now - 1000 }
+    ], now)
+    assert.strictEqual(groups.length, 2)
+    assert.deepStrictEqual(groups[0].fields, ['pingbibiaoti', 'pingbineirong'], '同词同到期合并字段徽标')
+    assert.strictEqual(groups[0].expired, false)
+    assert.strictEqual(groups[1].expired, true, '过期未清理组必须标过期')
+    const activeGroup = groups[0]
+    assert.strictEqual(pure.ttlRenewTargetByDays(activeGroup.expiresAt, now, 7), activeGroup.expiresAt + 7 * dayMs, '续期在现有到期上累加')
+    assert.strictEqual(pure.ttlRenewTargetFromDate(activeGroup.expiresAt, now + dayMs / 2), activeGroup.expiresAt, '日期早于当前到期不得缩短')
+    const renew = pure.ttlRenewEntriesForGroup([
+      { field: 'pingbibiaoti', line: 'X', createdAt: now - 10, expiresAt: now + dayMs },
+      { field: 'pingbineirong', line: 'x', createdAt: now - 5, expiresAt: now + dayMs },
+      { field: 'pingbilouzhu', line: 'Y', createdAt: now - 5, expiresAt: now + dayMs }
+    ], activeGroup, now + 30 * dayMs)
+    assert.strictEqual(renew.changed, true)
+    assert.strictEqual(renew.ttl.entries.find((e) => e.field === 'pingbilouzhu').expiresAt, now + dayMs, '别的词不受影响')
+    assert.strictEqual(renew.ttl.entries.find((e) => e.field === 'pingbibiaoti').createdAt, now - 10, '续期保留 createdAt')
+    const dropped = pure.ttlDropGroupEntries(renew.ttl.entries, activeGroup)
+    assert.strictEqual(dropped.entries.length, 1)
+    assert.strictEqual(dropped.entries[0].line, 'Y')
+    const del = pure.ttlDeletePlan({ filter: { pingbibiaoti: '永久1<br>X<br>永久2', pingbineirong: 'X' }, entries: groups[0].entries, group: groups[0] })
+    assert.strictEqual(del.ok, true)
+    assert.strictEqual(del.filter.pingbibiaoti, '永久1<br>永久2')
+    assert.strictEqual(del.filter.pingbineirong, '')
+    assert.deepStrictEqual(del.ttl.entries, [])
+    const pruned = pure.ttlPruneExpiredLines(
+      { pingbibiaoti: '永久1\n过期词', pingbineirong: '过期词' },
+      [
+        { field: 'pingbibiaoti', line: '过期词', createdAt: now - dayMs, expiresAt: now - 1 },
+        { field: 'pingbineirong', line: '过期词', createdAt: now - dayMs, expiresAt: now - 1 }
+      ],
+      now
+    )
+    assert.strictEqual(pruned.pingbibiaoti, '永久1', '草稿落盘前剔除已过期 TTL 行，保留永久行')
+    assert.strictEqual(pruned.pingbineirong, '')
+    const draftPayload = pure.ttlDraftEntriesPayload([
+      { field: 'pingbibiaoti', line: '活跃', createdAt: now - 1, expiresAt: now + dayMs, serverNow: 12345 },
+      { field: 'pingbibiaoti', line: '过期', createdAt: now - dayMs, expiresAt: now - 1 }
+    ], now)
+    assert.deepStrictEqual(draftPayload, {
+      schema: 1,
+      entries: [{ field: 'pingbibiaoti', line: '活跃', createdAt: now - 1, expiresAt: now + dayMs }]
+    }, '草稿 ttl 必须剥掉 serverNow 等额外键并丢弃过期条目')
+    assert.strictEqual(pure.ttlDraftEntriesPayload([], now), undefined, '无有效条目必须省略 ttl，不得回传 null')
+    assert.strictEqual(pure.ttlDraftEntriesPayload([{ field: 'pingbibiaoti', line: '过期', createdAt: now - dayMs, expiresAt: now - 1 }], now), undefined)
+  })
+
+  await aok('过滤规则临时屏蔽词 UI 流程: 多字段添加 / 重复取 max / 过期后续期回生 / 转永久 / 删除', async () => {
+    const dayMs = 24 * 60 * 60 * 1000
+    const dir = mkTmp('xbk-console-filter-ttl-ui-flow-')
+    const { server, port } = await filterServer(dir)
+    const paths = filterPaths(dir)
+    try {
+      const now = Date.now()
+      const base = await postFilterJson(port, '/api/config/filter', { schema: 1, baseRevision: 0, filter: { pingbibiaoti: '永久行' } })
+      assert.strictEqual(base.status, 200, base.text)
+      let rev = JSON.parse(base.text).revision
+      const candAdd = { pingbibiaoti: '永久行\n临时词', pingbineirong: '临时词' }
+      const exp30 = now + 30 * dayMs
+      const entriesAdd = [
+        { field: 'pingbibiaoti', line: '临时词', createdAt: now, expiresAt: exp30 },
+        { field: 'pingbineirong', line: '临时词', createdAt: now, expiresAt: exp30 }
+      ]
+      const added = await postFilterJson(port, '/api/config/filter', { schema: 1, baseRevision: rev, filter: candAdd, ttl: { schema: 1, entries: entriesAdd } })
+      assert.strictEqual(added.status, 200, added.text)
+      rev = JSON.parse(added.text).revision
+      let disk = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.strictEqual(disk.filter.pingbineirong, '临时词')
+      assert.strictEqual(disk.ttl.entries.length, 2)
+      const exp60 = now + 60 * dayMs
+      const extended = await postFilterJson(port, '/api/config/filter', { schema: 1, baseRevision: rev, filter: candAdd, ttl: { schema: 1, entries: entriesAdd.map((e) => ({ ...e, expiresAt: exp60 })) } })
+      assert.strictEqual(extended.status, 200, extended.text)
+      rev = JSON.parse(extended.text).revision
+      disk = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.strictEqual(disk.ttl.entries.every((e) => e.expiresAt === exp60), true)
+      const oldCreated = now - 2 * dayMs
+      disk.ttl.entries.forEach((e) => { e.createdAt = oldCreated; e.expiresAt = now - 1000 })
+      fs.writeFileSync(paths.file, JSON.stringify(disk), { mode: 0o600 })
+      const getRes = await request(port, 'GET', '/api/config/filter?view=merged', { token: TOKEN })
+      const ge = JSON.parse(getRes.text)
+      assert.strictEqual(ge.ttl.entries.length, 2, '过期未清理仍返回原记录')
+      assert.ok(!String(ge.filter.pingbibiaoti || '').includes('临时词'), 'GET 生效值剔除过期行')
+      const expRenew = now + 10 * dayMs
+      const renew = await postFilterJson(port, '/api/config/filter', {
+        schema: 1,
+        baseRevision: ge.revision,
+        filter: { pingbibiaoti: '永久行\n临时词', pingbineirong: '临时词' },
+        ttl: { schema: 1, entries: entriesAdd.map((e) => ({ ...e, createdAt: oldCreated, expiresAt: expRenew })) }
+      })
+      assert.strictEqual(renew.status, 200, renew.text)
+      rev = JSON.parse(renew.text).revision
+      disk = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.strictEqual(disk.ttl.entries.every((e) => e.expiresAt === expRenew && e.createdAt === oldCreated), true, '过期后续期：行加回且 createdAt 保留')
+      assert.ok(disk.filter.pingbineirong.includes('临时词'))
+      const convert = await postFilterJson(port, '/api/config/filter', { schema: 1, baseRevision: rev, filter: disk.filter, ttl: { schema: 1, entries: [] } })
+      assert.strictEqual(convert.status, 200, convert.text)
+      rev = JSON.parse(convert.text).revision
+      disk = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.strictEqual(disk.ttl, undefined, '转永久必须删 ttl 记录')
+      assert.ok(disk.filter.pingbineirong.includes('临时词'), '转永久保留规则行')
+      const exp9 = Date.now() + 9 * dayMs
+      const readd = await postFilterJson(port, '/api/config/filter', {
+        schema: 1,
+        baseRevision: rev,
+        filter: { ...disk.filter, pingbilouzhu: '删除词' },
+        ttl: { schema: 1, entries: [{ field: 'pingbilouzhu', line: '删除词', createdAt: Date.now(), expiresAt: exp9 }] }
+      })
+      assert.strictEqual(readd.status, 200, readd.text)
+      rev = JSON.parse(readd.text).revision
+      const del = await postFilterJson(port, '/api/config/filter', { schema: 1, baseRevision: rev, filter: { ...disk.filter, pingbilouzhu: '' }, ttl: { schema: 1, entries: [] } })
+      assert.strictEqual(del.status, 200, del.text)
+      disk = JSON.parse(fs.readFileSync(paths.file, 'utf8'))
+      assert.ok(disk.filter.pingbibiaoti.includes('永久行'), '删除只删该行 + 记录，不动其它永久行')
+      assert.ok(disk.filter.pingbineirong.includes('临时词'), '转永久后的同词字段保持')
+      assert.ok(!String(disk.filter.pingbilouzhu || '').includes('删除词'), '被删除的临时行不残留')
+      assert.strictEqual(disk.ttl, undefined)
+    } finally { server.close() }
+  })
 }
 
 async function main () {
