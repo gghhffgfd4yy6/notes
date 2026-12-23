@@ -195,6 +195,341 @@ export function mergeFilterDraft (base, patch, fieldNames) {
   return out
 }
 
+// ── 临时屏蔽词（TTL）纯函数：时钟/到期/行增删/分组/plan ─────────────────────────
+// 控制台不信任浏览器时钟：GET 的 ttl.serverNow 作为基准、响应到达时刻作为本地锚点，
+// 之后按本地流逝时间外推（304 时沿用旧锚点，serverNow 不变也只是继续外推）。
+export const TTL_MIN_MS = 60 * 60 * 1000
+export const TTL_MAX_MS = 365 * DAY_MS
+const TTL_LINE_SPLIT_CAPTURE_RE = /(<br\s*\/?>|\r\n|\r|\n)/
+
+export function ttlServerNow (serverNow, receivedAtLocal, localNow) {
+  const base = Number(serverNow)
+  const received = Number(receivedAtLocal)
+  const local = Number(localNow)
+  if (!Number.isFinite(base) || base <= 0) return 0
+  if (!Number.isFinite(received) || received <= 0 || !Number.isFinite(local)) return Math.floor(base)
+  return Math.floor(base + Math.max(0, local - received))
+}
+
+export function ttlExpiryFromDays (nowMs, days) {
+  const now = Number(nowMs)
+  const n = Number(days)
+  if (!Number.isFinite(now) || now <= 0 || !Number.isFinite(n) || n <= 0) return null
+  const out = Math.floor(now) + Math.round(n * DAY_MS)
+  return Number.isSafeInteger(out) ? out : null
+}
+
+// 指定日期按北京时间当天结束（23:59:59.999）到期。
+export function ttlCustomDateExpiry (dateStr) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr == null ? '' : dateStr).trim())
+  if (!m) return null
+  const y = Number(m[1])
+  const mo = Number(m[2])
+  const d = Number(m[3])
+  if (y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31) return null
+  const probe = new Date(Date.UTC(y, mo - 1, d))
+  if (probe.getUTCFullYear() !== y || probe.getUTCMonth() !== mo - 1 || probe.getUTCDate() !== d) return null
+  return Date.UTC(y, mo - 1, d, 23, 59, 59, 999) - SHANGHAI_OFFSET_MS
+}
+
+export function ttlResolveCustomExpiry (input) {
+  const opts = input && typeof input === 'object' ? input : {}
+  const dateRaw = opts.date === undefined || opts.date === null ? '' : String(opts.date).trim()
+  const daysRaw = opts.days === undefined || opts.days === null ? '' : String(opts.days).trim()
+  if (dateRaw !== '') {
+    const expiresAt = ttlCustomDateExpiry(dateRaw)
+    if (expiresAt === null) return { ok: false, error: 'invalid_date' }
+    return { ok: true, expiresAt }
+  }
+  if (daysRaw !== '') {
+    const days = Number(daysRaw)
+    if (!Number.isFinite(days) || days <= 0) return { ok: false, error: 'invalid_days' }
+    const nowMs = Number(opts.nowMs)
+    if (!Number.isFinite(nowMs) || nowMs <= 0) return { ok: false, error: 'invalid_now' }
+    const expiresAt = ttlExpiryFromDays(nowMs, days)
+    if (expiresAt === null) return { ok: false, error: 'invalid_days' }
+    return { ok: true, expiresAt }
+  }
+  return { ok: false, error: 'empty' }
+}
+
+export function ttlExpiryProblem (expiresAt, nowMs) {
+  const at = Number(expiresAt)
+  const now = Number(nowMs)
+  if (!Number.isSafeInteger(at) || at <= 0 || !Number.isFinite(now)) return 'invalid'
+  const remain = at - now
+  if (remain < TTL_MIN_MS) return 'too_soon'
+  if (remain > TTL_MAX_MS) return 'too_far'
+  return null
+}
+
+export function ttlRemainingDays (expiresAt, nowMs) {
+  const at = Number(expiresAt)
+  const now = Number(nowMs)
+  if (!Number.isFinite(at) || !Number.isFinite(now)) return 0
+  return Math.max(0, Math.ceil((at - now) / DAY_MS))
+}
+
+export function ruleLineKey (line) {
+  return String(line == null ? '' : line).trim().toLowerCase()
+}
+
+export function filterFieldHasRuleLine (value, line) {
+  const key = ruleLineKey(line)
+  if (key === '') return false
+  const text = value === undefined || value === null ? '' : String(value)
+  if (text === '') return false
+  for (const raw of text.split(TTL_LINE_SPLIT_CAPTURE_RE)) {
+    if (raw !== '' && ruleLineKey(raw) === key) return true
+  }
+  return false
+}
+
+export function addRuleLineToValue (value, line) {
+  const raw = String(line == null ? '' : line).trim()
+  if (raw === '') return value === undefined || value === null ? '' : String(value)
+  const text = value === undefined || value === null ? '' : String(value)
+  if (text.trim() === '') return raw
+  if (filterFieldHasRuleLine(text, raw)) return text
+  if (/(<br\s*\/?>|\r\n|\r|\n)\s*$/.test(text)) return text + raw
+  const m = TTL_LINE_SPLIT_CAPTURE_RE.exec(text)
+  return text + (m ? m[1] : '\n') + raw
+}
+
+// 与存储层 stripRuleLinesByKeySet 同一重建口径：删行后按「上一个保留行自己的分隔符」重连，
+// 不把未动的行统一归一成换行（否则增删临时行会漂移永久规则正文）。
+export function removeRuleLineFromValue (value, line) {
+  const key = ruleLineKey(line)
+  if (key === '') return value === undefined || value === null ? '' : String(value)
+  const text = value === undefined || value === null ? '' : String(value)
+  if (text === '') return text
+  const pieces = text.split(TTL_LINE_SPLIT_CAPTURE_RE)
+  const kept = []
+  let removed = 0
+  for (let i = 0; i < pieces.length; i += 2) {
+    const raw = pieces.at(i)
+    const sepAfter = i + 1 < pieces.length ? pieces.at(i + 1) : ''
+    if (ruleLineKey(raw) === key) { removed += 1; continue }
+    kept.push({ line: raw, sepAfter })
+  }
+  if (removed === 0) return text
+  let out = ''
+  for (let i = 0; i < kept.length; i += 1) {
+    if (i > 0) out += kept.at(i - 1).sepAfter
+    out += kept.at(i).line
+  }
+  return out
+}
+
+export function ttlGroupEntries (entries, nowMs) {
+  const now = Number(nowMs)
+  const list = Array.isArray(entries) ? entries : []
+  const map = new Map()
+  for (const e of list) {
+    if (!e || typeof e !== 'object') continue
+    const field = typeof e.field === 'string' ? e.field : ''
+    const line = typeof e.line === 'string' ? e.line.trim() : ''
+    const expiresAt = Number(e.expiresAt)
+    const createdAt = Number(e.createdAt)
+    if (field === '' || line === '' || !Number.isFinite(expiresAt)) continue
+    const key = `${ruleLineKey(line)}\u0000${expiresAt}`
+    let g = map.get(key)
+    if (!g) {
+      g = {
+        key,
+        line,
+        expiresAt,
+        createdAt: Number.isFinite(createdAt) ? createdAt : expiresAt,
+        fields: [],
+        entries: []
+      }
+      map.set(key, g)
+    } else if (Number.isFinite(createdAt) && createdAt < g.createdAt) {
+      g.createdAt = createdAt
+    }
+    if (!g.fields.includes(field)) g.fields.push(field)
+    g.entries.push({ field, line, createdAt: Number.isFinite(createdAt) ? createdAt : expiresAt, expiresAt })
+  }
+  const out = [...map.values()].map((g) => ({ ...g, expired: Number.isFinite(now) && now >= g.expiresAt }))
+  out.sort((a, b) => {
+    if (a.expired !== b.expired) return a.expired ? 1 : -1
+    if (a.expired) return (b.expiresAt - a.expiresAt) || a.line.localeCompare(b.line)
+    return (a.expiresAt - b.expiresAt) || a.line.localeCompare(b.line)
+  })
+  return out
+}
+
+export function ttlPruneExpiredLines (filter, entries, nowMs) {
+  if (!filter || typeof filter !== 'object' || !Array.isArray(entries)) return filter
+  const now = Number(nowMs)
+  if (!Number.isFinite(now) || now <= 0) return filter
+  const next = { ...filter }
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue
+    if (!(Number(entry.expiresAt) <= now)) continue
+    const field = typeof entry.field === 'string' ? entry.field : ''
+    const curValue = Reflect.get(next, field)
+    if (!curValue || typeof curValue !== 'string') continue
+    Reflect.set(next, field, removeRuleLineFromValue(curValue, entry.line))
+  }
+  return next
+}
+
+// POST /draft 的 ttl 严格白名单：只回 {schema:1, entries}，剥掉 GET 载荷里的 serverNow 等额外键；
+// 无有效条目时返回 undefined（调用方省略该键，绝不回传 null）。
+export function ttlDraftEntriesPayload (entries, nowMs) {
+  if (!Array.isArray(entries)) return undefined
+  const now = Number(nowMs)
+  if (!Number.isFinite(now) || now <= 0) return undefined
+  const active = entries
+    .filter((e) => e && typeof e === 'object' && Number(e.expiresAt) > now)
+    .map((e) => ({ field: e.field, line: e.line, createdAt: e.createdAt, expiresAt: e.expiresAt }))
+  return active.length > 0 ? { schema: 1, entries: active } : undefined
+}
+
+export function ttlAddPlan (input) {
+  const opts = input && typeof input === 'object' ? input : {}
+  const srcFilter = opts.filter && typeof opts.filter === 'object' && !Array.isArray(opts.filter) ? opts.filter : {}
+  const line = typeof opts.line === 'string' ? opts.line.trim() : ''
+  if (line === '') return { ok: false, code: 'empty_line' }
+  if (TTL_LINE_SPLIT_CAPTURE_RE.test(line)) return { ok: false, code: 'multiline' }
+  const fields = Array.isArray(opts.fields)
+    ? opts.fields.filter((f, i, a) => typeof f === 'string' && f !== '' && a.indexOf(f) === i)
+    : []
+  if (fields.length === 0) return { ok: false, code: 'no_fields' }
+  const expiresAt = Number(opts.expiresAt)
+  const nowMs = Number(opts.nowMs)
+  if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) return { ok: false, code: 'invalid_expires' }
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0) return { ok: false, code: 'invalid_now' }
+  const entriesInput = Array.isArray(opts.entries) ? opts.entries : []
+  const entriesNext = entriesInput
+    .filter((e) => e && typeof e === 'object' && typeof e.field === 'string' && typeof e.line === 'string' && Number.isFinite(Number(e.expiresAt)))
+    .map((e) => ({ ...e }))
+  const filterNext = { ...srcFilter }
+  const conflicts = []
+  const addedFields = []
+  const extendedFields = []
+  const key = ruleLineKey(line)
+  for (const field of fields) {
+    const rawValue = Reflect.get(filterNext, field)
+    const value = typeof rawValue === 'string' ? rawValue : ''
+    const idx = entriesNext.findIndex((e) => e.field === field && ruleLineKey(e.line) === key)
+    const hasLine = filterFieldHasRuleLine(value, line)
+    if (idx >= 0) {
+      const cur = entriesNext.at(idx)
+      const created = Number.isFinite(Number(cur.createdAt)) && Number(cur.createdAt) > 0 ? Number(cur.createdAt) : nowMs
+      const oldExpiresAt = Number(cur.expiresAt)
+      if (expiresAt > oldExpiresAt) {
+        entriesNext.splice(idx, 1, { field, line, createdAt: created, expiresAt })
+        extendedFields.push(field)
+      }
+      if (!hasLine) {
+        Reflect.set(filterNext, field, addRuleLineToValue(value, line))
+        addedFields.push(field)
+      }
+    } else {
+      if (hasLine) { conflicts.push(field); continue }
+      Reflect.set(filterNext, field, addRuleLineToValue(value, line))
+      entriesNext.push({ field, line, createdAt: nowMs, expiresAt })
+      addedFields.push(field)
+    }
+  }
+  if (conflicts.length > 0) return { ok: false, code: 'permanent_conflict', fields: conflicts }
+  return {
+    ok: true,
+    filter: filterNext,
+    ttl: { schema: 1, entries: entriesNext },
+    fields,
+    addedFields,
+    extendedFields,
+    changed: addedFields.length > 0 || extendedFields.length > 0,
+    expiresAt
+  }
+}
+
+export function ttlRenewTargetByDays (currentExpiresAt, nowMs, days) {
+  const cur = Number(currentExpiresAt)
+  const now = Number(nowMs)
+  const n = Number(days)
+  if (!Number.isFinite(cur) || !Number.isFinite(now) || !Number.isFinite(n) || n <= 0) return null
+  const base = Math.max(cur, now)
+  const out = Math.floor(base) + Math.round(n * DAY_MS)
+  return Number.isSafeInteger(out) ? out : null
+}
+
+export function ttlRenewTargetFromDate (currentExpiresAt, dateMs) {
+  const cur = Number(currentExpiresAt)
+  const at = Number(dateMs)
+  if (!Number.isFinite(cur) || !Number.isFinite(at) || at <= 0) return null
+  return Math.max(cur, Math.floor(at))
+}
+
+function ttlGroupKeySet (group) {
+  const out = new Set()
+  if (!group || typeof group !== 'object') return out
+  const entries = Array.isArray(group.entries) ? group.entries : []
+  for (const e of entries) {
+    if (!e || typeof e !== 'object') continue
+    if (typeof e.field === 'string' && typeof e.line === 'string') out.add(`${e.field}\u0000${ruleLineKey(e.line)}`)
+  }
+  if (out.size === 0 && typeof group.line === 'string' && Array.isArray(group.fields)) {
+    for (const field of group.fields) {
+      if (typeof field === 'string') out.add(`${field}\u0000${ruleLineKey(group.line)}`)
+    }
+  }
+  return out
+}
+
+export function ttlDropGroupEntries (entries, group) {
+  const want = ttlGroupKeySet(group)
+  const list = Array.isArray(entries) ? entries : []
+  const kept = []
+  for (const e of list) {
+    if (!e || typeof e !== 'object') continue
+    const key = `${e.field}\u0000${ruleLineKey(e.line)}`
+    if (want.has(key)) continue
+    kept.push({ ...e })
+  }
+  return { schema: 1, entries: kept }
+}
+
+export function ttlRenewEntriesForGroup (entries, group, nextExpiresAt) {
+  const want = ttlGroupKeySet(group)
+  const target = Number(nextExpiresAt)
+  const list = Array.isArray(entries) ? entries : []
+  let changed = false
+  const kept = []
+  for (const e of list) {
+    if (!e || typeof e !== 'object') continue
+    const key = `${e.field}\u0000${ruleLineKey(e.line)}`
+    if (want.has(key) && Number.isFinite(target) && target > Number(e.expiresAt)) {
+      kept.push({ ...e, expiresAt: Math.floor(target) })
+      changed = true
+    } else {
+      kept.push({ ...e })
+    }
+  }
+  return { ttl: { schema: 1, entries: kept }, changed }
+}
+
+export function ttlDeletePlan (input) {
+  const opts = input && typeof input === 'object' ? input : {}
+  const group = opts.group && typeof opts.group === 'object' ? opts.group : null
+  const line = group && typeof group.line === 'string' ? group.line.trim() : ''
+  const fields = group && Array.isArray(group.fields)
+    ? group.fields.filter((f, i, a) => typeof f === 'string' && f !== '' && a.indexOf(f) === i)
+    : []
+  if (!group || line === '' || fields.length === 0) return { ok: false, code: 'invalid_group' }
+  const srcFilter = opts.filter && typeof opts.filter === 'object' && !Array.isArray(opts.filter) ? opts.filter : {}
+  const filterNext = { ...srcFilter }
+  for (const field of fields) {
+    const rawValue = Reflect.get(filterNext, field)
+    const value = typeof rawValue === 'string' ? rawValue : ''
+    Reflect.set(filterNext, field, removeRuleLineFromValue(value, line))
+  }
+  return { ok: true, filter: filterNext, ttl: ttlDropGroupEntries(opts.entries, group), fields }
+}
+
 // ── F4：超大字段分页的阈值 ────────────────────────────────────────────────────
 // 「该不该分页」必须是可直测的纯函数：阈值与判据留在组件里只能靠 AST 存在性断言，
 // 把 `paged = false` 或阈值抬到 100 MiB 都照样全绿（实测过）。口径按**码元**（String.length），

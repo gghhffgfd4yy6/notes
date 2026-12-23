@@ -2895,6 +2895,9 @@ function createApp ({
         // （读路径仍能读合法文件），故这里传 re2Available 而不是让存储层猜。
         deps: { RuleEngine, compileUserRegex, re2Available: Boolean(RE2C) }
       }
+      // 测试可注入时钟（同 _batchNow）：TTL 到期判定/缓存强制重载都走 store 的 now 注入，
+      // 集成用例用确定性时钟推进到期，不依赖真实墙钟等待。
+      if (typeof this._filterNow === 'function') options.now = () => this._filterNow()
       if (rulesReuse.cache && typeof FilterStore.loadFilterRulesCached === 'function') {
         return FilterStore.loadFilterRulesCached({ ...options, cache: rulesReuse.cache })
       }
@@ -3029,7 +3032,15 @@ function createApp ({
       if (prepared.reused && rulesReuse.hash) {
         ctx.rules.hash = rulesReuse.hash
       } else {
-        const filterHash = Utils.filterHash(active.filter, active.keyword.zkt_gjc, RuleEngine.compileStateOf(ctx.rules.compiled))
+        // 临时屏蔽词（TTL）：hash 口径用「剔除全部 TTL 管理行」的 filterForHash，且编译维度也按它算——
+        // 否则到期剔除/物理清理会让 compileStateOf 从 multi:2 变 re，hash 变化触发全量重评与补推，
+        // 违背「临时屏蔽词到期只是少一条过滤、不重评 _f」的语义。无 TTL 时 filterForHash === filter，逐字不变。
+        const hashFilter = active.filterForHash && typeof active.filterForHash === 'object' ? active.filterForHash : active.filter
+        let hashCompiled = ctx.rules.compiled
+        if (hashFilter !== active.filter) {
+          try { hashCompiled = RuleEngine.compileRules(hashFilter) } catch (e) { hashCompiled = ctx.rules.compiled }
+        }
+        const filterHash = Utils.filterHash(hashFilter, active.keyword.zkt_gjc, RuleEngine.compileStateOf(hashCompiled))
         ctx.rules.hash = filterHash
         rulesReuse.hash = filterHash
       }
@@ -3043,7 +3054,10 @@ function createApp ({
         hash: ctx.rules.hash,
         // F4-1：把「本轮是否沿用了持久 LKG」一起写进快照——控制台 GET 只认这个运行侧事实，
         // 不得用控制台进程自己的 lastGood 冒充。
-        lastGoodUsed: active.lastGoodUsed
+        lastGoodUsed: active.lastGoodUsed,
+        // TTL 诊断（仅计数与最近到期时刻；不复制条目正文）
+        ttlStats: active.ttlStats,
+        nextExpiryAt: active.nextExpiryMs
       })) {
         console.warn('⚠️ 过滤规则生效快照写入失败（不影响本轮过滤/推送，下一轮会重试）')
         this._writeRunLog(`${this._localStamp()} WARN 过滤规则生效快照写入失败（不影响本轮过滤/推送）\n`)

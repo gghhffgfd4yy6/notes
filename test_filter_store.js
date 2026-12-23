@@ -20,6 +20,9 @@ const fs = require('node:fs')
 const os = require('node:os')
 const { spawnSync } = require('node:child_process')
 const path = require('node:path')
+const nodeCrypto = require('node:crypto')
+const sha256Text = (s) => nodeCrypto.createHash('sha256').update(s).digest('hex')
+const sha256File = (p) => nodeCrypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex')
 // S2：结构断言走 S0 工具层（AST 视图），不再把「源码文本里有没有这个片段」当断言。
 const { loadModel } = require('./test_support/source_model')
 
@@ -64,6 +67,18 @@ const {
   filterRulesPaths,
   validateFilterRules,
   mergeActiveFilter,
+  // TTL（临时屏蔽词）
+  FILTER_TTL_SCHEMA,
+  FILTER_TTL_MAX_ENTRIES,
+  FILTER_TTL_LINE_MAX_LEN,
+  FILTER_TTL_MIN_MS,
+  FILTER_TTL_MAX_MS,
+  emptyTtl,
+  validateTtl,
+  addTtlEntry,
+  applyTtl,
+  reconcileTtl,
+  mergeActiveFilterWithTtl,
   loadFilterRules,
   // O1：签名短路入口与它的进程内状态工厂（签名为 (dev,ino,size,mtimeNs,ctimeNs)）
   loadFilterRulesCached,
@@ -3964,6 +3979,516 @@ test('filterRulesPaths 固定文件名与备份名，备份 revision 防路径�
     assert.strictEqual(backup, path.join(base, 'filter-rules.bak.0.json'), `非法 revision ${String(bad)} 必须归 0`)
     assert.strictEqual(path.dirname(backup), base, '备份路径不得逃出 cacheDir')
   }
+})
+
+// ── 临时屏蔽词（TTL）：形状/写校验、过期剔除、缓存到期重载、LKG/applied 包装 ──
+const TTL_T0 = 1_800_000_000_000
+const ttlEntry = (line, expiresAt, field = 'pingbibiaoti', createdAt = TTL_T0 - 1000) => ({ field, line, createdAt, expiresAt })
+
+test('TTL：validateTtl 拒绝非法形状/字段/行/时间/重复/数量上限，且对写窗口/永久行冲突把关', () => {
+  const now = TTL_T0
+  const good = ttlEntry('临时词', now + 24 * 3600 * 1000)
+  assert.strictEqual(validateTtl({ schema: 1, entries: [good] }, { forWrite: false, now }).ok, true)
+  const badCodes = (raw, opts = {}) => {
+    const r = validateTtl(raw, { ...opts, now })
+    assert.strictEqual(r.ok, false, `应拒绝：${JSON.stringify(raw)}`)
+    return r.errors.map((e) => e.code)
+  }
+  assert.ok(badCodes(null).includes('invalid_ttl'))
+  assert.ok(badCodes([]).includes('invalid_ttl'))
+  assert.ok(badCodes({ schema: 2, entries: [] }).includes('invalid_ttl_schema'))
+  assert.ok(badCodes({ schema: 1, entries: [], extra: 1 }).includes('unknown_ttl_key'))
+  assert.ok(badCodes({ schema: 1, entries: 'x' }).includes('invalid_ttl_entries'))
+  assert.ok(badCodes({ schema: 1, entries: [good, { ...good, extra: 1 }] }).includes('unknown_ttl_entry_key'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, field: 'nope' }] }).includes('invalid_ttl_field'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, line: 123 }] }).includes('invalid_ttl_line'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, line: '   ' }] }).includes('ttl_line_empty'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, line: 'a\nb' }] }).includes('ttl_line_multiline'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, line: 'a<br>b' }] }).includes('ttl_line_multiline'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, line: 'a\u0001b' }] }).includes('ttl_line_control_char'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, line: 'x'.repeat(FILTER_TTL_LINE_MAX_LEN + 1) }] }).includes('ttl_line_too_long'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, createdAt: 'x' }] }).includes('invalid_ttl_created_at'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, expiresAt: 0 }] }).includes('invalid_ttl_expires_at'))
+  assert.ok(badCodes({ schema: 1, entries: [{ ...good, expiresAt: good.createdAt }] }).includes('ttl_invalid_window'))
+  assert.ok(badCodes({ schema: 1, entries: [good, { ...good, line: ' 临时词 ' }] }).includes('duplicate_ttl_entry'))
+  // 条数上限（每条唯一行）
+  const many = Array.from({ length: FILTER_TTL_MAX_ENTRIES + 1 }, (_, i) => ttlEntry(`词${i}`, now + 2 * 3600 * 1000))
+  assert.ok(badCodes({ schema: 1, entries: many }).includes('too_many_ttl_entries'))
+  // 写窗口：新条目必须 1h..365d；读路径（forWrite:false）不查
+  const soon = ttlEntry('太短', now + FILTER_TTL_MIN_MS - 1)
+  const far = ttlEntry('太长', now + FILTER_TTL_MAX_MS + 1)
+  assert.ok(badCodes({ schema: 1, entries: [soon] }, { forWrite: true }).includes('ttl_expires_too_soon'))
+  assert.ok(badCodes({ schema: 1, entries: [far] }, { forWrite: true }).includes('ttl_expires_too_far'))
+  assert.strictEqual(validateTtl({ schema: 1, entries: [{ ...soon, expiresAt: now - 1 }] }, { forWrite: false, now }).ok, true,
+    '读路径允许已过期条目（由 applyTtl/reconcile 清理）')
+  // 与旧记录完全一致 ⇒ 豁免写窗口（原样回传快过期/已过期条目）
+  const prevTtl = { schema: 1, entries: [{ ...soon, expiresAt: now + 1000 }] }
+  assert.strictEqual(validateTtl({ schema: 1, entries: [{ ...soon, expiresAt: now + 1000 }] }, {
+    forWrite: true, now, previousTtl: prevTtl, previousFilter: { pingbibiaoti: '太短' }
+  }).ok, true, '完全一致的旧条目豁免窗口/永久冲突（否则编辑其他字段回传就保存不了）')
+  // 同词已是永久行（previousFilter 有、previousTtl 无）⇒ 拒绝加为临时
+  const permErr = badCodes({ schema: 1, entries: [good] }, {
+    forWrite: true, previousFilter: { pingbibiaoti: '临时词' }, previousTtl: emptyTtl()
+  })
+  assert.ok(permErr.includes('ttl_line_already_permanent'))
+  assert.strictEqual(FILTER_TTL_SCHEMA, 1)
+})
+
+test('TTL：addTtlEntry 只延长 expiresAt（max），不重复加记录，非法输入返回错误不抛', () => {
+  const now = TTL_T0
+  const exp1 = now + 2 * 3600 * 1000
+  const exp2 = now + 5 * 3600 * 1000
+  const first = addTtlEntry(emptyTtl(), ttlEntry('  延长词 ', exp1), { now })
+  assert.strictEqual(first.ok, true)
+  assert.strictEqual(first.added, true)
+  assert.strictEqual(first.extended, false)
+  assert.strictEqual(first.ttl.entries.length, 1)
+  assert.strictEqual(first.ttl.entries[0].line, '延长词', '行文本按 trim 规范化存储')
+  const unchanged = addTtlEntry(first.ttl, ttlEntry('延长词', exp1 - 1000), { now })
+  assert.strictEqual(unchanged.ok, true)
+  assert.strictEqual(unchanged.extended, false)
+  assert.strictEqual(unchanged.ttl.entries.length, 1)
+  assert.strictEqual(unchanged.ttl.entries[0].expiresAt, exp1, '更短/相等不缩短现有到期时间')
+  const extended = addTtlEntry(first.ttl, { ...ttlEntry('延长词', exp2), createdAt: now }, { now })
+  assert.strictEqual(extended.ok, true)
+  assert.strictEqual(extended.extended, true)
+  assert.strictEqual(extended.ttl.entries[0].expiresAt, exp2)
+  assert.strictEqual(extended.ttl.entries[0].createdAt, TTL_T0 - 1000, '续期保留原 createdAt')
+  const rejected = addTtlEntry(emptyTtl(), ttlEntry('太短', now + 10), { now })
+  assert.strictEqual(rejected.ok, false)
+  assert.ok(rejected.errors.some((e) => e.code === 'ttl_expires_too_soon'))
+  assert.strictEqual(addTtlEntry(emptyTtl(), null, { now }).ok, false)
+})
+
+test('TTL：validateFilterRules 在编译前剔除过期行；显式/省略 ttl、reconcile、永久冲突与旧行为不变', () => {
+  const now = TTL_T0
+  const futureA = now + 2 * 3600 * 1000
+  const futureB = now + 5 * 3600 * 1000
+  // 1) 旧文件无 ttl：逐字不变，返回空 ttl
+  const plain = validateFilterRules({ schema: 1, revision: 0, filter: { pingbibiaoti: '普通词' } }, deps, { now })
+  assert.strictEqual(plain.ok, true)
+  assert.strictEqual(plain.value.pingbibiaoti, '普通词')
+  assert.deepStrictEqual(plain.ttl, emptyTtl())
+  // 2) 过期行即使正则非法也必须在 compile 之前被剔除（否则会被判 invalid_value_regex/corrupt）
+  const expiryInput = {
+    schema: 1,
+    filter: { pingbibiaoti: '过期(\n保留词', pingbineirong: 'x' },
+    ttl: { schema: 1, entries: [ttlEntry('过期(', now - 1), ttlEntry('保留词', futureA)] }
+  }
+  const expiredResult = validateFilterRules(expiryInput, deps, { now, trustedTtl: true })
+  assert.strictEqual(expiredResult.ok, true, JSON.stringify(expiredResult.errors))
+  assert.strictEqual(expiredResult.value.pingbibiaoti, '保留词', '过期行已在 validate/compile 前剔除')
+  assert.deepStrictEqual(expiredResult.ttl.entries.map((e) => e.line), ['保留词'], '过期记录被 reconcile 丢弃')
+  // 同一输入在过期前必须走编译并因非法正则被拒绝（证明剔除确实发生在编译前，而不是根本没校验）
+  const activeBad = validateFilterRules({
+    schema: 1,
+    filter: { pingbibiaoti: '未过期(' },
+    ttl: { schema: 1, entries: [ttlEntry('未过期(', futureA)] }
+  }, deps, { now })
+  assert.strictEqual(activeBad.ok, false)
+  assert.ok(activeBad.errors.some((e) => e.code === 'invalid_value_regex'))
+  // 3) 写路径：新条目窗口/永久冲突
+  const input = {
+    schema: 1,
+    filter: { pingbibiaoti: '永久K\n临时A\n临时B' },
+    ttl: { schema: 1, entries: [ttlEntry('临时A', futureA), ttlEntry('临时B', futureB)] }
+  }
+  const saved = validateFilterRules(input, deps, { now })
+  assert.strictEqual(saved.ok, true, JSON.stringify(saved.errors))
+  assert.deepStrictEqual(saved.ttl.entries.map((e) => e.line), ['临时A', '临时B'])
+  assert.strictEqual(saved.value.pingbibiaoti, '永久K\n临时A\n临时B')
+  const conflict = validateFilterRules({
+    schema: 1,
+    filter: { pingbibiaoti: '永久K' },
+    ttl: { schema: 1, entries: [ttlEntry('永久K', futureA)] }
+  }, deps, { now, previousFilter: { pingbibiaoti: '永久K' }, previousTtl: emptyTtl() })
+  assert.strictEqual(conflict.ok, false)
+  assert.ok(conflict.errors.some((e) => e.code === 'ttl_line_already_permanent'))
+  // 3b) 显式 ttl 的新条目必须同时写进提交的 filter 对应字段；历史同 key 条目缺行仍按 reconcile 静默丢弃
+  const missingLine = validateFilterRules({
+    schema: 1,
+    filter: { pingbibiaoti: '永久K' },
+    ttl: { schema: 1, entries: [ttlEntry('新临时', futureA)] }
+  }, deps, { now, previousFilter: { pingbibiaoti: '永久K' }, previousTtl: emptyTtl() })
+  assert.strictEqual(missingLine.ok, false, '新 ttl 条目缺行不得静默 200')
+  const missingErr = missingLine.errors.find((e) => e.code === 'ttl_line_missing')
+  assert.ok(missingErr, JSON.stringify(missingLine.errors))
+  assert.strictEqual(missingErr.field, 'ttl')
+  const historicalMissing = validateFilterRules({
+    schema: 1,
+    filter: { pingbibiaoti: '永久K' },
+    ttl: { schema: 1, entries: [ttlEntry('旧临时', futureA)] }
+  }, deps, {
+    now,
+    previousTtl: { schema: 1, entries: [ttlEntry('旧临时', futureA)] },
+    previousFilter: { pingbibiaoti: '永久K\n旧临时' }
+  })
+  assert.strictEqual(historicalMissing.ok, true, JSON.stringify(historicalMissing.errors))
+  assert.strictEqual(historicalMissing.value.pingbibiaoti, '永久K')
+  assert.deepStrictEqual(historicalMissing.ttl.entries, [], '历史条目缺行按 reconcile 静默丢弃')
+  // 3c) 显式 ttl 省略上一代已过期记录、但 filter 仍带旧行 ⇒ 强制剔除，不得复活成永久
+  const resurrect = validateFilterRules({
+    schema: 1,
+    filter: { pingbibiaoti: '永久K\n临时A' },
+    ttl: { schema: 1, entries: [] }
+  }, deps, {
+    now: futureA + 1,
+    previousTtl: { schema: 1, entries: [ttlEntry('临时A', futureA)] },
+    previousFilter: { pingbibiaoti: '永久K\n临时A' }
+  })
+  assert.strictEqual(resurrect.ok, true, JSON.stringify(resurrect.errors))
+  assert.strictEqual(resurrect.value.pingbibiaoti, '永久K', '已过期未清理的行不得被显式 ttl 保存复活成永久')
+  assert.deepStrictEqual(resurrect.ttl.entries, [])
+  // 同一上一代过期记录若本次以未来 expiresAt 续期，则保留该行
+  const renewedExpired = validateFilterRules({
+    schema: 1,
+    filter: { pingbibiaoti: '永久K\n临时A' },
+    ttl: { schema: 1, entries: [{ ...ttlEntry('临时A', futureB), createdAt: futureA + 1 }] }
+  }, deps, {
+    now: futureA + 1,
+    previousTtl: { schema: 1, entries: [ttlEntry('临时A', futureA)] },
+    previousFilter: { pingbibiaoti: '永久K\n临时A' }
+  })
+  assert.strictEqual(renewedExpired.ok, true, JSON.stringify(renewedExpired.errors))
+  assert.strictEqual(renewedExpired.value.pingbibiaoti, '永久K\n临时A', '未来 expiresAt 续期必须保留行')
+  assert.deepStrictEqual(renewedExpired.ttl.entries.map((e) => e.line), ['临时A'])
+  // 4) 省略 ttl：继承旧记录并在当前时间 reconcile（A 到期被剔除，孤儿记录丢弃）
+  const inherited = validateFilterRules({ schema: 1, filter: { pingbibiaoti: '永久K\n临时A\n临时B' } }, deps, {
+    now: futureA + 1,
+    inheritedTtl: { schema: 1, entries: [ttlEntry('临时A', futureA), ttlEntry('临时B', futureB), ttlEntry('幽灵词', futureB)] }
+  })
+  assert.strictEqual(inherited.ok, true, JSON.stringify(inherited.errors))
+  assert.strictEqual(inherited.value.pingbibiaoti, '永久K\n临时B', '到期行剔除')
+  assert.deepStrictEqual(inherited.ttl.entries.map((e) => e.line), ['临时B'], '孤儿记录丢弃')
+  // 5) 显式 ttl 原子替换：没列进新 ttl 的旧临时行成为永久行（不再受旧记录管理）
+  const replaced = validateFilterRules(input, deps, {
+    now,
+    previousTtl: { schema: 1, entries: [ttlEntry('临时A', futureA), ttlEntry('临时B', futureB)] },
+    previousFilter: { pingbibiaoti: '永久K\n临时A\n临时B' }
+  })
+  assert.strictEqual(replaced.ok, true, JSON.stringify(replaced.errors))
+  assert.deepStrictEqual(replaced.ttl.entries.map((e) => e.line), ['临时A', '临时B'])
+  const replacedNoA = validateFilterRules({
+    schema: 1,
+    filter: input.filter,
+    ttl: { schema: 1, entries: [ttlEntry('临时B', futureB)] }
+  }, deps, { now, previousTtl: { schema: 1, entries: [ttlEntry('临时A', futureA), ttlEntry('临时B', futureB)] } })
+  assert.strictEqual(replacedNoA.ok, true, JSON.stringify(replacedNoA.errors))
+  assert.strictEqual(replacedNoA.value.pingbibiaoti, '永久K\n临时A\n临时B')
+  assert.deepStrictEqual(replacedNoA.ttl.entries.map((e) => e.line), ['临时B'])
+  // 省略/显式 ttl 的冲突判定：上一代 filter 里是临时行的，才能继续做临时行
+  const inheritedTtlFromPrev = validateFilterRules({ schema: 1, filter: { pingbibiaoti: '临时B' } }, deps, {
+    now,
+    inheritedTtl: { schema: 1, entries: [ttlEntry('临时B', futureB)] },
+    previousFilter: { pingbibiaoti: '临时B' },
+    previousTtl: { schema: 1, entries: [ttlEntry('临时B', futureB)] }
+  })
+  assert.strictEqual(inheritedTtlFromPrev.ok, true, JSON.stringify(inheritedTtlFromPrev.errors))
+  // 6) 纯 TTL 合并口径：effective 剔除过期行、hash 口径剔除全部 TTL 管理行
+  const merged = mergeActiveFilterWithTtl({
+    defaults: {},
+    keyword: {},
+    override: { pingbibiaoti: '永久K\n临时A\n临时B' },
+    ttl: { schema: 1, entries: [ttlEntry('临时A', now - 1), ttlEntry('临时B', futureA)] },
+    now
+  })
+  assert.strictEqual(merged.filter.pingbibiaoti, '永久K\n临时B')
+  assert.strictEqual(merged.filterForHash.pingbibiaoti, '永久K')
+  assert.strictEqual(merged.nextExpiryMs, futureA)
+  assert.deepStrictEqual(merged.ttlStats, { entries: 2, active: 1, expired: 1 })
+  assert.strictEqual(merged.ttl.entries.length, 2, 'active.ttl 保留文件里的全部记录（含过期）供读面/sweep')
+  const rec = reconcileTtl({ schema: 1, entries: [ttlEntry('在', futureA), ttlEntry('不在', futureA)] }, { pingbibiaoti: '在' })
+  assert.deepStrictEqual(rec.entries.map((e) => e.line), ['在'])
+  const applied = applyTtl({ pingbibiaoti: '在\n去' }, { schema: 1, entries: [ttlEntry('去', now - 1)] }, now)
+  assert.strictEqual(applied.filter.pingbibiaoti, '在')
+  assert.strictEqual(applied.filterForHash.pingbibiaoti, '在')
+})
+
+test('TTL 纳入整份字节预算：filter 未超但加 ttl 后超 acceptMaxBytes ⇒ too_large', () => {
+  const now = TTL_T0
+  const lineLen = FILTER_TTL_LINE_MAX_LEN - 6
+  const lines = Array.from({ length: 40 }, (_, i) => '\ud800'.repeat(lineLen) + String(i).padStart(4, '0'))
+  const filter = { pingbibiaoti: lines.join('\n') }
+  assert.ok(filter.pingbibiaoti.length <= writeCharsOf('pingbibiaoti'), `夹具字段长度 ${filter.pingbibiaoti.length} 必须在写预算内`)
+  const ttl = { schema: 1, entries: lines.map((line) => ttlEntry(line, now + 24 * 3600 * 1000, 'pingbibiaoti', now)) }
+  const filterOnly = validateFilterRules({ schema: 1, filter }, deps, { now })
+  assert.strictEqual(filterOnly.ok, true, `不带 ttl 时同一 filter 必须仍能保存：${JSON.stringify(filterOnly.errors)}`)
+  const withTtl = validateFilterRules({ schema: 1, filter, ttl }, deps, { now })
+  assert.strictEqual(withTtl.ok, false, 'ttl 条目必须计入 gate5 整份字节预算')
+  const err = withTtl.errors.find((e) => e.code === 'too_large')
+  assert.ok(err, JSON.stringify(withTtl.errors))
+  assert.strictEqual(err.limit, SAVE_ACCEPT_MAX_BYTES)
+  assert.ok(err.actual > err.limit)
+})
+
+test('TTL：删行保留 <br>/CRLF 分隔符；新增 TTL 行不改变 filterForHash 文本', () => {
+  const now = TTL_T0
+  const future = now + 2 * 3600 * 1000
+  const expired = now - 1
+  const br = applyTtl({ pingbibiaoti: '永久1<br>临时A<br>永久2' }, { schema: 1, entries: [ttlEntry('临时A', expired)] }, now)
+  assert.strictEqual(br.filter.pingbibiaoti, '永久1<br>永久2', '<br> 分隔符不得被归一成 \\n')
+  assert.strictEqual(br.filterForHash.pingbibiaoti, '永久1<br>永久2')
+  const crlf = applyTtl({ pingbibiaoti: '永久1\r\n临时A\r\n永久2' }, { schema: 1, entries: [ttlEntry('临时A', expired)] }, now)
+  assert.strictEqual(crlf.filter.pingbibiaoti, '永久1\r\n永久2', 'CRLF 分隔符不得被归一成 \\n')
+  assert.strictEqual(crlf.filterForHash.pingbibiaoti, '永久1\r\n永久2')
+  const brBefore = applyTtl({ pingbibiaoti: '永久1<br>永久2' }, emptyTtl(), now)
+  const brAfter = applyTtl({ pingbibiaoti: '永久1<br>永久2<br>临时B' }, { schema: 1, entries: [ttlEntry('临时B', future)] }, now)
+  assert.strictEqual(brAfter.filterForHash.pingbibiaoti, brBefore.filterForHash.pingbibiaoti, '新增 TTL 行不得改变 hash 口径文本（<br>）')
+  const crlfBefore = applyTtl({ pingbibiaoti: '永久1\r\n永久2' }, emptyTtl(), now)
+  const crlfAfter = applyTtl({ pingbibiaoti: '永久1\r\n永久2\r\n临时B' }, { schema: 1, entries: [ttlEntry('临时B', future)] }, now)
+  assert.strictEqual(crlfAfter.filterForHash.pingbibiaoti, crlfBefore.filterForHash.pingbibiaoti, '新增 TTL 行不得改变 hash 口径文本（CRLF）')
+})
+
+test('TTL：loadFilterRules 产出 effective/nextExpiryMs；过期行不参与深校验；LKG/applied 包装与 GET 形状', () => {
+  const dir = makeDir()
+  const paths = filterRulesPaths(dir)
+  const t0 = TTL_T0
+  const filter = { pingbibiaoti: '过期(\n永久词' }
+  const ttl = { schema: 1, entries: [ttlEntry('过期(', t0), ttlEntry('永久词', t0 + 10 * 86400000)] }
+  const rawOnDisk = JSON.stringify({ schema: 1, revision: 3, filter, ttl })
+  fs.writeFileSync(paths.file, rawOnDisk, { mode: 0o600 })
+  // 预置旧备份/审计哨兵：纯读路径不得改写它们（物理清理只允许 console 写）
+  const bakSentinel = JSON.stringify({ schema: 1, revision: 2, filter: { pingbibiaoti: '旧备份' } }) + '\n'
+  fs.writeFileSync(paths.backupFor(2), bakSentinel, { mode: 0o600 })
+  const auditSentinel = JSON.stringify({ action: 'save', revision: 2 }) + '\n'
+  fs.writeFileSync(paths.audit, auditSentinel, { mode: 0o600 })
+  const dirBefore = fs.readdirSync(dir).sort()
+  const loaded = loadFilterRules({ cacheDir: dir, defaults: {}, keyword: {}, deps, now: t0, persistLastGood: false })
+  // 读路径不得写盘：覆盖文件字节/revision/ttl 键、既有备份/审计内容、目录（备份/审计/LKG）均不变
+  assert.strictEqual(sha256File(paths.file), sha256Text(rawOnDisk), 'loadFilterRules 读路径不得改写 filter-rules.json')
+  assert.strictEqual(sha256File(paths.backupFor(2)), sha256Text(bakSentinel), 'loadFilterRules 读路径不得改写既有备份')
+  assert.strictEqual(sha256File(paths.audit), sha256Text(auditSentinel), 'loadFilterRules 读路径不得改写既有审计')
+  assert.deepStrictEqual(fs.readdirSync(dir).sort(), dirBefore, '读路径不得新增备份/审计/LKG 文件')
+  const mergedOnly = mergeActiveFilterWithTtl({ defaults: {}, keyword: {}, override: filter, ttl, now: t0 })
+  assert.strictEqual(mergedOnly.filter.pingbibiaoti, '永久词')
+  assert.strictEqual(sha256File(paths.file), sha256Text(rawOnDisk), 'mergeActiveFilterWithTtl 不得写盘')
+  assert.strictEqual(sha256File(paths.backupFor(2)), sha256Text(bakSentinel), 'mergeActiveFilterWithTtl 不得改写既有备份')
+  assert.strictEqual(sha256File(paths.audit), sha256Text(auditSentinel), 'mergeActiveFilterWithTtl 不得改写既有审计')
+  assert.deepStrictEqual(fs.readdirSync(dir).sort(), dirBefore)
+  assert.strictEqual(loaded.source, 'override')
+  assert.strictEqual(loaded.degraded, false, '过期行必须在深校验/编译前剔除（否则非法正则会让整份判 corrupt）')
+  assert.strictEqual(loaded.filter.pingbibiaoti, '永久词', 'effective 供匹配：过期行已剔除')
+  assert.strictEqual(loaded.filterForHash.pingbibiaoti, '', 'hash 口径剔除全部 TTL 管理行')
+  assert.strictEqual(loaded.nextExpiryMs, t0 + 10 * 86400000)
+  assert.deepStrictEqual(loaded.ttlStats, { entries: 2, active: 1, expired: 1 })
+  assert.strictEqual(loaded.ttl.entries.length, 2, 'active.ttl 保留全部记录（sweep 需要看到过期记录）')
+  const payload = buildFilterGetPayload({
+    loaded,
+    appliedRead: { status: 'missing' },
+    auditChain: { ok: true, entries: 0, brokenAt: null },
+    serverNow: t0 + 123
+  })
+  assert.strictEqual(payload.ttl.serverNow, t0 + 123)
+  assert.strictEqual(payload.ttl.entries.length, 2)
+  assert.deepStrictEqual(payload.ttl.entries[0], ttlEntry('过期(', t0), 'GET 暴露原始条目字段')
+  // LKG：带 ttl 的 hash 校验 + 到期后从 LKG 恢复时立即失效
+  const lkg = filterRulesPaths(makeDir()).lastgood
+  assert.strictEqual(writeLastGoodFile(lkg, filter, 3, ttl), true)
+  const readBack = readLastGood(lkg)
+  assert.ok(readBack)
+  assert.deepStrictEqual(readBack.ttl.entries.map((e) => e.line), ['过期(', '永久词'])
+  // LKG 篡改 ttl 但保留原 hash ⇒ 必须判损坏并走降级（不得把被改的 ttl 当合法 LKG）
+  const tamperDir = makeDir()
+  const tamperPaths = filterRulesPaths(tamperDir)
+  assert.strictEqual(writeLastGoodFile(tamperPaths.lastgood, filter, 3, ttl), true)
+  const tampered = JSON.parse(fs.readFileSync(tamperPaths.lastgood, 'utf8'))
+  tampered.ttl.entries[0].expiresAt += 1000
+  fs.writeFileSync(tamperPaths.lastgood, JSON.stringify(tampered), { mode: 0o600 })
+  assert.strictEqual(readLastGood(tamperPaths.lastgood), null, '篡改 LKG ttl 但保留 hash 必须判损坏')
+  fs.writeFileSync(tamperPaths.file, '{broken-json', { mode: 0o600 })
+  const tamperRecovered = loadFilterRules({ cacheDir: tamperDir, defaults: {}, keyword: {}, deps, now: t0, persistLastGood: false })
+  assert.strictEqual(tamperRecovered.source, 'corrupt')
+  assert.strictEqual(tamperRecovered.lastGoodUsed, false, '被篡改 ttl 的 LKG 不得作为降级兜底')
+  assert.strictEqual(tamperRecovered.filter.pingbibiaoti, '', '被篡改 ttl 的 LKG 不得生效')
+  const corruptDir = makeDir()
+  const corruptPaths = filterRulesPaths(corruptDir)
+  assert.strictEqual(writeLastGoodFile(corruptPaths.lastgood, filter, 3, ttl), true)
+  fs.writeFileSync(corruptPaths.file, '{broken-json', { mode: 0o600 })
+  const recovered = loadFilterRules({ cacheDir: corruptDir, defaults: {}, keyword: {}, deps, now: t0 + 86400000, persistLastGood: false })
+  assert.strictEqual(recovered.source, 'corrupt')
+  assert.strictEqual(recovered.lastGoodUsed, true, '持久 LKG 带 ttl 必须能读回')
+  assert.strictEqual(recovered.filter.pingbibiaoti, '永久词', 'LKG 里的过期行按当前时间失效（过期词不能被保存/恢复复活成永久）')
+  // applied 包装：ttlStats/nextExpiryAt 读写 + 内容一致跳过重写
+  const appliedDir = makeDir()
+  const appliedPaths = filterRulesPaths(appliedDir)
+  const snapFilter = {}
+  for (const f of FILTER_RULE_FIELDS) snapFilter[f] = f === 'pingbibiaoti' ? '永久词' : ''
+  assert.strictEqual(writeAppliedSnapshot({
+    cacheDir: appliedDir,
+    filter: snapFilter,
+    keyword: { zkt_gjc: '' },
+    revision: 4,
+    source: 'override',
+    hash: 'h1',
+    lastGoodUsed: false,
+    ttlStats: { entries: 2, active: 1, expired: 1 },
+    nextExpiryAt: t0 + 60 * 1000
+  }), true)
+  const snap = readAppliedSnapshot(appliedDir)
+  assert.strictEqual(snap.status, 'ok', JSON.stringify(snap))
+  assert.deepStrictEqual(snap.snapshot.ttlStats, { entries: 2, active: 1, expired: 1 })
+  assert.strictEqual(snap.snapshot.nextExpiryAt, t0 + 60 * 1000)
+  const beforeText = fs.readFileSync(appliedPaths.applied, 'utf8')
+  assert.strictEqual(writeAppliedSnapshot({
+    cacheDir: appliedDir,
+    filter: snapFilter,
+    keyword: { zkt_gjc: '' },
+    revision: 4,
+    source: 'override',
+    hash: 'h1',
+    lastGoodUsed: false,
+    ttlStats: { entries: 2, active: 1, expired: 1 },
+    nextExpiryAt: t0 + 60 * 1000
+  }), true)
+  assert.strictEqual(fs.readFileSync(appliedPaths.applied, 'utf8'), beforeText, '内容一致必须跳过重写（appliedAt 不变）')
+  assert.strictEqual(writeAppliedSnapshot({
+    cacheDir: appliedDir,
+    filter: snapFilter,
+    keyword: { zkt_gjc: '' },
+    revision: 4,
+    source: 'override',
+    hash: 'h1',
+    lastGoodUsed: false,
+    ttlStats: { entries: 2, active: 0, expired: 2 },
+    nextExpiryAt: 0
+  }), true)
+  const snap2 = readAppliedSnapshot(appliedDir)
+  assert.strictEqual(snap2.status, 'ok')
+  assert.deepStrictEqual(snap2.snapshot.ttlStats, { entries: 2, active: 0, expired: 2 }, '统计变化必须触发重写')
+  assert.strictEqual(snap2.snapshot.nextExpiryAt, undefined)
+})
+
+test('TTL：loadFilterRulesCached 到 nextExpiryMs 时即使文件签名不变也强制重载（到期即失效）', () => {
+  const dir = makeDir()
+  const paths = filterRulesPaths(dir)
+  const t0 = TTL_T0
+  const expiresAt = t0 + 1000
+  fs.writeFileSync(paths.file, JSON.stringify({
+    schema: 1,
+    revision: 1,
+    filter: { pingbibiaoti: '临时C\n永久C' },
+    ttl: { schema: 1, entries: [ttlEntry('临时C', expiresAt)] }
+  }), { mode: 0o600 })
+  const cache = createRulesReuseCache()
+  const optBase = { cacheDir: dir, defaults: {}, keyword: {}, deps, persistLastGood: false, cache }
+  const opt = (now) => ({ ...optBase, now })
+  const first = loadFilterRulesCached(opt(t0))
+  assert.strictEqual(first.reused, false)
+  assert.strictEqual(first.active.filter.pingbibiaoti, '临时C\n永久C')
+  assert.strictEqual(first.active.nextExpiryMs, expiresAt)
+  const before = loadFilterRulesCached(opt(expiresAt - 1))
+  assert.strictEqual(before.reused, true, '未到期必须复用缓存')
+  assert.strictEqual(before.active, first.active)
+  const after = loadFilterRulesCached(opt(expiresAt))
+  assert.strictEqual(after.reused, false, 'now >= nextExpiryMs 必须强制重载')
+  assert.strictEqual(after.active.filter.pingbibiaoti, '永久C', '到期行在重载时剔除')
+  assert.strictEqual(after.active.filterForHash.pingbibiaoti, '永久C', 'hash 口径不因到期改变')
+  assert.strictEqual(cache.counters.expiredReloads, 1)
+  assert.strictEqual(cache.counters.reloaded, 2)
+  assert.strictEqual(after.active.ttlStats.expired, 1)
+  const again = loadFilterRulesCached(opt(expiresAt + 500))
+  assert.strictEqual(again.reused, true, '到期处理后 nextExpiryMs=0，恢复签名复用')
+  assert.strictEqual(again.active, after.active)
+})
+
+test('TTL：磁盘覆盖文件 ttl 结构非法（field/缺键/entries 非数组）判 corrupt；LKG ttl 形状非法 readLastGood 返回 null', () => {
+  const t0 = TTL_T0
+  const badTtls = [
+    { label: 'field 不在 11 字段内', ttl: { schema: 1, entries: [{ field: 'nope', line: 'x', createdAt: t0, expiresAt: t0 + 3600000 }] } },
+    { label: '条目缺 expiresAt', ttl: { schema: 1, entries: [{ field: 'pingbibiaoti', line: 'x', createdAt: t0 }] } },
+    { label: 'entries 非数组', ttl: { schema: 1, entries: 'x' } }
+  ]
+  for (const item of badTtls) {
+    const dir = makeDir()
+    const paths = filterRulesPaths(dir)
+    fs.writeFileSync(paths.file, JSON.stringify({
+      schema: 1,
+      revision: 2,
+      filter: { pingbibiaoti: '覆盖词' },
+      ttl: item.ttl
+    }), { mode: 0o600 })
+    const loaded = loadFilterRules({
+      cacheDir: dir, defaults: { pingbibiaoti: '默认词' }, keyword: {}, deps, now: t0, persistLastGood: false
+    })
+    assert.strictEqual(loaded.source, 'corrupt', `${item.label}：必须判 corrupt`)
+    assert.strictEqual(loaded.degraded, true, `${item.label}：必须 degraded`)
+    assert.strictEqual(loaded.lastGoodUsed, false, `${item.label}：无 LKG 时不得冒充沿用`)
+    assert.strictEqual(loaded.filter.pingbibiaoti, '默认词', `${item.label}：损坏必须回落代码默认`)
+    assert.ok(loaded.error && /ttl/.test(loaded.error.message), `${item.label}：错误必须点明 ttl：${JSON.stringify(loaded.error)}`)
+  }
+  // LKG 里的 ttl 形状非法 ⇒ readLastGood 必须返回 null（不得把坏 ttl 当合法兜底）
+  const lkgDir = makeDir()
+  const lkgPaths = filterRulesPaths(lkgDir)
+  const goodTtl = { schema: 1, entries: [ttlEntry('临时L', t0 + 3600000)] }
+  assert.strictEqual(writeLastGoodFile(lkgPaths.lastgood, { pingbibiaoti: '临时L' }, 3, goodTtl), true)
+  const baseLkg = JSON.parse(fs.readFileSync(lkgPaths.lastgood, 'utf8'))
+  const badLkgTtls = [
+    { schema: 1, entries: 'x' },
+    { schema: 1, entries: [{ field: 'nope', line: 'x', createdAt: t0, expiresAt: t0 + 1000 }] },
+    { schema: 1, entries: [{ field: 'pingbibiaoti', line: 'x' }] }
+  ]
+  for (const badTtl of badLkgTtls) {
+    fs.writeFileSync(lkgPaths.lastgood, JSON.stringify({ ...baseLkg, ttl: badTtl }), { mode: 0o600 })
+    assert.strictEqual(readLastGood(lkgPaths.lastgood), null, `LKG ttl 形状非法必须判损坏：${JSON.stringify(badTtl)}`)
+  }
+  fs.writeFileSync(lkgPaths.lastgood, JSON.stringify(baseLkg), { mode: 0o600 })
+  assert.ok(readLastGood(lkgPaths.lastgood), '对照：原样合法的 LKG 必须仍可读')
+})
+
+test('TTL：readAppliedSnapshot 拒绝非法 ttlStats/nextExpiryAt；trustedTtl 接受未来超 365d 条目（窗口只在写路径生效）', () => {
+  const t0 = TTL_T0
+  const dir = makeDir()
+  const appliedFile = filterRulesPaths(dir).applied
+  const snapFilter = {}
+  for (const f of FILTER_RULE_FIELDS) snapFilter[f] = ''
+  const baseSnap = {
+    schema: 1,
+    revision: 1,
+    source: 'override',
+    hash: 'h1',
+    appliedAt: '2026-12-23T00:00:00.000Z',
+    lastGoodUsed: false,
+    filter: snapFilter,
+    keyword: { zkt_gjc: '' }
+  }
+  const writeSnap = (extra) => fs.writeFileSync(appliedFile, JSON.stringify({ ...baseSnap, ...extra }), { mode: 0o600 })
+  const invalidCases = [
+    ['entries≠active+expired', { ttlStats: { entries: 3, active: 1, expired: 1 } }],
+    ['active 为负', { ttlStats: { entries: 2, active: -1, expired: 3 } }],
+    ['expired 为负', { ttlStats: { entries: 1, active: 2, expired: -1 } }],
+    ['entries 为 0', { ttlStats: { entries: 0, active: 0, expired: 0 } }],
+    ['ttlStats 非对象', { ttlStats: 'x' }],
+    ['nextExpiryAt 为 0', { nextExpiryAt: 0 }],
+    ['nextExpiryAt 为负', { nextExpiryAt: -5 }],
+    ['nextExpiryAt 非整数', { nextExpiryAt: 1.5 }],
+    ['nextExpiryAt 为字符串', { nextExpiryAt: '100' }]
+  ]
+  for (const [label, extra] of invalidCases) {
+    writeSnap(extra)
+    const got = readAppliedSnapshot(dir)
+    assert.strictEqual(got.status, 'invalid', `${label}：必须判 invalid，实际 ${JSON.stringify(got)}`)
+    assert.strictEqual(got.error.code, 'invalid_schema')
+  }
+  writeSnap({ ttlStats: { entries: 2, active: 1, expired: 1 }, nextExpiryAt: t0 })
+  const okSnap = readAppliedSnapshot(dir)
+  assert.strictEqual(okSnap.status, 'ok', JSON.stringify(okSnap))
+  assert.deepStrictEqual(okSnap.snapshot.ttlStats, { entries: 2, active: 1, expired: 1 })
+  assert.strictEqual(okSnap.snapshot.nextExpiryAt, t0)
+
+  // trustedTtl（备份/导入/恢复路径）：未来但超过 365d 写窗口的条目必须被接受
+  const farExpires = t0 + 400 * 86400000
+  const farInput = {
+    schema: 1,
+    filter: { pingbibiaoti: '临时远' },
+    ttl: { schema: 1, entries: [ttlEntry('临时远', farExpires, 'pingbibiaoti', t0)] }
+  }
+  const trusted = validateFilterRules(farInput, deps, { now: t0, trustedTtl: true })
+  assert.strictEqual(trusted.ok, true, `trustedTtl 必须跳过 365d 写窗口：${JSON.stringify(trusted.errors)}`)
+  assert.deepStrictEqual(trusted.ttl.entries.map((e) => e.expiresAt), [farExpires])
+  // 对照：同一份输入走普通写路径必须被窗口拒绝（证明窗口确实只在写路径生效）
+  const writePath = validateFilterRules(farInput, deps, { now: t0 })
+  assert.strictEqual(writePath.ok, false)
+  assert.ok(writePath.errors.some((e) => e.code === 'ttl_expires_too_far' && e.field === 'ttl'), JSON.stringify(writePath.errors))
 })
 
 // C5-023 自测接缝：harness 的「异步用例必须判红」只能在子进程里证明（本进程里注入一条失败用例会

@@ -32,7 +32,7 @@ const SPECIAL_SEGMENTS = {
 }
 // 拆段边界固定（与 mutation.yml 真实矩阵一致），终点随文件增长自动跟随。
 // 值为边界数组：N 个边界 ⇒ N+1 段（单边界即两段拆法）。
-const SPLIT_BOUNDARY_RANGES = { 'xbk_sendNotify_slim.js': [750], 'qinglong/xbk_push.js': [316], 'scripts/console.js': [650, 1334, 1984, 2634, 3284, 3709, 4404, 4834, 5234, 5834, 6110, 6390] }
+const SPLIT_BOUNDARY_RANGES = { 'xbk_sendNotify_slim.js': [750], 'qinglong/xbk_push.js': [316], 'scripts/console.js': [531, 1070, 1621, 2160, 2702, 3242, 3783, 4323, 4863, 5372, 5913, 6374] }
 
 // 构造包含所有生产文件的 yml，行段可按文件覆盖
 function buildYml (overrides = {}) {
@@ -566,6 +566,100 @@ function run (ymlText) {
       .map(r => r.name === 'console-part6' ? { ...r, end: part7End } : r)
     assert.ok(auditSplit(merged).some(e => e.includes('console-part6') && e.includes('单片预算')),
       `单片超预算必须被推导抓到，实际 ${JSON.stringify(auditSplit(merged))}`)
+    // 显式对账：SPLIT_BOUNDARY_RANGES 必须等于真实 mutation.yml 的拆段边界（只改一侧必须红）
+    assert.deepStrictEqual(ranges.slice(0, -1).map(r => r.end), SPLIT_BOUNDARY_RANGES['scripts/console.js'],
+      'SPLIT_BOUNDARY_RANGES 必须等于真实 mutation.yml 的 console 拆段边界（边界改错/夹具漂移即红）')
+    // 变异体计数审计（阶段 A 返工 r2）：旧 7005 行等宽切点（539/1078/1617/2156/3234/4312/5390/5929）
+    // 会落在 AST 节点/块内部（如 1617-1618 跨行 BinaryExpression），Stryker 静默漏选。边界改对齐后
+    // 用真实 instrumenter 复算：Σparts + 不可避免的超长顶层函数体（createConsole 的 BlockStatement，
+    // 任何 ≤700 行拆法都跨段）必须恰等于 full，且丢失集合只能是这些函数体，不得有任何其它节点。
+    {
+      const { pathToFileURL } = require('url')
+      const acorn = require('acorn')
+      const srcText = fs.readFileSync(path.join(ROOT, 'scripts', 'console.js'), 'utf8')
+      const ast = acorn.parse(srcText, { ecmaVersion: 'latest', locations: true, sourceType: 'script' })
+      const allowedLost = new Set()
+      const allowedLostNames = []
+      for (const node of ast.body) {
+        if (node.type !== 'FunctionDeclaration' || !node.body || !node.body.loc) continue
+        if (node.body.loc.end.line - node.body.loc.start.line + 1 > MAX_PART_LINES) {
+          const loc = node.body.loc
+          // Instrumenter 的 location 行号是 0-based，acorn 是 1-based
+          allowedLost.add(`${loc.start.line - 1}:${loc.start.column}-${loc.end.line - 1}:${loc.end.column}`)
+          allowedLostNames.push(node.id ? node.id.name : '<anonymous>')
+        }
+      }
+      assert.ok(allowedLost.size >= 1, '必须识别出超长顶层函数体（如 createConsole）作为不可分段变异体')
+      assert.deepStrictEqual(allowedLostNames, ['createConsole'],
+        `不可分段顶层函数体必须恰好是 createConsole（新增第二个超长顶层函数必须显式更新拆段/审计），实际 ${JSON.stringify(allowedLostNames)}`)
+      const { Instrumenter } = await import(pathToFileURL(path.join(ROOT, 'node_modules', '@stryker-mutator', 'instrumenter', 'dist', 'src', 'index.js')).href)
+      const logger = { debug () {}, info () {}, warn () {}, error () {}, isDebugEnabled () { return false } }
+      const instrumenter = new Instrumenter(logger)
+      const getMutants = async (startLine, endLine) => (await instrumenter.instrument([{
+        name: 'scripts/console.js',
+        mutate: [{ start: { line: startLine - 1, column: 0 }, end: { line: endLine - 1, column: Number.MAX_SAFE_INTEGER } }],
+        content: srcText
+      }], { excludedMutations: [], ignorers: [] })).mutants
+      const locKey = (loc) => `${loc.start.line}:${loc.start.column}-${loc.end.line}:${loc.end.column}`
+      const full = await getMutants(1, lines)
+      const seen = new Set()
+      const partCounts = []
+      let sum = 0
+      for (const r of ranges) {
+        const ms = await getMutants(r.start, r.end)
+        partCounts.push(ms.length)
+        sum += ms.length
+        for (const m of ms) seen.add(locKey(m.location))
+      }
+      const lost = full.filter(m => !seen.has(locKey(m.location)))
+      for (const m of lost) {
+        assert.ok(m.mutatorName === 'BlockStatement' && allowedLost.has(locKey(m.location)),
+          `console 拆段丢了非预期变异体（边界切在 AST 节点/块内）：${m.mutatorName} @ ${m.location.start.line}-${m.location.end.line}`)
+      }
+      assert.strictEqual(lost.length, allowedLost.size,
+        `不可分段函数体变异体应恰好全部被识别，实际丢失 ${lost.length} vs 允许 ${allowedLost.size}`)
+      assert.strictEqual(sum + lost.length, full.length,
+        `console 拆段变异体总数 + 不可分段函数体必须等于整文件：parts ${partCounts.join('+')} + ${lost.length} vs full ${full.length}`)
+      assert.ok(full.length > 0, '整文件变异体计数必须 > 0')
+      console.log(`✅ console 拆段变异体无跨边界丢失：${partCounts.join('+')}+不可分段函数体${lost.length}=${full.length}`)
+      // 反例（证明审计不是恒真）：把某个切点移进普通顶层函数体内部——行段仍连续、每片仍 ≤700 行，
+      // 但该函数的 BlockStatement 被切成两半 ⇒ 必须丢它的 BlockStatement 变异体，且不在 allowedLost 里。
+      let cutTarget = null
+      for (const node of ast.body) {
+        if (node.type !== 'FunctionDeclaration' || !node.id || !node.body || !node.body.loc) continue
+        if (node.id.name === 'createConsole') continue
+        const bodyStart = node.body.loc.start.line
+        const bodyEnd = node.body.loc.end.line
+        if (bodyEnd - bodyStart < 2) continue
+        const cutLine = bodyStart + 1
+        const host = ranges.find((r) => cutLine > r.start && cutLine <= r.end)
+        if (!host) continue
+        cutTarget = { node, cutLine, host }
+        break
+      }
+      assert.ok(cutTarget, '必须能找到一个可切进函数体内部的顶层函数作为反例靶子')
+      const cutRanges = []
+      for (const r of ranges) {
+        if (r !== cutTarget.host) { cutRanges.push(r); continue }
+        cutRanges.push({ name: `${r.name}-cut-a`, start: r.start, end: cutTarget.cutLine - 1 })
+        cutRanges.push({ name: `${r.name}-cut-b`, start: cutTarget.cutLine, end: r.end })
+      }
+      assert.deepStrictEqual(auditSplit(cutRanges), [],
+        '反例切法本身必须仍满足行段连续/单片预算（只破坏 AST 边界，不是靠行段审计先拦）')
+      const cutSeen = new Set()
+      for (const r of cutRanges) {
+        const ms = await getMutants(r.start, r.end)
+        for (const m of ms) cutSeen.add(locKey(m.location))
+      }
+      const cutLost = full.filter(m => !cutSeen.has(locKey(m.location)))
+      const targetBody = cutTarget.node.body.loc
+      const targetKey = `${targetBody.start.line - 1}:${targetBody.start.column}-${targetBody.end.line - 1}:${targetBody.end.column}`
+      assert.ok(cutLost.some((m) => m.mutatorName === 'BlockStatement' && locKey(m.location) === targetKey),
+        `切点落进 ${cutTarget.node.id.name} 函数体内部必须丢掉它的 BlockStatement 变异体（@${targetKey}）`)
+      assert.ok(cutLost.some((m) => !allowedLost.has(locKey(m.location))),
+        '反例必须产生 allowedLost 之外的丢失变异体（审计据此判红）')
+      console.log(`✅ console 拆段反例：切进 ${cutTarget.node.id.name} 函数体（第 ${cutTarget.cutLine} 行）丢失 ${cutLost.length - lost.length} 个非预期变异体（含其 BlockStatement）`)
+    }
   }
 
   // ===== 真实矩阵的 qinglong 拆段必须合规（g2 r1：边界 329/330 切在 refreshConnections 函数体内会丢 AST 变异体）=====

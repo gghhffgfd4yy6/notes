@@ -456,6 +456,7 @@ function reset () {
     xbk.App._pendingWork = []
     xbk.App._forceFullFetch = false
     xbk.App._conditionalGuard = { rounds: 0, lastFullAt: Date.now() }
+    xbk.App._filterNow = null
   }
   warmupCalls = { dns: 0, tls: 0 }
   failCount = 0
@@ -2106,6 +2107,106 @@ console.log('========================================\n');
     ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"f1"',
       `规则稳定后必须恢复条件请求：${JSON.stringify(gotCalls[0].opts.headers)}`)
     ok(s3.reused === true, `规则稳定后的 304 轮应正常早退：${JSON.stringify(s3)}`)
+  })
+
+  await test('TTL 到期：filterHash 不变、_f 不清、不补推、仍带条件头 304 早退', async () => {
+    reset()
+    const rulesFile = path.join(CACHE_DIR, 'filter-rules.json')
+    const lkgFile = path.join(CACHE_DIR, 'filter-rules.lastgood.json')
+    try { fs.unlinkSync(rulesFile) } catch (e) { /* 忽略 */ }
+    const suffix = 't_ttl_expiry'
+    try {
+      setPushUrl(suffix)
+      gotHeaders = { etag: '"ttl1"' }
+      gotConditional304 = true
+      fakeData = [makeItem({ id: 641, title: '临时甲条' }), makeItem({ id: 642, title: '普通乙条' })]
+      const now = Date.now()
+      const expiresAt = now + 60 * 60 * 1000
+      // 确定性时钟：TTL 到期判定/缓存强制重载走 store 的 now 注入，不靠墙钟等待（慢机/CI 不 flake）。
+      let fakeNow = now
+      xbk.App._filterNow = () => fakeNow
+      fs.mkdirSync(CACHE_DIR, { recursive: true })
+      fs.writeFileSync(rulesFile, JSON.stringify({
+        schema: 1,
+        revision: 7,
+        filter: { pingbibiaoti: '甲条' },
+        ttl: { schema: 1, entries: [{ field: 'pingbibiaoti', line: '甲条', createdAt: now, expiresAt }] }
+      }), { mode: 0o600 })
+      const s1 = await xbk.run()
+      ok(s1.pushed === 1 && s1.filtered === 1,
+        `第 1 轮：临时规则生效，拦下「甲条」推「乙条」，实际 ${JSON.stringify(s1)}`)
+      const hashPath = path.join(CACHE_DIR, 'filter.hash')
+      const h1 = fs.readFileSync(hashPath, 'utf8')
+      ok(readCacheFile(suffix).some(m => m && m._f === true), '前置：被临时规则拦下的条目写 _f')
+      const lkgBefore = fs.readFileSync(lkgFile, 'utf8')
+      const lkgMtimeBefore = fs.statSync(lkgFile).mtimeMs
+      const lkgParsed = JSON.parse(lkgBefore)
+      ok(lkgParsed.ttl && Array.isArray(lkgParsed.ttl.entries) && lkgParsed.ttl.entries.length === 1 &&
+        lkgParsed.ttl.entries[0].field === 'pingbibiaoti' && lkgParsed.ttl.entries[0].line === '甲条' &&
+        lkgParsed.ttl.entries[0].expiresAt === expiresAt,
+      `第 1 轮写出的 filter-rules.lastgood.json 必须含 ttl 条目：${JSON.stringify(lkgParsed.ttl)}`)
+      const appliedPath = path.join(CACHE_DIR, 'filter-rules.applied.json')
+      const applied1 = JSON.parse(fs.readFileSync(appliedPath, 'utf8'))
+      ok(applied1.ttlStats && applied1.ttlStats.entries === 1 && applied1.ttlStats.active === 1 && applied1.ttlStats.expired === 0,
+        `第 1 轮 applied 快照 ttlStats 必须是未到期态（expired=0）：${JSON.stringify(applied1.ttlStats)}`)
+      ok(applied1.nextExpiryAt === expiresAt,
+        `第 1 轮 applied 快照 nextExpiryAt 必须等于临时条目到期时刻：${JSON.stringify(applied1.nextExpiryAt)}`)
+      const notifyBefore = notifyCalls
+      gotCalls = []
+      // 确定性推进到到期点（不 sleep）
+      fakeNow = expiresAt
+      const s2 = await xbk.run()
+      // 正证据：到期必须真的触发了 store 到期强制重载，effective 规则里已无该临时行。
+      // 若 _filterNow 注入未接线或 nextExpiryMs 重载失效，下面两条会红（304 早退本身无法区分）。
+      const applied2 = JSON.parse(fs.readFileSync(appliedPath, 'utf8'))
+      ok(applied2.ttlStats && applied2.ttlStats.entries === 1 && applied2.ttlStats.active === 0 && applied2.ttlStats.expired === 1,
+        `到期轮 applied 快照 ttlStats 必须是 {entries:1,active:0,expired:1}：${JSON.stringify(applied2.ttlStats)}`)
+      ok(applied2.nextExpiryAt === undefined,
+        `到期轮 applied 快照不得再带 nextExpiryAt：${JSON.stringify(applied2.nextExpiryAt)}`)
+      ok(s2.pushed === 0 && pushCalls.length === 1, `到期不得补推：pushed=${s2.pushed} 累计推送=${pushCalls.length}`)
+      ok(fs.readFileSync(hashPath, 'utf8') === h1, 'TTL 到期/清理不得改变 filter.hash')
+      ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"ttl1"',
+        `到期不得触发强制全量：${JSON.stringify(gotCalls[0].opts.headers)}`)
+      ok(s2.reused === true, `到期只是少一条过滤，304 早退必须保持：${JSON.stringify(s2)}`)
+      ok(readCacheFile(suffix).some(m => m && m.id === 641 && m._f === true), '到期不得清 _f')
+      ok(fs.readFileSync(lkgFile, 'utf8') === lkgBefore, '到期轮不得改写 LKG 内容')
+      ok(fs.statSync(lkgFile).mtimeMs === lkgMtimeBefore, '到期轮不得改写 LKG（mtime 不变，不产生写放大）')
+      ok(notifyCalls === notifyBefore, `到期轮不得新增告警/推送通知：${notifyBefore} → ${notifyCalls}`)
+      // 下一轮上游给 200 全量：旧被拦条目不重评不补推；新条目按已放宽的 effective 规则正常推送
+      // 其中 id 644「新甲条」命中已过期行「甲条」——到期规则若没真失效，它会被误拦（证明新条目按新有效规则过滤）。
+      gotConditional304 = false
+      gotCalls = []
+      pushCalls = []
+      fakeData = [makeItem({ id: 641, title: '临时甲条' }), makeItem({ id: 643, title: '新丁条' }), makeItem({ id: 644, title: '新甲条' })]
+      const s3 = await xbk.run()
+      ok(s3.pushed === 2 && pushCalls.length === 2 &&
+        pushCalls.some((c) => String(c.text).includes('新丁条')) &&
+        pushCalls.some((c) => String(c.text).includes('新甲条')),
+      `到期后新条目（含命中已过期行「甲条」的新甲条）必须按新有效规则推送：${JSON.stringify(s3)} / ${pushCalls.map(c => c.text).join(' | ')}`)
+      ok(!pushCalls.some((c) => String(c.text).includes('临时甲条')), '到期后不得补推原 _f 条目')
+      ok(readCacheFile(suffix).some(m => m && m.id === 641 && m._f === true), '_f 必须保留（未重评）')
+      ok(!readCacheFile(suffix).some(m => m && m.id === 644 && m._f === true), '命中已过期行的新条目不得再被标 _f')
+      // 模拟 console sweep 物理清理磁盘（filter 行 + ttl 记录已删、revision 递增）后再跑：hash/_f/304 语义不变
+      fs.writeFileSync(rulesFile, JSON.stringify({
+        schema: 1,
+        revision: 8,
+        filter: { pingbibiaoti: '' }
+      }), { mode: 0o600 })
+      gotConditional304 = true
+      gotCalls = []
+      pushCalls = []
+      fakeNow = expiresAt + 1000
+      const s4 = await xbk.run()
+      ok(s4.reused === true, `物理清理后仍应 304 早退：${JSON.stringify(s4)}`)
+      ok(fs.readFileSync(hashPath, 'utf8') === h1, '物理清理不得改变 filter.hash')
+      ok((gotCalls[0].opts.headers || {})['If-None-Match'] === '"ttl1"',
+        `物理清理不得触发强制全量：${JSON.stringify(gotCalls[0].opts.headers)}`)
+      ok(readCacheFile(suffix).some(m => m && m.id === 641 && m._f === true), '物理清理不得清 _f')
+      ok(pushCalls.length === 0, '物理清理后不得补推')
+    } finally {
+      xbk.App._filterNow = null
+      try { fs.unlinkSync(rulesFile) } catch (e) { /* 忽略 */ }
+    }
   })
 
   await test('S3 预演轮（抛错 / 缓存读失败 / 意外 304）不新增待办、不改「下一轮强制全量」', async () => {
