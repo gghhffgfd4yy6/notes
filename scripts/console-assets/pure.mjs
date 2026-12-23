@@ -429,7 +429,7 @@ export function ttlAddPlan (input) {
       }
     } else {
       if (hasLine) { conflicts.push(field); continue }
-      filterNext[field] = addRuleLineToValue(value, line)
+      Reflect.set(filterNext, field, addRuleLineToValue(value, line))
       entriesNext.push({ field, line, createdAt: nowMs, expiresAt })
       addedFields.push(field)
     }
