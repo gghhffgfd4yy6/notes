@@ -3655,12 +3655,12 @@ check('v3.562 攒批出口走 renderItem：computed 显示每斤价（标题下�
   ]
   const res = Batch.renderBatch(items, { now: T0900, baseUrl: BASE })
   const html = res.chunks[0].html
-  const span = '<br><span style="color:#e4393c;font-size:14px;font-weight:600">≈37.84元/斤</span>'
+  const span = `<br><span style="${Digest.STYLE.perJin}">≈37.84元/斤</span>`
   const at = html.indexOf(span)
   assert.ok(at > 0, `攒批必须显示每斤价：${html}`)
   assert.ok(html.indexOf('</a>') + 4 === at, '每斤价必须紧跟在标题链接之后')
   assert.ok(html.indexOf('礼盒装') > at, '每斤价必须在正文之前')
-  assert.strictEqual((html.match(/#e4393c/g) || []).length, 1, 'skip 条目不得显示每斤价')
+  assert.strictEqual((html.split(Digest.STYLE.perJin).length - 1), 1, 'skip 条目不得显示每斤价')
   // 与汇总共用同一份渲染：同一批条目经两个入口的 HTML 逐字一致。
   const normalized = items.map((raw) => Digest.normalizeItem(raw, BASE)).filter(Boolean)
   const digestHtml = Digest.packChunks(Digest.sortItems(Digest.dedupeItems(normalized)), {

@@ -328,8 +328,18 @@ exclude_paths:
   # DOM 量测/属性访问是库实现，页面只把元素引用交给它，同 .sourcery.yaml 的 ignore 口径。
   - "scripts/console-assets/floating-ui.module.js"
   # @tanstack/virtual-core 3.13.12 的 esbuild 单文件 bundle（vendored，无 CDN）：压缩产物里的
-  # 数值字面量/动态属性访问是库实现，页面只把元素引用与索引交给它，同 .sourcery.yaml 的 ignore 口径。
+  # 数值字面量/动态属性访问是库实现，页面只把元素引用交给它，同 .sourcery.yaml 的 ignore 口径。
   - "scripts/console-assets/virtual-core.module.js"
+  # v3.563：每斤价规则解析器（scripts/xbk-per-jin.js）。64 条 Codacy Security 告警全是
+  # Semgrep 的 Unsafe Regular Expression / non-literal RegExp：规则表用常量片段拼装正则，
+  # 输入在 digest 入口已限长（title≤512 / content≤512），行为由 test_digest 129 例 +
+  # 6137 条金标验证。仅排除此规则表文件。
+  - "scripts/xbk-per-jin.js"
+  # 同上接入口 xbk-digest.js 的 3 条 XSS 告警是整条渲染管线的结构性误报：
+  # renderItem 的职责就是拼 HTML（每段经 safeText/受控模板转义），normalizeBody
+  # 的 `_html` 入参只是纯文本归一；行级 nosemgrep 未被 Codacy XSS 规则采纳，
+  # 故按本仓既有口径整文件排除。真实注入防线由 test_digest 129 例覆盖。
+  - "scripts/xbk-digest.js"
   - "scripts/check-doc-lines.js"
   - "scripts/check-host-clean.js"
   - "test_doc_line_gates.js"

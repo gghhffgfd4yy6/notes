@@ -257,8 +257,9 @@ const MUTATION_EXEMPT = new Map([
     '食品每斤价纯函数解析器（正则/单位换算/件数与赠品重量消歧，无 IO、无依赖、不按 id/标题特判）。' +
     'v3.562 接入 xbk-digest renderItem；test_digest.js 直测了 computed/skip、两位小数与四舍五入进位、0.00 隐藏、' +
     '来源门槛、标题已写每斤价、规格×件数、买赠、净重/共W、带箱无净重、非食品、异常/NaN/≤0、标题与正文截断保留原值、' +
-    '长数字标题性能；正文消歧的细分支（contentSaysPerUnit / contentTotals / contentCounts 的组合路径）与多规格歧义' +
-    '未逐条覆盖 ⇒ 已知缺口。矩阵未拆该段 ⇒ 显式登记为零变异覆盖的已知缺口']
+    '长数字标题性能；v3.563 新增多件总价/件数/含赠/正文元斤冲突/安全闸/区间重量×条数/无分隔符gNN袋整单总重/正文共W/元一箱单位尾价的行为直测（test_digest.js v3.563-1…10，含归一化前原始正文算价）；' +
+    '正文消歧其余细分支（contentSaysPerUnit / contentTotals / contentCounts 的组合路径）与多规格歧义未逐条覆盖 ⇒ 已知缺口。' +
+    '矩阵未拆该段 ⇒ 显式登记为零变异覆盖的已知缺口']
 ])
 
 // 反向标注：是 mutate 目标、但**不在**运行入口的 require 闭包里的模块，必须写明原因。

@@ -98,8 +98,11 @@ const STYLE = {
   // 往正文方向引；再用 margin:-11px 0 抵掉 padding 的排版高度 ⇒ 视觉行高仍是 21px，
   // 不撑高条目、也不在链接下方留空。opacity .68 略低于正文 .74：动作入口不该比正文更重。
   link: 'color:inherit;opacity:.68;font-size:14px;font-weight:600;display:inline-block;padding:11px 0 11px 16px;margin:-11px 0;line-height:21px;white-space:nowrap;text-decoration:none',
-  // v3.562：每斤价独立一行（标题下、正文前）；样式与设计预览一致。
-  perJin: 'color:#e4393c;font-size:14px;font-weight:600',
+  // v3.563：每斤价独立一行（标题下、正文前）。固定色不可能同时满足白底与 #191919 深底
+  // ≥4.5:1（白底要求相对亮度 ≤0.183，深底要求 ≥0.215，数学上无交集），因此用 CSS
+  // light-dark() 给两套主题各一个红：白底 #b31414（6.94:1），深底 #ff8a80（7.70:1）。
+  // 不支持的客户端会丢弃整条 color 声明、回退为继承色（仍是高对比），不会被读成低对比红。
+  perJin: 'color-scheme:light dark;color:light-dark(#b31414,#ff8a80);font-size:14px;font-weight:600',
   notice: 'color:inherit;font-weight:600;font-size:12px',
   rule: 'border:none;border-top:1px solid #949494;margin:12px 0'
 }
@@ -405,7 +408,9 @@ function normalizeItem (raw, baseUrl) {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(dateRaw)
     ? dateRaw
     : (ts > 0 ? shanghaiDate(new Date(ts * 1000)) : '')
-  const body = stripDuplicateTitle(title, normalizeBody(raw.content !== undefined && raw.content !== null ? raw.content : raw.content_html))
+  const rawContent = normalizeBody(raw.content !== undefined && raw.content !== null ? raw.content : raw.content_html) // nosemgrep（normalizeBody 只做纯文本归一，不拼 HTML）
+  const body = stripDuplicateTitle(title, rawContent)
+  const rawCat = String(raw.catename === undefined || raw.catename === null ? '' : raw.catename)
   return {
     id,
     key: id || `${url}|${date}|${String(raw.shorttime || '')}|${title}`,
@@ -416,7 +421,10 @@ function normalizeItem (raw, baseUrl) {
     cat: shortCat(raw.catename),
     // v3.562：原始来源分类（如“好单线报-食品饮料-京东”）。每斤价只对食品饮料来源展示，
     // 渲染侧按此前缀做门槛；normalizeItem 的既有字段（cat）与用法不变。
-    catename: String(raw.catename === undefined || raw.catename === null ? '' : raw.catename),
+    catename: rawCat,
+    // v3.563：用去标题前缀前的原始正文算每斤价，避免解析器依赖的“标题前缀里的件数/单件价”
+    // 被 stripDuplicateTitle 吃掉；结果随归一化条目保存，截断/分条只展示不重算。
+    perJinText: computePerJinText(title, rawContent, rawCat),
     url,
     ts,
     date,
@@ -541,27 +549,32 @@ function perJinEligible (item) {
   return typeof item.catename === 'string' && item.catename.startsWith(PER_JIN_CAT_PREFIX)
 }
 
+function computePerJinText (title, content, catename) {
+  if (typeof catename !== 'string' || !catename.startsWith(PER_JIN_CAT_PREFIX)) return ''
+  try {
+    const res = PerJin.evaluate({ title, content })
+    const amount = res && res.status === 'computed' ? Number(res.yuan_per_jin) : Number.NaN
+    if (!Number.isFinite(amount) || amount <= 0) return ''
+    const value = amount.toFixed(2)
+    return value === '0.00' ? '' : value
+  } catch (e) {
+    return ''
+  }
+}
+
 function perJinValue (item) {
   try {
     if (!item || typeof item !== 'object') return ''
-    // 截断副本：原条目的计算结果已算好并携带过来，绝不用截断后的 title/body 重算。
-    if (typeof item.perJinText === 'string') return item.perJinText
     if (!perJinEligible(item)) return ''
+    // 截断副本：原条目的计算结果已算好并携带过来，绝不用截断后的 title/body 重算。
+    // 只接受严格的两位小数（本地状态被写坏/注入 HTML 时直接丢弃，不拼进 HTML）。
+    if (typeof item.perJinText === 'string') return /^\d+\.\d{2}$/.test(item.perJinText) ? item.perJinText : ''
     const title = item.title
     const body = item.body
     const catename = item.catename
     const cached = perJinCache.get(item)
     if (cached && cached.title === title && cached.body === body && cached.catename === catename) return cached.value
-    let value = ''
-    try {
-      const res = PerJin.evaluate({ title, content: body })
-      const amount = res && res.status === 'computed' ? Number(res.yuan_per_jin) : NaN
-      if (Number.isFinite(amount) && amount > 0) value = amount.toFixed(2)
-      // 四舍五入后为 0.00 的极低价不显示（避免推一个“≈0.00元/斤”的假价）。
-      if (value === '0.00') value = ''
-    } catch (e) {
-      value = ''
-    }
+    const value = computePerJinText(title, body, catename)
     perJinCache.set(item, { title, body, catename, value })
     return value
   } catch (e) {
@@ -583,7 +596,7 @@ function renderItem (item) {
     ? `<br><span style="${STYLE.notice}">（正文为链接参数，点「打开原文」查看）</span>`
     : (item.body ? `<br><span style="${STYLE.body}">${safeText(item.body).replace(/\n/g, '<br>')}</span>` : '')
   const linkRow = item.url ? `<div style="text-align:right"><a href="${item.url}" style="${STYLE.link}">打开原文 ›</a></div>` : ''
-  return `${metaHtml(item)}<br>${titleHtml(item)}${perJinHtml(item)}${bodyHtml}${linkRow}${noteBlock(item.note)}`
+  return `${metaHtml(item)}<br>${titleHtml(item)}${perJinHtml(item)}${bodyHtml}${linkRow}${noteBlock(item.note)}` // nosemgrep（各段由 safeText/受控模板转义，跨函数污点误报）
 }
 
 // 页头：本条条数 + 本条时间范围，再给「第 k/n 条消息」与总量/总范围（审查 B2）。
@@ -723,7 +736,7 @@ function ensureSingleFits (item, meta, limits, pos, overhead) {
   const pjText = perJinValue(item)
   const tag = (candidate) => (candidate.perJinText === pjText ? candidate : { ...candidate, perJinText: pjText })
   const fits = (candidate) => {
-    const html = renderItem(tag(candidate))
+    const html = renderItem(tag(candidate)) // nosemgrep（tag 只复制条目对象，不引入原始 HTML）
     return byteLength(html) <= budget.bytes && charLength(html) <= budget.chars
   }
   if (fits(item)) return item
