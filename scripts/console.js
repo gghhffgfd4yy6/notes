@@ -4625,7 +4625,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       return null
     }
     if (Date.now() - savedAt > FILTER_DRAFT_MAX_AGE_MS) return null
-    // 草稿可选 ttl：结构不合法视为草稿不可用（与 filter 同口径）；按草稿 filter reconcile 丢弃悬空记录。
+    // 草稿可选 ttl：结构不合法视为草稿不可用（与 filter 同口径）；按「当前生效覆盖规则 + 草稿 dirty patch」合并后的草稿规则 reconcile 丢弃悬空记录。
     let draftTtl = null
     if (saved.ttl !== undefined) {
       const ttlCheck = FilterStore.validateTtl(saved.ttl, { forWrite: false })
@@ -4656,7 +4656,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       }
       const normalized = normalizeFilterDraft(body.filter)
       if (!normalized.ok) { sendFilterValidation(res, normalized.errors); return }
-      // 草稿可选 ttl（形状校验；按草稿 filter reconcile，不检查写入窗口/永久冲突——草稿不生效）。
+      // 草稿可选 ttl（形状校验；按「当前生效覆盖规则 + 草稿 dirty patch」合并后的草稿规则 reconcile，不检查写入窗口/永久冲突——草稿不生效）。
       let draftTtl = null
       if (Object.prototype.hasOwnProperty.call(body, 'ttl') && body.ttl !== undefined) {
         const ttlCheck = FilterStore.validateTtl(body.ttl, { forWrite: false })

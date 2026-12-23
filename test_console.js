@@ -5546,7 +5546,7 @@ async function reworkRegressionTests () {
     } finally { server.close() }
   })
 
-  await aok('过滤规则草稿 TTL: 带 ttl 落草稿并按草稿 filter reconcile；非法 ttl 拒绝；省略清掉旧草稿 ttl', async () => {
+  await aok('过滤规则草稿 TTL: 带 ttl 落草稿并按合并后的草稿规则 reconcile；非法 ttl 拒绝；省略清掉旧草稿 ttl', async () => {
     const dir = mkTmp('xbk-console-filter-ttl-draft-')
     const { server, port } = await filterServer(dir)
     const paths = filterPaths(dir)
@@ -6937,7 +6937,9 @@ async function reworkRegressionTests () {
       assert.strictEqual(exprLabel(propVal(obj, 'successText')), 'successText')
     }
     const ttlModeIfs = findAll(submitSave, (n) => n.type === 'IfStatement' && exprLabel(n.test) === 'ttlMode')
-    const ttlModeFailureIfs = ttlModeIfs.filter((n) => n.start > corruptDialog.start && n.start > wideDialog.start)
+    const submitTry = findFirst(submitSave, (n) => n.type === 'TryStatement')
+    const inSubmitFinally = (node) => submitTry && submitTry.finalizer && node.start >= submitTry.finalizer.start && node.end <= submitTry.finalizer.end
+    const ttlModeFailureIfs = ttlModeIfs.filter((n) => n.start > corruptDialog.start && n.start > wideDialog.start && !inSubmitFinally(n))
     assert.strictEqual(ttlModeFailureIfs.length, 1, '失败路径的 ttlMode 分支只能有一次（在 corrupt/copyWide 之后）')
     const showFailureCall = callSites(submitSave, 'showFailure')[0]
     assert.ok(showFailureCall, 'submitSave 必须走 showFailure')
@@ -7031,6 +7033,47 @@ async function reworkRegressionTests () {
     assert.ok(findAll(panel, (n) => n.type === 'MemberExpression' && memberPath(n) === 'dialog.deleteCount').length >= 1, '删除确认文案必须显示 dialog.deleteCount（本次删除数）')
     assert.strictEqual(findAll(panel, (n) => n.type === 'MemberExpression' && memberPath(n) === 'dialog.entries.length').length, 0, '不得再显示删除后剩余的 dialog.entries.length')
     assert.ok(findAll(panel, (n) => n.type === 'MemberExpression' && memberPath(n) === 'group.entries.length').length >= 1, '缺失 deleteCount 时 fallback 也必须取 group.entries.length')
+    // 二次确认弹窗的忙碌判据必须同时认 save 与 ttl：submitSave(ttlMode:true) 置 busy='ttl'，
+    // 只看 save 会让 TTL 确认期间按钮不禁用、文案不变，双击并发两笔同 baseRevision POST（第二笔 409 假冲突）。
+    const pageEls = elementsInFunction(pages, 'FilterRulesPanel')
+    const busyBranchLabels = (expr) => logicalBranches(expr, '||').map(exprLabel)
+    for (const [title, isCopy] of [['覆盖已损坏的规则文件？', false], ['含 .* 全命中字段', true]]) {
+      const dlg = pageEls.find((el) => el.name === 'ConfirmDialog' && markup.attrText(el, 'title') === title)
+      assert.ok(dlg, `必须保留「${title}」二次确认弹窗`)
+      const busyLabels = busyBranchLabels(markup.attrExpr(dlg, 'busy'))
+      assert.ok(busyLabels.includes('busy === "save"') && busyLabels.includes('busy === "ttl"'),
+        `「${title}」弹窗的 busy 必须同时包含 save 与 ttl：${busyLabels.join(' | ')}`)
+      const labelExpr = markup.attrExpr(dlg, 'confirmLabel')
+      assert.strictEqual(labelExpr && labelExpr.type, 'ConditionalExpression', `「${title}」confirmLabel 必须是条件表达式`)
+      const labelBusy = busyBranchLabels(labelExpr.test)
+      assert.ok(labelBusy.includes('busy === "save"') && labelBusy.includes('busy === "ttl"'),
+        `「${title}」confirmLabel 的忙碌判据必须同时包含 save 与 ttl：${labelBusy.join(' | ')}`)
+      if (isCopy) {
+        assert.strictEqual(findAll(labelExpr, (n) => n.type === 'MemberExpression' && memberPath(n) === 'dialog.copy').length, 2,
+          'copyWide 弹窗必须保留复制/保存两套文案（busy 改动不得去掉 dialog.copy 分支）')
+      }
+    }
+    // TTL 确认重提交单飞：两处弹窗的 onConfirm 都走 submitSave；submitSave 必须在 setBusy 之前
+    // 用 ttlOpRef.current 同步挡住双击，并在 finally 释放（否则第二笔同 baseRevision POST 并发）。
+    const saveFnNode = fnOf(panel, 'submitSave')
+    const ttlSingleFlight = findAll(saveFnNode, (n) => n.type === 'IfStatement' && exprLabel(n.test) === 'ttlMode' &&
+      findAll(n.consequent, (m) => m.type === 'AssignmentExpression' && memberPath(m.left) === 'ttlOpRef.current' && literalOf(m.right) === true).length > 0)
+    assert.strictEqual(ttlSingleFlight.length, 1, 'submitSave 必须有唯一的 ttlMode 单飞守卫')
+    const guardIf = findFirst(ttlSingleFlight[0].consequent, (n) => n.type === 'IfStatement')
+    assert.ok(guardIf, 'ttlMode 单飞守卫内必须先判 ttlOpRef/busy')
+    const saveGuardLabels = busyBranchLabels(guardIf.test)
+    assert.ok(saveGuardLabels.includes('ttlOpRef.current') && saveGuardLabels.includes('busy'),
+      `单飞守卫必须检查 ttlOpRef.current 与 busy：${saveGuardLabels.join(' | ')}`)
+    assert.ok(findAll(guardIf.consequent, (s) => s.type === 'ReturnStatement').length >= 1, '单飞命中时必须直接 return，不得继续发请求')
+    const firstSetBusy = callSites(saveFnNode, 'setBusy')[0]
+    assert.ok(firstSetBusy && ttlSingleFlight[0].end < firstSetBusy.start, 'TTL 单飞守卫必须在 setBusy 之前执行（同步挡住双击）')
+    const saveTry = findFirst(saveFnNode, (n) => n.type === 'TryStatement')
+    assert.ok(saveTry && saveTry.finalizer, 'submitSave 必须有 finally 释放单飞')
+    const releaseHost = findFirst(saveTry.finalizer, (n) => n.type === 'IfStatement' && exprLabel(n.test) === 'ttlMode')
+    assert.ok(releaseHost, 'submitSave finally 必须按 ttlMode 释放 ttlOpRef')
+    assert.ok(findAll(releaseHost.consequent, (n) => n.type === 'AssignmentExpression' &&
+      memberPath(n.left) === 'ttlOpRef.current' && literalOf(n.right) === false).length === 1,
+    'submitSave finally 必须置 ttlOpRef.current = false')
     // CSS 接线：TTL 列表/卡片结构与移动端 44px 触控规则
     const cssRules = cssRulesOf(fs.readFileSync(path.join(CONSOLE_ASSET_DIR, 'app.css'), 'utf8'))
     assert.ok(cssRulesFor(cssRules, '.fr-ttl-fields').some((r) => r.decls.get('display') === 'flex' && r.decls.get('flex-wrap') === 'wrap'), 'TTL 字段多选必须 flex 换行')

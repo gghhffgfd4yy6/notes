@@ -5340,6 +5340,12 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
   }
 
   const submitSave = async ({ filter, baseRevision, confirmWideMatch, confirmReplaceCorrupt, copy, ttl, successText, ttlMode }) => {
+    // TTL 操作单飞：二次确认弹窗重提交也走这里，busy 状态渲染前用 ref 挡住双击；
+    // 否则两笔相同 baseRevision 的 POST 并发，第二笔会拿到 409 假冲突。
+    if (ttlMode) {
+      if (ttlOpRef.current || busy) return false
+      ttlOpRef.current = true
+    }
     setBusy(ttlMode ? 'ttl' : 'save')
     setErr('')
     try {
@@ -5413,6 +5419,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
       if (!ttlMode) settleSaveResult(false)
       return false
     } finally {
+      if (ttlMode) ttlOpRef.current = false
       setBusy('')
     }
   }
@@ -5606,19 +5613,14 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
   }
   const saveTtl = async ({ candidate, entries, successText, baseRevision }) => {
     if (!data || ttlOpRef.current || busy) return false
-    ttlOpRef.current = true
-    try {
-      return await submitSave({
-        filter: candidate,
-        baseRevision: Number.isSafeInteger(baseRevision) ? baseRevision : data.revision,
-        confirmWideMatch: false,
-        ttl: { schema: 1, entries },
-        successText,
-        ttlMode: true
-      })
-    } finally {
-      ttlOpRef.current = false
-    }
+    return submitSave({
+      filter: candidate,
+      baseRevision: Number.isSafeInteger(baseRevision) ? baseRevision : data.revision,
+      confirmWideMatch: false,
+      ttl: { schema: 1, entries },
+      successText,
+      ttlMode: true
+    })
   }
   const onTtlAdd = async (input) => {
     if (!guardTtl()) return false
@@ -5858,7 +5860,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     }
     if (dialog.kind === 'corrupt') {
       return html`<${ConfirmDialog} open=${true} title="覆盖已损坏的规则文件？"
-        confirmLabel=${busy === 'save' ? '覆盖中…' : '确认覆盖'} busy=${busy === 'save'}
+        confirmLabel=${busy === 'save' || busy === 'ttl' ? '覆盖中…' : '确认覆盖'} busy=${busy === 'save' || busy === 'ttl'}
         onCancel=${closeDialog}
         onConfirm=${() => submitSave({ filter: dialog.filter, baseRevision: dialog.baseRevision, confirmWideMatch: dialog.confirmWideMatch, confirmReplaceCorrupt: true, ttl: dialog.ttl, successText: dialog.successText, ttlMode: dialog.ttlMode === true })}>
         <div class="fr-dialog-line">覆盖文件已损坏，不能作为可回滚版本。确认后用当前编辑内容重建覆盖文件（confirmReplaceCorrupt:true）。</div>
@@ -5867,7 +5869,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     }
     if (dialog.kind === 'copyWide') {
       return html`<${ConfirmDialog} open=${true} title="含 .* 全命中字段"
-        confirmLabel=${busy === 'save' ? (dialog.copy ? '复制中…' : '保存中…') : (dialog.copy ? '确认复制' : '确认保存')} busy=${busy === 'save'}
+        confirmLabel=${busy === 'save' || busy === 'ttl' ? (dialog.copy ? '复制中…' : '保存中…') : (dialog.copy ? '确认复制' : '确认保存')} busy=${busy === 'save' || busy === 'ttl'}
         onCancel=${closeDialog}
         onConfirm=${() => submitSave({ filter: dialog.filter, baseRevision: dialog.baseRevision, confirmWideMatch: true, copy: dialog.copy === true, ttl: dialog.ttl, successText: dialog.successText, ttlMode: dialog.ttlMode === true })}>
         <div class="fr-dialog-line">以下字段 trim 后是 .* / ^.*$：${wideFieldsOf(dialog.filter).join('、') || '（未知）'}。保存后几乎所有记录都会被命中。</div>
