@@ -372,7 +372,9 @@ jobs:
             src: "scripts/xbk-batch-pure.js"
             mutate: "scripts/xbk-batch-pure.js"
             config: "stryker.tap.config.js"
-          # console.js 6775 行（v3.535 W4：runtimeFilterDeps 的 RuleEngine 桩补 simpleSourceCompiles——校验期
+          # console.js 7025 行（临时屏蔽词 TTL 阶段 A：返工 r2 后 +20 行 ⇒ 13 段按**顶层语句/函数边界**重拆
+          # （单片 461-651 行 ≤700，段名不变）；此前 r1 的 7005 行等宽 539 行/段切点落在 AST 节点内部会丢
+          # 变异体，已改为边界对齐；此前 6775 行（v3.535 W4：runtimeFilterDeps 的 RuleEngine 桩补 simpleSourceCompiles——校验期
           # 只编块、不编整段，+2 行 ⇒ 尾部 part13 由 6253-6773 扩到 6253-6775；13 段划分沿用 v3.532 W1 的
           # **等宽重拆**（521 行/段、段名不变，最大段 523 行 ≤700），part1..12 行段数字不变。
           # 此前 6773 行（v3.532 W1：资产去注释（acorn onComment 收集注释区间 + CSS 字符串/
@@ -416,67 +418,67 @@ jobs:
           #   属独立决策；此处只留实测证据，供合并后按 CI 的 Timeout 计数复核。
           - name: console-part1
             src: "scripts/console.js"
-            mutate: "scripts/console.js:1-521"
+            mutate: "scripts/console.js:1-531"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part2
             src: "scripts/console.js"
-            mutate: "scripts/console.js:522-1042"
+            mutate: "scripts/console.js:532-1070"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part3
             src: "scripts/console.js"
-            mutate: "scripts/console.js:1043-1563"
+            mutate: "scripts/console.js:1071-1621"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part4
             src: "scripts/console.js"
-            mutate: "scripts/console.js:1564-2084"
+            mutate: "scripts/console.js:1622-2160"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part5
             src: "scripts/console.js"
-            mutate: "scripts/console.js:2085-2605"
+            mutate: "scripts/console.js:2161-2702"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part6
             src: "scripts/console.js"
-            mutate: "scripts/console.js:2606-3126"
+            mutate: "scripts/console.js:2703-3242"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part7
             src: "scripts/console.js"
-            mutate: "scripts/console.js:3127-3647"
+            mutate: "scripts/console.js:3243-3783"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part8
             src: "scripts/console.js"
-            mutate: "scripts/console.js:3648-4168"
+            mutate: "scripts/console.js:3784-4323"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part9
             src: "scripts/console.js"
-            mutate: "scripts/console.js:4169-4689"
+            mutate: "scripts/console.js:4324-4863"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part10
             src: "scripts/console.js"
-            mutate: "scripts/console.js:4690-5210"
+            mutate: "scripts/console.js:4864-5372"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part11
             src: "scripts/console.js"
-            mutate: "scripts/console.js:5211-5731"
+            mutate: "scripts/console.js:5373-5913"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part12
             src: "scripts/console.js"
-            mutate: "scripts/console.js:5732-6252"
+            mutate: "scripts/console.js:5914-6374"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
           - name: console-part13
             src: "scripts/console.js"
-            mutate: "scripts/console.js:6253-6775"
+            mutate: "scripts/console.js:6375-7025"
             config: "stryker.tap.config.js"
             timeout_ms: 60000
     steps:

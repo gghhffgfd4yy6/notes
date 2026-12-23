@@ -2070,11 +2070,14 @@ function sendJson (res, code, obj) {
 // 降级/错误分支（trends 读不到、config 保险丝降级等）保持 sendJson：那不是「内容未变」，
 // 而是「这次读不到」，给它们发稳定 tag 会让客户端把降级态缓存成正常态。
 // 条件端点用 `sendJsonConditional`（只有内容稳定的端点，见下）。
-function sendJsonConditional (req, res, obj) {
+function sendJsonConditional (req, res, obj, tagObj) {
   const body = JSON.stringify(obj)
+  // tagObj：ETag/304 比较用的「稳定视图」。过滤规则 GET 的 ttl.serverNow 每拍必变，
+  // 不能进 ETag（否则 304 永远失效）；响应体仍带真实 serverNow，只有摘要按 tagObj 算。
+  const tagBody = tagObj === undefined ? body : JSON.stringify(tagObj)
   // tag 仍由未压缩 body + 请求变体算（见 conditionalVariant）。压缩由边缘完成，
   // Node 不再产出 -gz/-br 变体，也就不存在「304 把另一种表示判为有效」的问题。
-  const tag = etag(conditionalVariant(req) + '\n' + body)
+  const tag = etag(conditionalVariant(req) + '\n' + tagBody)
   const headers = { ETag: tag, 'Cache-Control': 'no-store' }
   if (etagMatches(req.headers['if-none-match'], tag)) {
     res.writeHead(304, headers)
@@ -2519,7 +2522,7 @@ function rollbackFilterOverride (paths, previousText, createdNew = false) {
 //   把它们也 500 掉，用户只能上机器手改文件。故这三个 action 继续提交，previousText 保持 null、
 //   previousFileMissing 保持 false（rollbackFilterOverride 因此绝不 unlink），直接原子写新一代。
 function commitFilterOverride ({
-  paths, deps, defaults, loaded, filterValue, action, actorToken,
+  paths, deps, defaults, loaded, filterValue, ttlValue, action, actorToken, actor,
   writeLabel = '过滤规则覆盖文件', computeHash = true, rollbackOnAuditFailure = true
 }) {
   const curRevision = loaded.source === 'corrupt' ? 0 : loaded.revision
@@ -2557,24 +2560,32 @@ function commitFilterOverride ({
     }
   }
   const nextRevision = curRevision + 1
+  const ttlEntries = ttlValue ? FilterStore.ttlEntriesOf(ttlValue) : []
+  const storedTtl = ttlEntries.length > 0
+    ? { schema: FilterStore.FILTER_TTL_SCHEMA, entries: ttlEntries.map(e => ({ ...e })) }
+    : null
   const nextFile = {
     schema: FilterStore.FILTER_RULES_SCHEMA,
     revision: nextRevision,
     filter: filterValue
   }
+  if (storedTtl) nextFile.ttl = storedTtl
   if (!writeAtomic(paths.file, JSON.stringify(nextFile), writeLabel)) {
     return { ok: false, status: 500, body: { error: 'write_failed', code: 'write_failed' } }
   }
-  const nextActive = FilterStore.mergeActiveFilter({
+  const nextActive = FilterStore.mergeActiveFilterWithTtl({
     defaults: defaults.filter,
     keyword: defaults.keyword,
-    override: filterValue
+    override: filterValue,
+    ttl: storedTtl || FilterStore.emptyTtl(),
+    now: Date.now()
   })
   const changedFields = diffFilterFields(loaded.filter, nextActive.filter)
-  const hash = computeHash ? filterHashOf(deps, nextActive.filter, nextActive.keyword) : null
+  // hash 口径与运行期一致：filterForHash（剔除全部 TTL 管理行）+ 同一份编译维度。
+  const hash = computeHash ? filterHashOf(deps, nextActive.filterForHash, nextActive.keyword) : null
   const audit = appendFilterAudit({
     auditPath: paths.audit,
-    actor: actorOf(actorToken),
+    actor: typeof actor === 'string' && actor !== '' ? actor : actorOf(actorToken),
     action,
     revision: nextRevision,
     changedFields
@@ -2856,7 +2867,9 @@ function parseFilterFile (text) {
   if (data.schema !== FilterStore.FILTER_RULES_SCHEMA) return { ok: false, message: 'schema 不匹配' }
   if (!Number.isSafeInteger(data.revision) || data.revision < 0) return { ok: false, message: 'revision 必须是非负整数' }
   if (!data.filter || typeof data.filter !== 'object' || Array.isArray(data.filter)) return { ok: false, message: 'filter 必须是对象' }
-  return { ok: true, revision: data.revision, filter: data.filter }
+  const parsedBackup = { ok: true, revision: data.revision, filter: data.filter }
+  if (Object.prototype.hasOwnProperty.call(data, 'ttl') && data.ttl !== undefined) parsedBackup.ttl = data.ttl
+  return parsedBackup
 }
 
 // 超长 query 按 UTF-8 字节从尾截断（中文按字符截到字节边界）——/api/messages 与
@@ -4504,11 +4517,28 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
     })
   }
 
-  const validateCandidate = (deps, candidate) => {
-    return FilterStore.validateFilterRules(
-      { schema: candidate && candidate.schema, filter: candidate && candidate.filter },
-      filterValidationDeps(deps)
-    )
+  // 当前已存规则给 TTL 写校验的上下文：损坏时不得把 LKG 当「永久行」或继承其 TTL。
+  const filterValidationContext = (loaded) => {
+    const corrupt = !loaded || loaded.source === 'corrupt'
+    return {
+      inheritedTtl: corrupt ? FilterStore.emptyTtl() : loaded.ttl,
+      previousTtl: corrupt ? undefined : loaded.ttl,
+      previousFilter: corrupt ? {} : loaded.filter
+    }
+  }
+
+  const validateCandidate = (deps, candidate, context) => {
+    const ctx = context && typeof context === 'object' ? context : {}
+    const input = { schema: candidate && candidate.schema, filter: candidate && candidate.filter }
+    if (candidate && Object.prototype.hasOwnProperty.call(candidate, 'ttl') && candidate.ttl !== undefined) {
+      input.ttl = candidate.ttl
+    }
+    const options = { now: Date.now() }
+    if (ctx.inheritedTtl !== undefined) options.inheritedTtl = ctx.inheritedTtl
+    if (ctx.previousTtl !== undefined) options.previousTtl = ctx.previousTtl
+    if (ctx.previousFilter !== undefined) options.previousFilter = ctx.previousFilter
+    if (ctx.trustedTtl === true) options.trustedTtl = true
+    return FilterStore.validateFilterRules(input, filterValidationDeps(deps), options)
   }
 
   const wideConfirmErrors = (wideMatch) => {
@@ -4580,38 +4610,34 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
     }
     return errors.length > 0 ? { ok: false, errors } : { ok: true, filter }
   }
-  const handleFilterDraftGet = (req, res) => {
-    const revision = currentFilterRevision()
+  // 有效草稿的唯一判据（GET 读面与 sweep 跳过判定共用）：缺失/超龄/JSON 或形状非法/
+  // baseRevision 非法/ttl 非法一律视为「没有有效草稿」——否则被放弃的过期草稿会永远挡住物理清理。
+  const readActiveFilterDraft = () => {
     const paths = filterDraftPaths()
     const read = readSafeTextResult(paths.draft, FILTER_BODY_MAX_BYTES, { openNonBlocking: true })
-    if (read.status === 'missing') {
-      sendJson(res, 200, { ok: true, revision, draft: null })
-      return
-    }
-    if (read.status !== 'ok') {
-      // 读取窗口被替换/瞬时 IO 错误都不能当成「草稿损坏」删掉：
-      // 那会把另一台设备刚写好的有效草稿清空（Sourcery Medium）。
-      sendJson(res, 200, { ok: true, revision, draft: null })
-      return
-    }
+    if (read.status !== 'ok') return null
     let saved
-    try { saved = JSON.parse(read.text) } catch (e) { saved = null }
+    try { saved = JSON.parse(read.text) } catch (e) { return null }
     const savedAt = saved && Number(saved.savedAt)
     const normalized = saved && normalizeFilterDraft(saved.filter)
     if (!saved || saved.schema !== FILTER_DRAFT_SCHEMA || !Number.isFinite(savedAt) || savedAt <= 0 ||
         !normalized.ok || !Number.isSafeInteger(saved.baseRevision) || saved.baseRevision < 0) {
-      sendJson(res, 200, { ok: true, revision, draft: null })
-      return
+      return null
     }
-    if (Date.now() - savedAt > FILTER_DRAFT_MAX_AGE_MS) {
-      sendJson(res, 200, { ok: true, revision, draft: null })
-      return
+    if (Date.now() - savedAt > FILTER_DRAFT_MAX_AGE_MS) return null
+    // 草稿可选 ttl：结构不合法视为草稿不可用（与 filter 同口径）；按草稿 filter reconcile 丢弃悬空记录。
+    let draftTtl = null
+    if (saved.ttl !== undefined) {
+      const ttlCheck = FilterStore.validateTtl(saved.ttl, { forWrite: false })
+      if (!ttlCheck.ok) return null
+      draftTtl = FilterStore.reconcileTtl(ttlCheck.ttl, normalized.filter)
     }
-    sendJson(res, 200, {
-      ok: true,
-      revision,
-      draft: { filter: normalized.filter, baseRevision: saved.baseRevision, savedAt }
-    })
+    return { filter: normalized.filter, baseRevision: saved.baseRevision, savedAt, ttl: draftTtl }
+  }
+  const handleFilterDraftGet = (req, res) => {
+    const revision = currentFilterRevision()
+    const draft = readActiveFilterDraft()
+    sendJson(res, 200, { ok: true, revision, draft })
   }
   const handleFilterDraftSave = (req, res) => {
     readFilterJson(req).then((parsed) => {
@@ -4630,6 +4656,13 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       }
       const normalized = normalizeFilterDraft(body.filter)
       if (!normalized.ok) { sendFilterValidation(res, normalized.errors); return }
+      // 草稿可选 ttl（形状校验；按草稿 filter reconcile，不检查写入窗口/永久冲突——草稿不生效）。
+      let draftTtl = null
+      if (Object.prototype.hasOwnProperty.call(body, 'ttl') && body.ttl !== undefined) {
+        const ttlCheck = FilterStore.validateTtl(body.ttl, { forWrite: false })
+        if (!ttlCheck.ok) { sendFilterValidation(res, ttlCheck.errors); return }
+        draftTtl = FilterStore.reconcileTtl(ttlCheck.ttl, normalized.filter)
+      }
       const current = currentFilterRevision()
       if (baseRevision !== current) {
         sendJson(res, 409, {
@@ -4647,6 +4680,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
         savedAt: Date.now(),
         filter: normalized.filter
       }
+      if (draftTtl) payload.ttl = draftTtl
       if (!writeAtomic(paths.draft, JSON.stringify(payload), '过滤规则草稿')) {
         sendJson(res, 500, { ok: false, error: 'write_failed', code: 'write_failed' })
         return
@@ -4664,7 +4698,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
         })
         return
       }
-      sendJson(res, 200, { ok: true, revision: baseRevision, savedAt: payload.savedAt })
+      sendJson(res, 200, { ok: true, revision: baseRevision, savedAt: payload.savedAt, ttl: draftTtl })
     }).catch((e) => {
       logCaught('filter/draft-save', e)
       sendJson(res, 500, { ok: false, error: 'write_failed', code: 'write_failed' })
@@ -4775,7 +4809,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
           // 导出时就用导入同一把尺子校验：否则一个半坏规则会跟着整包导出，
           // 导入时又因它整包拒绝，用户看到「备份存在但恢复不了」。
           const valid = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? validateCandidate(runtimeFilterDeps(), parsed)
+            ? validateCandidate(runtimeFilterDeps(), parsed, { trustedTtl: true })
             : null
           if (valid && valid.ok) {
             data.filter = { text: read.text }
@@ -4879,7 +4913,8 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !parsed.filter || typeof parsed.filter !== 'object') {
             errors.push({ field: 'filter', code: 'invalid_filter', message: '过滤规则备份格式不正确' })
           } else {
-            const result = validateCandidate(runtimeFilterDeps(), parsed)
+            // 备份里的 TTL 是旧状态：结构校验即可，不按「新写入」窗口拒绝；过期条目在导入时立即失效。
+            const result = validateCandidate(runtimeFilterDeps(), parsed, { trustedTtl: true })
             if (!result.ok) errors.push({ field: 'filter', code: 'invalid_filter', message: result.errors.map((x) => x.message).join('；') })
             else plans.filter = { result, previousText: f.text }
           }
@@ -5128,6 +5163,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
             defaults: filterDefaults(),
             loaded,
             filterValue: plans.filter.result.value,
+            ttlValue: plans.filter.result.ttl,
             action: 'import',
             actorToken: token,
             writeLabel: '过滤规则恢复',
@@ -5143,6 +5179,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
         }
         // 所有文件都成功后才删草稿：中途失败时草稿仍是导入前那份，便于继续编辑。
         if (plans.filter) clearFilterDraftFile()
+        if (plans.filter) scheduleFilterTtlSweep()
         // 间隔已成功落盘，再调整待执行的定时器；自动运行开关本身始终不变。
         if (plans.auto && auto.on) scheduleAuto(autoNextDelay())
         const response = {
@@ -5165,15 +5202,19 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
   // 并对整份响应发 ETag（sendJsonConditional）：规则不变时 5 s 轮询命中 304，不再每拍搬 1 MiB。
   const handleFilterGet = (req, res, url) => {
     const loaded = loadCurrentFilter()
+    const serverNow = Date.now()
     const payload = FilterStore.buildFilterGetPayload({
       loaded,
       appliedRead: FilterStore.readAppliedSnapshot(stateDir),
       auditChain: readFilterAuditChain(FilterStore.filterRulesPaths(stateDir).audit),
       limits: FilterStore.filterLimitsReport(stateDir, loaded.filter),
       wideMatch: wideMatchFields(loaded.filter),
+      serverNow,
       view: url && typeof url.searchParams.get === 'function' ? url.searchParams.get('view') : ''
     })
-    sendJsonConditional(req, res, payload)
+    // ttl.serverNow 每拍变化，不进 ETag（否则 304 永不命中）；其余内容仍逐字节参与。
+    const tagPayload = { ...payload, ttl: { entries: payload.ttl.entries, serverNow: 0 } }
+    sendJsonConditional(req, res, payload, tagPayload)
   }
 
   // v3.392：保存时回吐「这次到底改了什么」——按字段比对新旧规则行（口径同去重：trim + 小写），
@@ -5215,7 +5256,9 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       const deps = runtimeFilterDeps()
       const defaults = filterDefaults()
       const baseRevision = body.baseRevision === undefined ? 0 : body.baseRevision
-      const result = validateCandidate(deps, body)
+      // TTL 写校验要参照当前已存规则（永久行冲突/旧条目豁免/省略 ttl 时继承），故预检前先读一次当前状态。
+      const before = loadCurrentFilter()
+      let result = validateCandidate(deps, body, filterValidationContext(before))
       if (result.ok && result.wideMatch.length > 0 && body.confirmWideMatch !== true) {
         sendFilterValidation(res, wideConfirmErrors(result.wideMatch))
         return
@@ -5235,6 +5278,17 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       try {
         const paths = FilterStore.filterRulesPaths(stateDir)
         const loaded = loadCurrentFilter()
+        // 预检与锁内之间可能被另一保存推进（或手改了 ttl）：状态变了就按锁内当前状态重算一次。
+        if (loaded.source !== before.source || loaded.revision !== before.revision ||
+            JSON.stringify(FilterStore.ttlEntriesOf(loaded.ttl)) !== JSON.stringify(FilterStore.ttlEntriesOf(before.ttl))) {
+          const rechecked = validateCandidate(deps, body, filterValidationContext(loaded))
+          if (rechecked.ok && rechecked.wideMatch.length > 0 && body.confirmWideMatch !== true) {
+            sendFilterValidation(res, wideConfirmErrors(rechecked.wideMatch))
+            return
+          }
+          if (!rechecked.ok) { respondValidationFailure(res, rechecked); return }
+          result = rechecked
+        }
         // v3.392：基线是「覆盖文件里的旧规则」，不是代码默认——用户关心的是自己改了什么。
         const diff = diffFilterFields(loaded.override, result.value)
         const corrupt = loaded.source === 'corrupt'
@@ -5267,11 +5321,12 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
         }
         // C2-010：备份→原子写→合并生效→审计→失败回滚 统一走 commitFilterOverride。
         const committed = commitFilterOverride({
-          paths, deps, defaults, loaded, filterValue: result.value, action: 'save', actorToken
+          paths, deps, defaults, loaded, filterValue: result.value, ttlValue: result.ttl, action: 'save', actorToken
         })
         if (!committed.ok) { sendJson(res, committed.status, committed.body); return }
         // 正式保存成功：没保存的草稿已经失去意义，删掉避免下次误恢复。
         clearFilterDraftFile()
+        scheduleFilterTtlSweep()
         sendJson(res, 200, {
           ok: true,
           revision: committed.revision,
@@ -5282,6 +5337,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
           dedupedFilter: FilterStore.dedupedFieldsOf(result.value, result.deduped),
           deduped: result.deduped || {},
           diff,
+          ttl: { entries: result.ttl.entries, serverNow: Date.now() },
           appliedHint: '下一轮生效'
         })
       } finally {
@@ -5299,7 +5355,8 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       if (parsed.error) { sendJson(res, parsed.error.status, parsed.error.body); return }
       const body = parsed.value
       const deps = runtimeFilterDeps()
-      const result = validateCandidate(deps, body)
+      const loaded = loadCurrentFilter()
+      const result = validateCandidate(deps, body, filterValidationContext(loaded))
       if (result.ok && result.wideMatch.length > 0 && body.confirmWideMatch !== true) {
         sendFilterValidation(res, wideConfirmErrors(result.wideMatch))
         return
@@ -5319,7 +5376,8 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       const body = parsed.value
       const deps = runtimeFilterDeps()
       const defaults = filterDefaults()
-      const result = validateCandidate(deps, body)
+      const loaded = loadCurrentFilter()
+      const result = validateCandidate(deps, body, filterValidationContext(loaded))
       if (result.ok && result.wideMatch.length > 0 && body.confirmWideMatch !== true) {
         sendFilterValidation(res, wideConfirmErrors(result.wideMatch))
         return
@@ -5329,10 +5387,12 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
         sendJson(res, 503, { error: 'engine_unavailable', code: 'engine_unavailable' })
         return
       }
-      const candidate = FilterStore.mergeActiveFilter({
+      const candidate = FilterStore.mergeActiveFilterWithTtl({
         defaults: defaults.filter,
         keyword: defaults.keyword,
-        override: result.value
+        override: result.value,
+        ttl: result.ttl,
+        now: Date.now()
       }).filter
       let compiled
       try {
@@ -5431,6 +5491,7 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       const defaults = filterDefaults()
       const paths = FilterStore.filterRulesPaths(stateDir)
       let restoredFilter = null
+      let restoredTtl = FilterStore.emptyTtl()
       if (!toDefault) {
         const read = readSafeTextResult(paths.backupFor(to), FilterStore.FILTER_LIMITS.readMaxBytes, { openNonBlocking: true })
         if (read.status === 'missing') {
@@ -5446,9 +5507,11 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
           sendFilterValidation(res, [{ field: 'to', code: 'invalid_backup', message: `备份文件不可用：${backup.message}` }])
           return
         }
-        const result = validateCandidate(deps, backup)
+        // 备份是旧状态：TTL 只做结构校验（不按新写入窗口拒绝）；过期条目/行按当前时间立即失效并剔除。
+        const result = validateCandidate(deps, backup, { trustedTtl: true })
         if (!result.ok) { respondValidationFailure(res, result); return }
         restoredFilter = result.value
+        restoredTtl = result.ttl
       }
       const lock = acquireFilterLock(stateDir)
       if (!lock) {
@@ -5483,17 +5546,20 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
           defaults,
           loaded,
           filterValue: toDefault ? {} : restoredFilter,
+          ttlValue: toDefault ? FilterStore.emptyTtl() : restoredTtl,
           action: toDefault ? 'reset_default' : 'restore',
           actorToken
         })
         if (!committed.ok) { sendJson(res, committed.status, committed.body); return }
         // 回滚/恢复默认也是一次正式写入，草稿随之作废。
         clearFilterDraftFile()
+        scheduleFilterTtlSweep()
         const payload = {
           ok: true,
           revision: committed.revision,
           restoredFrom: toDefault ? 'default' : to,
-          changedFields: committed.changedFields
+          changedFields: committed.changedFields,
+          ttl: { entries: toDefault ? [] : restoredTtl.entries, serverNow: Date.now() }
         }
         if (!toDefault) payload.hash = committed.hash
         sendJson(res, 200, payload)
@@ -5504,6 +5570,183 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
       logCaught('filter/restore', e)
       sendJson(res, 500, { error: 'write_failed', code: 'write_failed' })
     })
+  }
+
+  // ── 临时屏蔽词（TTL）到期物理清理 sweep ────────────────────────────────
+  // 启动 + 定时（最迟 60s 一次；有更近的 nextExpiryMs 就按它醒）。锁内**重读重算**，与保存共用
+  // commitFilterOverride（revision+1 / 备份 / 审计 action 'ttl_expire' / 失败回滚）；同刻到期的多条
+  // 合并成一次提交；悬空记录只删记录（行本来就不存在）；有未保存草稿 / 锁忙 / 审计满跳过，下一拍重试。
+  let filterTtlSweepTimer = null
+  let filterTtlSweepRunning = false
+  let filterTtlSweepSkipBackoffMs = 0
+  const FILTER_TTL_SWEEP_MAX_DELAY_MS = 60 * 1000
+  const FILTER_TTL_SWEEP_SKIP_BACKOFF_MIN_MS = 5 * 1000
+  const FILTER_TTL_SWEEP_SKIP_BACKOFF_MAX_MS = 60 * 1000
+  const FILTER_TTL_SWEEP_ACTOR = 'system'
+  // 与 GET /api/config/filter/draft 共用「有效草稿」判据：超龄/损坏/非法 baseRevision/非法 ttl
+  // 的草稿不阻塞 sweep（它们本来就不在 UI 里，也不会被恢复）。
+  const filterTtlDraftExists = () => readActiveFilterDraft() !== null
+  const ttlEntryKeyOf = (entry) => `${entry.field}\u0000${String(entry.line).trim().toLowerCase()}`
+  const filterTtlNextExpiry = (entries, now) => {
+    let next = 0
+    for (const entry of entries) {
+      if (entry.expiresAt <= now) continue
+      if (next === 0 || entry.expiresAt < next) next = entry.expiresAt
+    }
+    return next
+  }
+  const sweepExpiredTtlOnce = () => {
+    if (filterTtlSweepRunning) return { ok: true, skipped: 'running' }
+    filterTtlSweepRunning = true
+    try {
+      const paths = FilterStore.filterRulesPaths(stateDir)
+      if (filterTtlDraftExists()) return { ok: true, skipped: 'draft' }
+      const probe = loadCurrentFilter()
+      if (probe.source === 'corrupt') return { ok: true, skipped: 'corrupt' }
+      const probeEntries = FilterStore.ttlEntriesOf(probe.ttl)
+      if (probeEntries.length === 0) return { ok: true, skipped: 'no_ttl', nextExpiryMs: 0 }
+      const probeNow = Date.now()
+      const probeExpired = probeEntries.some((e) => e.expiresAt <= probeNow)
+      const probeReconciled = FilterStore.reconcileTtl({ schema: FilterStore.FILTER_TTL_SCHEMA, entries: probeEntries }, probe.override)
+      if (!probeExpired && probeReconciled.entries.length === probeEntries.length) {
+        return { ok: true, skipped: 'none_due', nextExpiryMs: probe.nextExpiryMs }
+      }
+      const lock = acquireFilterLock(stateDir)
+      if (!lock) return { ok: true, skipped: 'lock_busy' }
+      try {
+        // 等锁期间可能刚写了草稿：拿到锁后再判一次（草稿不取规则锁）。
+        if (filterTtlDraftExists()) return { ok: true, skipped: 'draft' }
+        const loaded = loadCurrentFilter()
+        if (loaded.source === 'corrupt') return { ok: true, skipped: 'corrupt' }
+        const now = Date.now()
+        const entries = FilterStore.ttlEntriesOf(loaded.ttl)
+        if (entries.length === 0) return { ok: true, skipped: 'no_ttl', nextExpiryMs: 0 }
+        const override = loaded.override && typeof loaded.override === 'object' ? loaded.override : {}
+        const orphanSet = new Set()
+        for (const entry of entries) {
+          const kept = FilterStore.reconcileTtl({ schema: FilterStore.FILTER_TTL_SCHEMA, entries: [entry] }, override)
+          if (kept.entries.length === 0) orphanSet.add(ttlEntryKeyOf(entry))
+        }
+        const expiredExists = entries.some((e) => e.expiresAt <= now)
+        if (!expiredExists && orphanSet.size === 0) {
+          return { ok: true, skipped: 'none_due', nextExpiryMs: filterTtlNextExpiry(entries, now) }
+        }
+        if (filterAuditAtLimit(paths.audit)) return { ok: true, skipped: 'audit_full' }
+        const activeKeys = new Set(entries.filter((e) => e.expiresAt > now).map(ttlEntryKeyOf))
+        const dropKeys = new Set()
+        const lineKeysByField = new Map()
+        let expiredCount = 0
+        // 合并同刻到期：本次所有到期条目在同一代文件里一起清理（只一次 revision+1 / 备份 / 审计）。
+        for (const entry of entries) {
+          const key = ttlEntryKeyOf(entry)
+          const orphan = orphanSet.has(key)
+          const expired = entry.expiresAt <= now
+          if (!orphan && !expired) continue
+          dropKeys.add(key)
+          if (orphan) continue
+          expiredCount += 1
+          // 手改造成同词还有未过期记录：保留该行（仍被临时规则管理），只删到期记录。
+          if (activeKeys.has(key)) continue
+          if (!lineKeysByField.has(entry.field)) lineKeysByField.set(entry.field, new Set())
+          lineKeysByField.get(entry.field).add(String(entry.line).trim().toLowerCase())
+        }
+        const finalEntries = entries.filter((e) => !dropKeys.has(ttlEntryKeyOf(e)))
+        const nextFilter = {}
+        for (const field of FilterStore.FILTER_RULE_FIELDS) {
+          if (!Object.prototype.hasOwnProperty.call(override, field)) continue
+          const value = override[field]
+          if (typeof value !== 'string') continue
+          const keySet = lineKeysByField.get(field)
+          if (!keySet) { nextFilter[field] = value; continue }
+          // 复用 store 的保分隔符剥离：未动行保留原 <br>/CRLF 分隔符（不 split+join('\n') 归一），
+          // 否则清理前后 filterForHash 文本漂移、hash 变化（物理清理不得改变 hash）。
+          const stripped = FilterStore.stripRuleLinesByKeySet(value, keySet)
+          nextFilter[field] = stripped.value
+        }
+        const committed = commitFilterOverride({
+          paths,
+          deps: runtimeFilterDeps(),
+          defaults: filterDefaults(),
+          loaded,
+          filterValue: nextFilter,
+          ttlValue: { schema: FilterStore.FILTER_TTL_SCHEMA, entries: finalEntries },
+          action: 'ttl_expire',
+          actorToken: '',
+          actor: FILTER_TTL_SWEEP_ACTOR,
+          writeLabel: '过滤规则覆盖文件（临时屏蔽词到期清理）',
+          computeHash: false
+        })
+        if (!committed.ok) {
+          return { ok: false, skipped: committed.body && committed.body.code ? committed.body.code : 'commit_failed', status: committed.status }
+        }
+        return {
+          ok: true,
+          revision: committed.revision,
+          expired: expiredCount,
+          orphans: orphanSet.size,
+          nextExpiryMs: filterTtlNextExpiry(finalEntries, now)
+        }
+      } finally {
+        releaseFilterLock(lock)
+      }
+    } catch (e) {
+      console.error(`⚠️ 临时屏蔽词到期清理异常：${e && e.message ? e.message : e}`)
+      return { ok: false, skipped: 'error' }
+    } finally {
+      filterTtlSweepRunning = false
+    }
+  }
+  // 下一次延迟：sweep 被跳过（草稿/锁忙/审计满/损坏/异常）时按原因退避 ≥5s 起步、指数翻倍、
+  // 封顶 60s；正常路径按 nextExpiryMs 临近唤醒（≤60s）。绝不因 expired>0 固定 100ms 自旋。
+  const ttlSweepResultDelay = (result) => {
+    const skipped = result && result.skipped
+    const needBackoff = !result || result.ok === false ||
+      (skipped && skipped !== 'none_due' && skipped !== 'no_ttl')
+    if (needBackoff) {
+      filterTtlSweepSkipBackoffMs = filterTtlSweepSkipBackoffMs > 0
+        ? Math.min(FILTER_TTL_SWEEP_SKIP_BACKOFF_MAX_MS, filterTtlSweepSkipBackoffMs * 2)
+        : FILTER_TTL_SWEEP_SKIP_BACKOFF_MIN_MS
+      return filterTtlSweepSkipBackoffMs
+    }
+    filterTtlSweepSkipBackoffMs = 0
+    const next = result && Number.isFinite(result.nextExpiryMs) ? result.nextExpiryMs : 0
+    if (next > 0) {
+      return Math.min(FILTER_TTL_SWEEP_MAX_DELAY_MS, Math.max(100, next - Date.now() + 50))
+    }
+    return FILTER_TTL_SWEEP_MAX_DELAY_MS
+  }
+  const scheduleFilterTtlSweep = (options) => {
+    if (filterTtlSweepTimer) { clearTimeout(filterTtlSweepTimer); filterTtlSweepTimer = null }
+    if (shuttingDown) return 0
+    const opts = options && typeof options === 'object' ? options : {}
+    let delay
+    if (opts.sweepResult) {
+      // 定时器回调已拿到本轮 sweep 结果：直接据此排下一拍，不再额外读盘+深校验一遍。
+      delay = ttlSweepResultDelay(opts.sweepResult)
+    } else {
+      let due = false
+      let next = 0
+      try {
+        const loaded = loadCurrentFilter()
+        const expired = loaded.ttlStats && Number.isFinite(loaded.ttlStats.expired) ? loaded.ttlStats.expired : 0
+        if (expired > 0) due = true
+        else if (Number.isFinite(loaded.nextExpiryMs) && loaded.nextExpiryMs > 0) next = loaded.nextExpiryMs
+      } catch (e) { next = 0 }
+      if (due) {
+        delay = Math.max(FILTER_TTL_SWEEP_SKIP_BACKOFF_MIN_MS, filterTtlSweepSkipBackoffMs)
+      } else {
+        delay = next > 0
+          ? Math.min(FILTER_TTL_SWEEP_MAX_DELAY_MS, Math.max(100, next - Date.now() + 50))
+          : FILTER_TTL_SWEEP_MAX_DELAY_MS
+      }
+    }
+    filterTtlSweepTimer = setTimeout(() => {
+      filterTtlSweepTimer = null
+      const result = sweepExpiredTtlOnce()
+      scheduleFilterTtlSweep({ sweepResult: result })
+    }, delay)
+    if (typeof filterTtlSweepTimer.unref === 'function') filterTtlSweepTimer.unref()
+    return delay
   }
 
   // 写端点入口：Bearer-only 闸 → 媒体类型 → 按固定路径分派。
@@ -6506,8 +6749,15 @@ function createConsole ({ token, stateDir, port = 0, host = '127.0.0.1', log = c
   }, LINE_WATCH_TICK_MS)
   if (typeof watchTimer.unref === 'function') watchTimer.unref()
   server.on('close', () => clearInterval(watchTimer))
+  server.on('close', () => {
+    if (filterTtlSweepTimer) { clearTimeout(filterTtlSweepTimer); filterTtlSweepTimer = null }
+  })
+  // TTL 到期物理清理：进程启动先扫一轮（自上次退出后可能已到期），随后按最迟 60s 的节拍自续。
+  // 直接把启动 sweep 的结果交给调度器：跳过（草稿/锁忙/损坏等）按退避排下一拍，不额外读盘。
+  const bootSweep = sweepExpiredTtlOnce()
+  scheduleFilterTtlSweep({ sweepResult: bootSweep })
 
-  return { server, runs, activeChildren, setShuttingDown, ownerToken, wireGracefulShutdown, sseConnections, streamClients, streamSamplerActive: () => streamSampler !== null, runWatchOnce, runWorker, tickAuto } // tickAuto：单测直接驱动自动运行收尾（生产 main 不调用，行为不变）
+  return { server, runs, activeChildren, setShuttingDown, ownerToken, wireGracefulShutdown, sseConnections, streamClients, streamSamplerActive: () => streamSampler !== null, runWatchOnce, runWorker, tickAuto, sweepExpiredTtlOnce, scheduleFilterTtlSweep } // tickAuto：单测直接驱动自动运行收尾（生产 main 不调用，行为不变）
 }
 
 // ── 启动入口 ───────────────────────────────────────────────────────────────

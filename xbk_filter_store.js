@@ -129,6 +129,8 @@ const FILTER_FIELD_MAX_LEN = 16000
 const FILTER_RULES_MAX_BYTES = 256 * 1024
 // LKG / applied 快照相对覆盖文件的包装预算（F4-1 R3 / P2 返工）：1024 只写这一处。
 const FILTER_WRAPPER_BYTES = 1024
+// TTL 额外包装余量（LKG 的 ttl 键名 + applied 的 ttlStats/nextExpiryAt 诊断字段；条目正文本体已按覆盖文件字节计入）。
+const FILTER_TTL_WRAPPER_BYTES = 1024
 // 预算表里任何标量项的合法上界：整份/读硬顶 ≤ 8 MiB，请求体再多 8 KiB 的余量。
 const FILTER_MAX_LIMIT_VALUE = FILTER_MAX_TOTAL_BYTES + FILTER_REQUEST_BODY_MARGIN_BYTES
 // ── F2-3：### 多行规则的对象爆炸闸（只约束**保存**入参）─────────────────────
@@ -703,7 +705,11 @@ function readFieldMaxLen (field) {
  */
 function computeDerivedReadLimits (input) {
   const opts = input && typeof input === 'object' ? input : {}
-  const hardCap = FILTER_MAX_TOTAL_BYTES + FILTER_WRAPPER_BYTES
+  // 硬顶随调用方包装预算抬升（默认仍 = 8 MiB + 1024；TTL 额外余量不改变既有 1024 口径）。
+  const wrapperCap = Math.max(FILTER_WRAPPER_BYTES,
+    isPositiveSafeInt(opts.lastgoodWrapperBytes) ? opts.lastgoodWrapperBytes : 0,
+    isPositiveSafeInt(opts.appliedWrapperBytes) ? opts.appliedWrapperBytes : 0)
+  const hardCap = FILTER_MAX_TOTAL_BYTES + wrapperCap
   let fallback = false
   const sumOf = (base, wrapper, label) => {
     const total = isPositiveSafeInt(base) && isPositiveSafeInt(wrapper) ? base + wrapper : NaN
@@ -882,6 +888,12 @@ function buildFilterGetPayload (input) {
     applied,
     // 口径对齐（I2/F4-1）：lastGoodUsed 只认运行侧本轮写进 applied.json 的记录。
     lastGoodUsed: appliedLastGoodUsed(applied),
+    // 临时屏蔽词（TTL）：文件里的全部记录 + 服务器当前时刻（前端按服务器时钟算剩余时间，
+    // 不依赖浏览器本地时钟）。此字段不参与 ETag/304 比较（serverNow 每拍都变，见 console 读面）。
+    ttl: {
+      entries: ttlEntriesOf(loaded.ttl),
+      serverNow: Number.isFinite(opts.serverNow) ? Math.floor(opts.serverNow) : Date.now()
+    },
     auditChain: { ok: chain.ok !== false, entries: chain.entries, brokenAt: chain.brokenAt },
     // F2-5：上限与用量（F3 起前端已接：字段计数器与 413 文案都读这里）。
     ...(opts.limits && typeof opts.limits === 'object' ? opts.limits : {})
@@ -935,7 +947,11 @@ function dedupedFieldsOf (filter, deduped) {
 // 读上限 = 读硬顶（FILTER_LIMITS.readMaxBytes）+ 包装预算；写入侧（writeLastGoodFile）用同一常量预检，
 // 绝不产出读不回的文件。派生值的形态/上界校验由 computeDerivedReadLimits 兜住（预算可被外部覆盖，
 // NaN 传给 readSafeTextResult 等于无界读）。
-const DERIVED_READ_LIMITS = computeDerivedReadLimits(FILTER_LIMITS)
+const DERIVED_READ_LIMITS = computeDerivedReadLimits({
+  readMaxBytes: FILTER_LIMITS.readMaxBytes,
+  lastgoodWrapperBytes: FILTER_LIMITS.lastgoodWrapperBytes + FILTER_TTL_WRAPPER_BYTES,
+  appliedWrapperBytes: FILTER_LIMITS.appliedWrapperBytes + FILTER_TTL_WRAPPER_BYTES
+})
 const LASTGOOD_MAX_BYTES = DERIVED_READ_LIMITS.lastgoodMaxBytes
 // 生效快照（filter-rules.applied.json）的读上限：它是覆盖文件的**超集**，不能直接复用
 // FILTER_RULES_MAX_BYTES。比覆盖文件多出：11 个白名单字段按合并结果**补齐**（覆盖文件缺的字段
@@ -956,6 +972,16 @@ const PINGBITIME_MAX_DAYS = 3650000
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
 // 行分隔口径必须与运行期 RuleEngine._splitLines / validateConfig 完全一致（含 <br> 与单独 \r）。
 const LINE_SPLIT_RE = /<br\s*\/?>|\r\n|\r|\n/
+
+// ── 临时屏蔽词（TTL 规则）──────────────────────────────────────────────
+// 覆盖文件顶层可选 ttl：{ schema:1, entries:[{field,line,createdAt,expiresAt}] }。
+// 条目只是「到期后自动删除该行」的预约：行正文仍写在 filter 同一字段里，有效期由 expiresAt 决定。
+// 约束：单条行长度/条数上限、行必须单行且不含控制字符、写入时到期时间必须落在 [1h, 365d]。
+const FILTER_TTL_SCHEMA = 1
+const FILTER_TTL_MAX_ENTRIES = 500
+const FILTER_TTL_LINE_MAX_LEN = 2000
+const FILTER_TTL_MIN_MS = 60 * 60 * 1000
+const FILTER_TTL_MAX_MS = 365 * 24 * 60 * 60 * 1000
 
 // v3.542（CT1-3）：分类屏蔽 `大类:` / `细类:` 前缀行的识别必须与**引擎能力解耦**。
 // 生产控制台（scripts/console.js 的 runtimeFilterDeps）与 qinglong facade 只按名注入
@@ -1071,6 +1097,18 @@ function hasOwn (obj, key) {
   try { return Object.prototype.hasOwnProperty.call(obj, key) } catch (e) { return false }
 }
 
+// 时间注入统一入口：缺省 Date.now()；允许传数字（固定时刻）或函数（每轮取当前时刻）。
+function nowMsOf (value) {
+  try {
+    if (typeof value === 'function') {
+      const n = value()
+      return Number.isFinite(n) ? Math.floor(n) : Date.now()
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) return Math.floor(value)
+  } catch (e) { /* 注入时钟异常时回落系统时钟，不抛穿 */ }
+  return Date.now()
+}
+
 function normalizeKeyword (keyword, { forSnapshot = false } = {}) {
   // 规格 §4.1：keyword 只读、v1 不开放写入，但仍随生效规则一起返回，
   // 避免运行侧出现「规则走覆盖、关键词走代码」的分裂。
@@ -1117,6 +1155,349 @@ function overrideFieldsOf (override) {
     if (hasOwn(over, field) && typeof value === 'string') out[field] = value
   }
   return out
+}
+
+// ── 临时屏蔽词（TTL）纯函数区：形状校验 / 行剔除 / reconcile / 合并 ─────────────
+function emptyTtl () {
+  return { schema: FILTER_TTL_SCHEMA, entries: [] }
+}
+
+function ttlLineKey (line) {
+  return safeString(line).trim().toLowerCase()
+}
+
+function ttlEntryKey (field, line) {
+  return `${safeString(field)}\u0000${ttlLineKey(line)}`
+}
+
+/** 宽松取条目（只认形状正确的条目；结构/写校验由 validateTtl 负责）。不抛错。 */
+function ttlEntriesOf (ttl) {
+  const out = []
+  try {
+    if (!ttl || typeof ttl !== 'object' || Array.isArray(ttl)) return out
+    if (safeGet(ttl, 'schema') !== FILTER_TTL_SCHEMA) return out
+    const list = safeGet(ttl, 'entries')
+    if (!Array.isArray(list)) return out
+    for (const item of list) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const field = safeGet(item, 'field')
+      const line = safeGet(item, 'line')
+      const createdAt = safeGet(item, 'createdAt')
+      const expiresAt = safeGet(item, 'expiresAt')
+      if (typeof field !== 'string' || typeof line !== 'string') continue
+      if (!Number.isSafeInteger(createdAt) || !Number.isSafeInteger(expiresAt)) continue
+      out.push({ field, line, createdAt, expiresAt })
+    }
+  } catch (e) { /* 脏对象不抛穿 */ }
+  return out
+}
+
+function fieldHasRuleLine (fields, field, line) {
+  try {
+    if (!fields || typeof fields !== 'object' || !hasOwn(fields, field)) return false
+    const value = safeGet(fields, field)
+    if (typeof value !== 'string' || value === '') return false
+    const want = ttlLineKey(line)
+    for (const raw of value.split(LINE_SPLIT_RE)) {
+      if (raw.trim().toLowerCase() === want) return true
+    }
+  } catch (e) { return false }
+  return false
+}
+
+function ttlKeysByField (entries, predicate) {
+  const map = new Map()
+  for (const entry of entries) {
+    if (predicate && !predicate(entry)) continue
+    if (!map.has(entry.field)) map.set(entry.field, new Set())
+    map.get(entry.field).add(ttlLineKey(entry.line))
+  }
+  return map
+}
+
+function stripRuleLinesByKeySet (value, keySet) {
+  if (typeof value !== 'string' || !keySet || keySet.size === 0) return { value, removed: 0 }
+  // 保留原分隔符（<br> / CRLF / LF）：删行后按「上一个保留行自己的分隔符」重连，
+  // 不把未动的行统一归一成 \n——否则 filterForHash 文本会漂移（新增 TTL 行就会改 hash）。
+  const pieces = value.split(/(<br\s*\/?>|\r\n|\r|\n)/)
+  const kept = []
+  let removed = 0
+  for (let i = 0; i < pieces.length; i += 2) {
+    const raw = pieces[i]
+    const sepAfter = i + 1 < pieces.length ? pieces[i + 1] : ''
+    if (keySet.has(ttlLineKey(raw))) { removed += 1; continue }
+    kept.push({ line: raw, sepAfter })
+  }
+  if (removed === 0) return { value, removed: 0 }
+  let out = ''
+  for (let i = 0; i < kept.length; i += 1) {
+    if (i > 0) out += kept[i - 1].sepAfter
+    out += kept[i].line
+  }
+  return { value: out, removed }
+}
+
+function stripTtlLinesFromFields (fields, entries, predicate) {
+  const keysByField = ttlKeysByField(entries, predicate)
+  const out = {}
+  if (!fields || typeof fields !== 'object') return out
+  for (const field of FILTER_RULE_FIELDS) {
+    if (!hasOwn(fields, field)) continue
+    const value = safeGet(fields, field)
+    if (typeof value !== 'string') continue
+    const keySet = keysByField.get(field)
+    out[field] = keySet ? stripRuleLinesByKeySet(value, keySet).value : value
+  }
+  return out
+}
+
+function ttlStatsOf (entries, nowMs) {
+  let active = 0
+  let expired = 0
+  let nextExpiryMs = 0
+  for (const entry of entries) {
+    if (entry.expiresAt <= nowMs) { expired += 1; continue }
+    active += 1
+    if (nextExpiryMs === 0 || entry.expiresAt < nextExpiryMs) nextExpiryMs = entry.expiresAt
+  }
+  return { stats: { entries: entries.length, active, expired }, nextExpiryMs }
+}
+
+/**
+ * 对一份「覆盖字段」应用 TTL：剔除已过期条目对应的行（在 validate/compile 之前），
+ * 同时产出 filterForHash（剔除**全部** TTL 管理行，保证到期/物理清理不改变 hash）。
+ * @returns {{filter:Object, filterForHash:Object, ttl:{schema:number,entries:Array}, storedTtl:{schema:number,entries:Array},
+ *   nextExpiryMs:number, ttlStats:{entries:number,active:number,expired:number}}}
+ */
+function applyTtl (filter, ttl, now) {
+  const nowMs = nowMsOf(now)
+  const entries = ttlEntriesOf(ttl)
+  const storedTtl = { schema: FILTER_TTL_SCHEMA, entries: entries.map(e => ({ ...e })) }
+  const expiredFilter = stripTtlLinesFromFields(filter, entries, e => e.expiresAt <= nowMs)
+  const hashFilter = stripTtlLinesFromFields(filter, entries, null)
+  const retained = entries.filter(e => e.expiresAt > nowMs && fieldHasRuleLine(expiredFilter, e.field, e.line))
+  const { stats, nextExpiryMs } = ttlStatsOf(entries, nowMs)
+  return {
+    filter: expiredFilter,
+    filterForHash: hashFilter,
+    ttl: { schema: FILTER_TTL_SCHEMA, entries: retained },
+    storedTtl,
+    nextExpiryMs,
+    ttlStats: stats
+  }
+}
+
+/** 以 filter 为准做 reconcile：丢弃行已不存在的悬空记录（不改行）。 */
+function reconcileTtl (ttl, filter) {
+  const entries = ttlEntriesOf(ttl).filter(e => fieldHasRuleLine(filter, e.field, e.line))
+  return { schema: FILTER_TTL_SCHEMA, entries }
+}
+
+/**
+ * 校验 ttl 形状；forWrite=true 时追加写路径约束：
+ *   · 新条目（或改写过的条目）到期时间距 now 必须在 [1h, 365d]；
+ *   · 新条目对应的行若已是「已有永久规则行」（previousFilter 有该行且 previousTtl 无该记录）则拒绝；
+ *   · 与 previousTtl 中完全一致的旧条目豁免（允许原样回传快过期/已过期条目，随后由 reconcile/到期剔除处理）。
+ * 行不在 filter 里的「悬空」条目不在本函数报错：由 applyTtl/reconcile 丢弃。
+ * 不抛错。
+ * @returns {{ok:true, ttl:{schema:number, entries:Array}}|{ok:false, errors:Array}}
+ */
+function validateTtl (raw, options) {
+  const opts = options && typeof options === 'object' ? options : {}
+  const forWrite = opts.forWrite === true
+  const errors = []
+  const entries = []
+  try {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      addError(errors, 'ttl', 'invalid_ttl', 'ttl 必须是对象（{schema:1, entries:[...]}）')
+      return { ok: false, errors }
+    }
+    let topKeys
+    try { topKeys = Object.keys(raw) } catch (e) { topKeys = null }
+    if (topKeys === null) {
+      addError(errors, 'ttl', 'invalid_ttl', 'ttl 不是可枚举对象')
+      return { ok: false, errors }
+    }
+    for (const key of topKeys) {
+      if (key !== 'schema' && key !== 'entries') addError(errors, 'ttl', 'unknown_ttl_key', `ttl 含未知字段「${key}」`)
+    }
+    if (safeGet(raw, 'schema') !== FILTER_TTL_SCHEMA) {
+      addError(errors, 'ttl', 'invalid_ttl_schema', `ttl.schema 必须为 ${FILTER_TTL_SCHEMA}`)
+    }
+    const listRaw = safeGet(raw, 'entries')
+    if (!Array.isArray(listRaw)) {
+      addError(errors, 'ttl', 'invalid_ttl_entries', 'ttl.entries 必须是数组')
+      return { ok: false, errors }
+    }
+    if (listRaw.length > FILTER_TTL_MAX_ENTRIES) {
+      addError(errors, 'ttl', 'too_many_ttl_entries', `ttl 条目 ${listRaw.length} 条，超过上限 ${FILTER_TTL_MAX_ENTRIES} 条`, { limit: FILTER_TTL_MAX_ENTRIES, actual: listRaw.length })
+    }
+    const nowMs = nowMsOf(opts.now)
+    const prevEntries = ttlEntriesOf(opts.previousTtl)
+    const prevByKey = new Map()
+    for (const e of prevEntries) prevByKey.set(ttlEntryKey(e.field, e.line), e)
+    const prevFilterFields = opts.previousFilter && typeof opts.previousFilter === 'object' ? opts.previousFilter : null
+    const seen = new Set()
+    for (let i = 0; i < listRaw.length; i += 1) {
+      const item = listRaw[i]
+      const at = `ttl.entries[${i}]`
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        addError(errors, 'ttl', 'invalid_ttl_entry', `${at} 必须是对象`)
+        continue
+      }
+      let keys
+      try { keys = Object.keys(item) } catch (e) { keys = null }
+      if (keys === null) {
+        addError(errors, 'ttl', 'invalid_ttl_entry', `${at} 不是可枚举对象`)
+        continue
+      }
+      let bad = false
+      for (const key of keys) {
+        if (key !== 'field' && key !== 'line' && key !== 'createdAt' && key !== 'expiresAt') {
+          addError(errors, 'ttl', 'unknown_ttl_entry_key', `${at} 含未知字段「${key}」`)
+          bad = true
+        }
+      }
+      const field = safeGet(item, 'field')
+      const lineRaw = safeGet(item, 'line')
+      const createdAt = safeGet(item, 'createdAt')
+      const expiresAt = safeGet(item, 'expiresAt')
+      const fieldOk = typeof field === 'string' && FIELD_SET.has(field)
+      if (!fieldOk) {
+        addError(errors, 'ttl', 'invalid_ttl_field', `${at}.field 必须是 11 个规则字段之一`)
+        bad = true
+      }
+      let line = ''
+      if (typeof lineRaw !== 'string') {
+        addError(errors, 'ttl', 'invalid_ttl_line', `${at}.line 必须是字符串`)
+        bad = true
+      } else if (lineRaw.length > FILTER_TTL_LINE_MAX_LEN) {
+        addError(errors, 'ttl', 'ttl_line_too_long', `${at}.line 长度 ${lineRaw.length} 超过上限 ${FILTER_TTL_LINE_MAX_LEN}`, { limit: FILTER_TTL_LINE_MAX_LEN, actual: lineRaw.length })
+        bad = true
+      } else {
+        line = lineRaw.trim()
+        if (line === '') {
+          addError(errors, 'ttl', 'ttl_line_empty', `${at}.line 不能为空`)
+          bad = true
+        } else if (LINE_SPLIT_RE.test(line)) {
+          addError(errors, 'ttl', 'ttl_line_multiline', `${at}.line 必须是单行（不得含换行或 <br>）；多行规则不支持临时屏蔽`)
+          bad = true
+        } else if (CONTROL_CHAR_RE.test(line)) {
+          addError(errors, 'ttl', 'ttl_line_control_char', `${at}.line 含控制字符（仅允许 \\t）`)
+          bad = true
+        }
+      }
+      const createdOk = Number.isSafeInteger(createdAt) && createdAt > 0
+      const expiresOk = Number.isSafeInteger(expiresAt) && expiresAt > 0
+      if (!createdOk) {
+        addError(errors, 'ttl', 'invalid_ttl_created_at', `${at}.createdAt 必须是正的毫秒时间戳`)
+        bad = true
+      }
+      if (!expiresOk) {
+        addError(errors, 'ttl', 'invalid_ttl_expires_at', `${at}.expiresAt 必须是正的毫秒时间戳`)
+        bad = true
+      }
+      if (createdOk && expiresOk && expiresAt <= createdAt) {
+        addError(errors, 'ttl', 'ttl_invalid_window', `${at}.expiresAt 必须晚于 createdAt`)
+        bad = true
+      }
+      let key = null
+      if (fieldOk && line !== '') {
+        key = ttlEntryKey(field, line)
+        if (seen.has(key)) {
+          addError(errors, 'ttl', 'duplicate_ttl_entry', `${at} 与前面的条目重复（${field}：「${line}」）`)
+          bad = true
+        } else {
+          seen.add(key)
+        }
+      }
+      if (bad) continue
+      const prev = key ? prevByKey.get(key) : null
+      const sameAsPrev = Boolean(prev && prev.line.trim() === line && prev.createdAt === createdAt && prev.expiresAt === expiresAt)
+      if (forWrite && !sameAsPrev) {
+        if (opts.submittedFilter && typeof opts.submittedFilter === 'object' &&
+            !fieldHasRuleLine(opts.submittedFilter, field, line)) {
+          addError(errors, 'ttl', 'ttl_line_missing', `新临时条目「${line}」必须同时写入字段 ${field} 的规则行（提交的 filter 里找不到该行）`)
+        }
+        if (prevFilterFields && !prev && fieldHasRuleLine(prevFilterFields, field, line)) {
+          addError(errors, 'ttl', 'ttl_line_already_permanent', `「${line}」已是永久规则行（${field}），不能加为临时屏蔽词；要改成临时请先删除该永久行`)
+        }
+        const remain = expiresAt - nowMs
+        if (remain < FILTER_TTL_MIN_MS) {
+          addError(errors, 'ttl', 'ttl_expires_too_soon', `到期时间距现在不足 ${FILTER_TTL_MIN_MS / 3600000} 小时（至少保留 1 小时）`, { limit: FILTER_TTL_MIN_MS, actual: remain })
+        } else if (remain > FILTER_TTL_MAX_MS) {
+          addError(errors, 'ttl', 'ttl_expires_too_far', `到期时间距现在超过 ${FILTER_TTL_MAX_MS / 86400000} 天`, { limit: FILTER_TTL_MAX_MS, actual: remain })
+        }
+      }
+      entries.push({ field, line, createdAt, expiresAt })
+    }
+  } catch (e) {
+    return { ok: false, errors: [{ field: 'ttl', code: 'invalid_ttl', message: `ttl 校验异常：${safeErrorMessage(e)}` }] }
+  }
+  if (errors.length) return { ok: false, errors }
+  return { ok: true, ttl: { schema: FILTER_TTL_SCHEMA, entries } }
+}
+
+/**
+ * 新增/续期一条临时屏蔽词（只延长 expiresAt，不重复加行）：
+ *   · 同 (field, line) 已存在且新 expiresAt 更大 → 保留原 createdAt、更新 expiresAt（extended=true）；
+ *   · 新 expiresAt 不大于现有值 → 原样返回（unchanged）；
+ *   · 不存在 → 追加（added=true）。
+ * 不抛错；校验失败返回 {ok:false, errors}。行正文由调用方写入 filter（本函数不动文件）。
+ */
+function addTtlEntry (ttl, entry, options) {
+  const opts = options && typeof options === 'object' ? options : {}
+  try {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { ok: false, errors: [{ field: 'ttl', code: 'invalid_ttl_entry', message: 'ttl 条目必须是对象' }] }
+    }
+    const baseEntries = ttlEntriesOf(ttl)
+    const check = validateTtl({ schema: FILTER_TTL_SCHEMA, entries: [entry] }, {
+      forWrite: true,
+      now: opts.now,
+      previousTtl: ttl && typeof ttl === 'object' ? ttl : emptyTtl(),
+      previousFilter: opts.previousFilter
+    })
+    if (!check.ok) return check
+    const normalized = check.ttl.entries[0]
+    const key = ttlEntryKey(normalized.field, normalized.line)
+    const idx = baseEntries.findIndex(e => ttlEntryKey(e.field, e.line) === key)
+    if (idx < 0) {
+      return { ok: true, ttl: { schema: FILTER_TTL_SCHEMA, entries: [...baseEntries, normalized] }, added: true, extended: false, entry: normalized }
+    }
+    const current = baseEntries[idx]
+    if (normalized.expiresAt > current.expiresAt) {
+      const next = baseEntries.slice()
+      next[idx] = { field: current.field, line: current.line, createdAt: current.createdAt, expiresAt: normalized.expiresAt }
+      return { ok: true, ttl: { schema: FILTER_TTL_SCHEMA, entries: next }, added: false, extended: true, entry: next[idx] }
+    }
+    return { ok: true, ttl: { schema: FILTER_TTL_SCHEMA, entries: baseEntries }, added: false, extended: false, entry: current }
+  } catch (e) {
+    return { ok: false, errors: [{ field: 'ttl', code: 'invalid_ttl', message: `ttl 条目处理异常：${safeErrorMessage(e)}` }] }
+  }
+}
+
+/**
+ * 合并生效规则（含 TTL）：filter 为到期剔除后的匹配口径；filterForHash 为剔除全部 TTL 管理行后的 hash 口径；
+ * ttl 保留文件里的全部记录（含已过期/悬空，供控制台展示与 sweep 清理）。
+ */
+function mergeActiveFilterWithTtl ({ defaults, keyword, override, ttl, now } = {}) {
+  const nowMs = nowMsOf(now)
+  const baseOverride = overrideFieldsOf(override)
+  const entries = ttlEntriesOf(ttl)
+  const applied = applyTtl(baseOverride, ttl, nowMs)
+  const merged = mergeActiveFilter({ defaults, keyword, override: applied.filter })
+  const hashMerged = entries.length > 0
+    ? mergeActiveFilter({ defaults, keyword, override: applied.filterForHash })
+    : merged
+  return {
+    filter: merged.filter,
+    keyword: merged.keyword,
+    filterForHash: hashMerged.filter,
+    ttl: { schema: FILTER_TTL_SCHEMA, entries: entries.map(e => ({ ...e })) },
+    nextExpiryMs: applied.nextExpiryMs,
+    ttlStats: applied.ttlStats
+  }
 }
 
 // 逐字段错误：{field, code, message} +（长度/字节这类闸门）{limit, actual}——前端要显示
@@ -1210,7 +1591,7 @@ function validateFilterRules (input, deps, options) {
     return { ok: false, errors }
   }
 
-  const filter = {}
+  let filter = {}
   let filterKeys
   try { filterKeys = Object.keys(rawFilter) } catch (e) { filterKeys = null }
   if (filterKeys === null) {
@@ -1243,6 +1624,50 @@ function validateFilterRules (input, deps, options) {
     filter[field] = value
   }
   if (errors.length) return { ok: false, errors }
+
+  // ---------- 闸门 1b：临时屏蔽词（TTL）结构/窗口/冲突，并在 validate/compile 之前剔除过期行 ----------
+  // options.inheritedTtl：POST 省略 ttl 时保留旧记录；options.trustedTtl：备份恢复/导入不跑「新写入」窗口检查。
+  const nowMs = nowMsOf(options && options.now)
+  let ttlSource
+  let ttlExplicit = false
+  if (hasOwn(input, 'ttl') && safeGet(input, 'ttl') !== undefined) {
+    ttlSource = safeGet(input, 'ttl')
+    ttlExplicit = true
+  } else if (options && hasOwn(options, 'inheritedTtl') && options.inheritedTtl !== undefined) {
+    ttlSource = options.inheritedTtl
+  }
+  let ttlOutput = emptyTtl()
+  if (ttlSource !== undefined) {
+    const ttlForWrite = ttlExplicit && !(options && options.trustedTtl === true)
+    const ttlCheck = validateTtl(ttlSource, ttlForWrite
+      ? {
+          forWrite: true,
+          now: nowMs,
+          previousTtl: options && options.previousTtl,
+          previousFilter: options && options.previousFilter,
+          submittedFilter: filter
+        }
+      : { forWrite: false, now: nowMs })
+    if (!ttlCheck.ok) return { ok: false, errors: ttlCheck.errors }
+    const applied = applyTtl(filter, ttlCheck.ttl, nowMs)
+    let effectiveFilter = applied.filter
+    // 已过期未清理的行不能被显式 ttl 保存「省略旧记录」复活成永久：上一代已过期、本次未以
+    // 未来 expiresAt 续期、且提交 filter 仍含该行的，强制从保存结果里剔除（trustedTtl 的
+    // 备份/导入路径不套用本规则，它们按各自快照语义处理）。
+    if (!(options && options.trustedTtl === true)) {
+      const prevEntries = ttlEntriesOf(options && options.previousTtl)
+      if (prevEntries.length > 0) {
+        const renewedKeys = new Set(
+          ttlCheck.ttl.entries.filter((e) => e.expiresAt > nowMs).map((e) => ttlEntryKey(e.field, e.line))
+        )
+        const resurrected = prevEntries.filter((e) =>
+          e.expiresAt <= nowMs && !renewedKeys.has(ttlEntryKey(e.field, e.line)))
+        if (resurrected.length > 0) effectiveFilter = stripTtlLinesFromFields(effectiveFilter, resurrected, null)
+      }
+    }
+    filter = effectiveFilter
+    ttlOutput = applied.ttl // 仅保留未过期且行仍存在的记录（过期/悬空记录由 reconcile 丢弃）
+  }
 
   // v3.391：自动去重（同一字段内重复行只留第一次，大小写不敏感）。只改落盘/回显的规则正文，
   // 判定语义不变：运行期本来就按 | 连接这些行，重复项等价于同一条规则写了两遍。
@@ -1471,7 +1896,10 @@ function validateFilterRules (input, deps, options) {
   if (!(options && options.fromDisk === true)) {
     let serializedBytes
     try {
-      serializedBytes = Buffer.byteLength(JSON.stringify({ schema: FILTER_RULES_SCHEMA, revision: 0, filter }), 'utf8')
+      const shape = { schema: FILTER_RULES_SCHEMA, revision: 0, filter }
+      // TTL 条目与规则正文同属一份覆盖文件，必须一起计入整份字节预算（否则保存成功、读端超限降级）。
+      if (ttlOutput.entries.length > 0) shape.ttl = ttlOutput
+      serializedBytes = Buffer.byteLength(JSON.stringify(shape), 'utf8')
     } catch (e) {
       return { ok: false, errors: [{ field: 'filter', code: 'serialize_failed', message: `规则无法序列化为 JSON：${safeErrorMessage(e)}` }] }
     }
@@ -1492,7 +1920,7 @@ function validateFilterRules (input, deps, options) {
     }
   }
 
-  return { ok: true, value: filter, wideMatch, deduped }
+  return { ok: true, value: filter, wideMatch, deduped, ttl: ttlOutput }
 }
 
 /**
@@ -1539,7 +1967,13 @@ function parseStoredRules (text) {
   }
   const fields = parseOverrideFields(data.filter)
   if (!fields.ok) return { ok: false, message: `覆盖文件 filter ${fields.message}` }
-  return { ok: true, filter: fields.filter, revision: data.revision }
+  let ttl = emptyTtl()
+  if (hasOwn(data, 'ttl') && safeGet(data, 'ttl') !== undefined) {
+    const ttlCheck = validateTtl(safeGet(data, 'ttl'), { forWrite: false })
+    if (!ttlCheck.ok) return { ok: false, message: `覆盖文件 ttl 不合格：${ttlCheck.errors[0].message}` }
+    ttl = ttlCheck.ttl
+  }
+  return { ok: true, filter: fields.filter, revision: data.revision, ttl }
 }
 
 /**
@@ -1603,12 +2037,16 @@ function deepValidationError (parsed, deps) {
 // 普通文件 + 上限），且按覆盖文件同口径复验（白名单/schema/revision/字符串/长度/控制字符）并
 // 校验内容哈希——任何一项不符都当「没有 LKG」，绝不放宽规则。
 // ============================================================
-function lastGoodHash (filter, revision) {
+function lastGoodHash (filter, revision, ttl) {
   // 规范化：只取白名单字符串字段（顺序固定），revision 归一到非负安全整数 ⇒ 同一份规则恒定同哈希。
-  const canonical = JSON.stringify({
+  // 无 TTL 条目时不加 ttl 键 ⇒ 老文件/无临时屏蔽词的 hash 与旧版逐字相同。
+  const shape = {
     revision: Number.isSafeInteger(revision) && revision >= 0 ? revision : 0,
     filter: overrideFieldsOf(filter)
-  })
+  }
+  const entries = ttlEntriesOf(ttl)
+  if (entries.length > 0) shape.ttl = { schema: FILTER_TTL_SCHEMA, entries }
+  const canonical = JSON.stringify(shape)
   return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex')
 }
 
@@ -1621,18 +2059,21 @@ function warnLastGoodWrite (filePath, detail) {
   console.warn(`⚠️ 过滤规则 LKG 写入失败（本轮规则照常生效，但下一个进程降级时只能回代码默认）：${filePath}：${detail}`)
 }
 
-function writeLastGoodFile (filePath, filter, revision) {
+function writeLastGoodFile (filePath, filter, revision, ttl) {
   if (typeof filePath !== 'string' || filePath === '') return false
   try {
     const override = overrideFieldsOf(filter)
     const revisionValue = Number.isSafeInteger(revision) && revision >= 0 ? revision : 0
-    const hash = lastGoodHash(override, revisionValue)
+    const entries = ttlEntriesOf(ttl)
+    const storedTtl = entries.length > 0 ? { schema: FILTER_TTL_SCHEMA, entries } : undefined
+    const hash = lastGoodHash(override, revisionValue, storedTtl)
     const payload = {
       schema: FILTER_RULES_SCHEMA,
       revision: revisionValue,
       hash,
       override
     }
+    if (storedTtl) payload.ttl = storedTtl
     // F2-1：内容没变就不写盘。旧实现每轮（约 5 s）无条件原子重写一次：81 KB × 17,280 轮/天
     // ≈ 1.4 GB/天写放大，抬到 512 KiB 变 8.8 GB/天、1 MiB 变 18 GB/天。
     // 判据与 applied 同源：先按**内容**比（readLastGood 已复验 hash，故 hash 相等 ⇔ 内容相等），
@@ -1640,7 +2081,7 @@ function writeLastGoodFile (filePath, filter, revision) {
     // 正文，目录被拷贝/解包/手工 chmod 的常见结果）会永久留着，故权限不符一律落到写盘分支。
     // 文件不存在/损坏时 readLastGood 返回 null ⇒ 必然重写（自愈），不会把坏文件当成「已是最新」。
     const prev = readLastGood(filePath)
-    if (prev && lastGoodHash(prev.filter, prev.revision) === hash && isOwnerOnlyFile(filePath)) return true
+    if (prev && lastGoodHash(prev.filter, prev.revision, prev.ttl) === hash && isOwnerOnlyFile(filePath)) return true
     const text = JSON.stringify(payload)
     // 写侧与读侧同口径（读上限 LASTGOOD_MAX_BYTES）：超出就**不写**并留痕，绝不落一个「写成功但
     // readLastGood 永远读不回」的文件。正常形状下这里恒不触发（覆盖文件能读回就 ≤ 上限，包装 +76）；
@@ -1677,8 +2118,14 @@ function readLastGood (filePath) {
     if (!Number.isSafeInteger(data.revision) || data.revision < 0) return null
     const fields = parseOverrideFields(data.override)
     if (!fields.ok) return null
-    if (typeof data.hash !== 'string' || data.hash !== lastGoodHash(fields.filter, data.revision)) return null
-    return { filter: fields.filter, revision: data.revision }
+    let ttl = emptyTtl()
+    if (hasOwn(data, 'ttl') && safeGet(data, 'ttl') !== undefined) {
+      const ttlCheck = validateTtl(safeGet(data, 'ttl'), { forWrite: false })
+      if (!ttlCheck.ok) return null
+      ttl = ttlCheck.ttl
+    }
+    if (typeof data.hash !== 'string' || data.hash !== lastGoodHash(fields.filter, data.revision, ttl)) return null
+    return { filter: fields.filter, revision: data.revision, ttl }
   } catch (e) {
     return null
   }
@@ -1725,10 +2172,11 @@ function readRulesFile (filePath) {
   return storage.readSafeTextResult(filePath, FILTER_LIMITS.readMaxBytes, { openNonBlocking: true })
 }
 
-function corruptResult (defaults, keyword, message, key, lastGoodFile) {
+function corruptResult (defaults, keyword, message, key, lastGoodFile, now) {
   // 损坏降级：优先本目录的 last-known-good（先进程内缓存，其次持久 LKG 文件——后者是「新进程」场景
   // 的唯一来源）；两者都没有才回代码默认。
   // 两种情形都标记 degraded:true + source:'corrupt'，由运行侧做三处告警并跳过 _f 清理/hash 推进。
+  const nowMs = nowMsOf(now)
   let lastGood = key === undefined ? null : lastGoodByDir.get(key)
   if (!lastGood) {
     const persisted = readLastGood(lastGoodFile)
@@ -1736,11 +2184,11 @@ function corruptResult (defaults, keyword, message, key, lastGoodFile) {
       // 读到的持久 LKG 与成功加载同样可信（同口径复验 + 哈希校验）：顺手回填进程内缓存，
       // 免得同一进程的后续轮次每轮重读。损坏读绝不会覆盖进程内已有的合法值（上面的 if 已挡住）。
       lastGood = persisted
-      if (key !== undefined) lastGoodByDir.set(key, { filter: { ...persisted.filter }, revision: persisted.revision })
+      if (key !== undefined) lastGoodByDir.set(key, { filter: { ...persisted.filter }, revision: persisted.revision, ttl: persisted.ttl })
     }
   }
   if (lastGood) {
-    const merged = mergeActiveFilter({ defaults, keyword, override: lastGood.filter })
+    const merged = mergeActiveFilterWithTtl({ defaults, keyword, override: lastGood.filter, ttl: lastGood.ttl, now: nowMs })
     return {
       ...merged,
       // 文件本身不可用：读面不得拿 last-known-good 冒充「文件里有的字段」。
@@ -1752,7 +2200,7 @@ function corruptResult (defaults, keyword, message, key, lastGoodFile) {
       error: { code: 'store_corrupt', message }
     }
   }
-  const merged = mergeActiveFilter({ defaults, keyword })
+  const merged = mergeActiveFilterWithTtl({ defaults, keyword, ttl: emptyTtl(), now: nowMs })
   return {
     ...merged,
     override: {},
@@ -1764,9 +2212,10 @@ function corruptResult (defaults, keyword, message, key, lastGoodFile) {
   }
 }
 
-function loadFilterRulesImpl ({ cacheDir, defaults, keyword, deps, persistLastGood, readFile }) {
+function loadFilterRulesImpl ({ cacheDir, defaults, keyword, deps, persistLastGood, readFile, now }) {
   const paths = filterRulesPaths(cacheDir)
   const key = path.dirname(paths.file)
+  const nowMs = nowMsOf(now)
   // O1：覆盖文件的读取入口可注入（默认模块级 readRulesFile）。唯一用途是让「签名不变 ⇒ 0 次读」
   // 这条契约能被用例按**调用计数**验证，而不是靠「读代码」；生产路径恒不传。
   const readRules = typeof readFile === 'function' ? readFile : readRulesFile
@@ -1792,32 +2241,34 @@ function loadFilterRulesImpl ({ cacheDir, defaults, keyword, deps, persistLastGo
     // 由运行侧下一轮加载负责；读面代删会让 GET /api/config/filter 变成写操作（SYSTEM_CONTRACT:56 零写盘）。
     lastGoodByDir.delete(key)
     if (persistLastGood !== false) removeLastGood(paths.lastgood)
-    const merged = mergeActiveFilter({ defaults, keyword })
+    const merged = mergeActiveFilterWithTtl({ defaults, keyword, ttl: emptyTtl(), now: nowMs })
     return { ...merged, override: {}, source: 'default', revision: 0, degraded: false, lastGoodUsed: false }
   }
   if (read.status !== 'ok') {
     // unsafe（open ELOOP / fstat 非普通文件，确定性）与 tooLarge（确定性）不做重读、直接降级，
     // 且**不隔离**：本模块从不移动/改名任何文件（覆盖文件是用户资产，隔离它等于替用户做决定）；
     // replaced / ioError 已在上面重读过一次，到这里说明仍未恢复。
-    return corruptResult(defaults, keyword, `覆盖文件不可读（${read.status}）`, key, paths.lastgood)
+    return corruptResult(defaults, keyword, `覆盖文件不可读（${read.status}）`, key, paths.lastgood, nowMs)
   }
   const modeCheck = enforceOwnerOnlyMode(paths.file)
-  if (!modeCheck.ok) return corruptResult(defaults, keyword, modeCheck.message, key, paths.lastgood)
+  if (!modeCheck.ok) return corruptResult(defaults, keyword, modeCheck.message, key, paths.lastgood, nowMs)
   const parsed = parseStoredRules(read.text)
-  if (!parsed.ok) return corruptResult(defaults, keyword, parsed.message, key, paths.lastgood)
-  const deepError = deepValidationError(parsed, deps)
-  if (deepError) return corruptResult(defaults, keyword, deepError, key, paths.lastgood)
+  if (!parsed.ok) return corruptResult(defaults, keyword, parsed.message, key, paths.lastgood, nowMs)
+  // 过期 TTL 行必须在深度校验（validate）与编译之前剔除：运行期只看 effective。
+  const applied = applyTtl(parsed.filter, parsed.ttl, nowMs)
+  const deepError = deepValidationError({ ...parsed, filter: applied.filter }, deps)
+  if (deepError) return corruptResult(defaults, keyword, deepError, key, paths.lastgood, nowMs)
 
   // 只有通过（结构 + 可选深度）校验的文件才更新本目录的 last-known-good；损坏读绝不覆盖它。
-  lastGoodByDir.set(key, { filter: { ...parsed.filter }, revision: parsed.revision })
+  lastGoodByDir.set(key, { filter: { ...parsed.filter }, revision: parsed.revision, ttl: parsed.ttl })
   // F4-1：同步落盘一份持久 LKG——控制台 auto-run 每 5 秒 spawn 单轮进程，进程内 Map 对新进程等于不存在。
   // 写失败只告警（本轮规则照常生效，降级兜底质量下降），绝不抛穿本轮。
   // R1-5：控制台的 GET 读面（/api/config/filter、/draft）也走本函数，但它是**纯读**端点
   // （SYSTEM_CONTRACT:27/:56：控制台读取面零写盘）。若在这里无条件落盘，每拍 GET 都会新建/重写
   // filter-rules.lastgood.json，缓存目录对控制台只读时还会每次刷一条「LKG 写入失败」错误。
   // 故写入由调用方显式声明：persistLastGood=false 时一个字节都不写（含删除），运行侧保持默认 true。
-  if (persistLastGood !== false) writeLastGoodFile(paths.lastgood, parsed.filter, parsed.revision)
-  const merged = mergeActiveFilter({ defaults, keyword, override: parsed.filter })
+  if (persistLastGood !== false) writeLastGoodFile(paths.lastgood, parsed.filter, parsed.revision, parsed.ttl)
+  const merged = mergeActiveFilterWithTtl({ defaults, keyword, override: parsed.filter, ttl: parsed.ttl, now: nowMs })
   return {
     ...merged,
     // 与 filter 同源（同一份 parsed.filter）：读面两者必须描述同一次读盘的快照。
@@ -1854,13 +2305,14 @@ function loadFilterRules (options) {
       keyword: opts.keyword,
       deps: opts.deps,
       persistLastGood: opts.persistLastGood,
-      readFile: opts.deps && typeof opts.deps.readRulesFile === 'function' ? opts.deps.readRulesFile : null
+      readFile: opts.deps && typeof opts.deps.readRulesFile === 'function' ? opts.deps.readRulesFile : null,
+      now: opts.now
     })
   } catch (e) {
     // 兜底：读盘/解析/合并的任何未预期异常都收敛成降级结果（绝不杀整轮 run）。
     let lkgFile = ''
     try { lkgFile = filterRulesPaths(opts.cacheDir).lastgood } catch (e2) { lkgFile = '' }
-    return corruptResult(opts.defaults, opts.keyword, `覆盖文件读取异常：${safeErrorMessage(e)}`, key, lkgFile)
+    return corruptResult(opts.defaults, opts.keyword, `覆盖文件读取异常：${safeErrorMessage(e)}`, key, lkgFile, opts.now)
   }
 }
 
@@ -1893,7 +2345,7 @@ function createRulesReuseCache () {
     contentHash: '', // 上一轮健康加载后覆盖文件内容的 sha256（兜底复核基线）
     active: null, // 上一轮的 loadFilterRules 结果（命中时原样返回**同一个对象**）
     rounds: 0, // 本进程本状态已调用轮数（决定何时强制复核）
-    counters: { reused: 0, reloaded: 0, forcedRecheck: 0 }
+    counters: { reused: 0, reloaded: 0, forcedRecheck: 0, expiredReloads: 0 }
   }
 }
 
@@ -1937,7 +2389,13 @@ function loadFilterRulesCached (options) {
   const sameInputs = Boolean(cache.inputs) && cache.inputs.defaults === opts.defaults && cache.inputs.keyword === opts.keyword
   const usable = cache.cacheDir === dirKey && sameInputs && typeof cache.signature === 'string' && cache.signature !== '' &&
     cache.active !== null && cache.active !== undefined && cache.active.degraded !== true
-  if (usable) {
+  // TTL 到期强制重载：签名没变也必须重读，让到期行在「下一轮」即从 effective 剔除（不依赖外部写文件）。
+  const cachedNextExpiry = usable && cache.active && typeof cache.active.nextExpiryMs === 'number' && cache.active.nextExpiryMs > 0
+    ? cache.active.nextExpiryMs
+    : 0
+  const expiryDue = cachedNextExpiry > 0 && nowMsOf(opts.now) >= cachedNextExpiry
+  if (usable && expiryDue) cache.counters.expiredReloads += 1
+  if (usable && !expiryDue) {
     const stat = statRulesSignature(filePath, opts.deps)
     if (stat.status === 'ok' && stat.signature === cache.signature) {
       // 第 1 轮建立基线；之后第 61 / 121 / … 轮强制按内容复核（每 60 轮一次，约 5 分钟）
@@ -2006,7 +2464,29 @@ function sameAppliedContent (prev, next) {
   for (const field of FILTER_RULE_FIELDS) {
     if (safeString(safeGet(prev.filter, field)) !== next.filter[field]) return false
   }
-  return safeString(safeGet(prev.keyword, 'zkt_gjc')) === next.keyword.zkt_gjc
+  if (safeString(safeGet(prev.keyword, 'zkt_gjc')) !== next.keyword.zkt_gjc) return false
+  // TTL 诊断字段（ttlStats/nextExpiryAt）只比**语义**：键序/缺省不算变化，但到期推进/清理必须触发重写快照。
+  const prevStats = ttlStatsSnapshotOf(prev.ttlStats)
+  const nextStats = ttlStatsSnapshotOf(next.ttlStats)
+  if ((prevStats === null) !== (nextStats === null)) return false
+  if (prevStats && (prevStats.entries !== nextStats.entries || prevStats.active !== nextStats.active || prevStats.expired !== nextStats.expired)) {
+    return false
+  }
+  const prevNextExpiry = Number.isSafeInteger(prev.nextExpiryAt) && prev.nextExpiryAt > 0 ? prev.nextExpiryAt : null
+  const nextNextExpiry = Number.isSafeInteger(next.nextExpiryAt) && next.nextExpiryAt > 0 ? next.nextExpiryAt : null
+  return prevNextExpiry === nextNextExpiry
+}
+
+function ttlStatsSnapshotOf (value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const entries = safeGet(value, 'entries')
+  const active = safeGet(value, 'active')
+  const expired = safeGet(value, 'expired')
+  if (!Number.isSafeInteger(entries) || entries <= 0) return null
+  if (!Number.isSafeInteger(active) || active < 0) return null
+  if (!Number.isSafeInteger(expired) || expired < 0) return null
+  if (active + expired !== entries) return null
+  return { entries, active, expired }
 }
 
 const appliedWarned = new Set()
@@ -2031,7 +2511,7 @@ function warnAppliedWrite (filePath, detail) {
  * 每轮都读一次旧快照：进程可能多开（控制台 spawn + 常驻运行），进程内缓存会互相看不见，禁止用它绕过读盘。
  * @returns {boolean} 写入是否成功（失败只返回 false，不抛错）
  */
-function writeAppliedSnapshot ({ cacheDir, filter, keyword, revision, source, hash, lastGoodUsed } = {}) {
+function writeAppliedSnapshot ({ cacheDir, filter, keyword, revision, source, hash, lastGoodUsed, ttlStats, nextExpiryAt } = {}) {
   const paths = filterRulesPaths(cacheDir)
   const snapshotFilter = {}
   for (const field of FILTER_RULE_FIELDS) snapshotFilter[field] = safeString(safeGet(filter, field))
@@ -2047,6 +2527,11 @@ function writeAppliedSnapshot ({ cacheDir, filter, keyword, revision, source, ha
     filter: snapshotFilter,
     keyword: normalizeKeyword(keyword, { forSnapshot: true })
   }
+  // TTL 诊断（只放统计与最近到期时刻，不把条目正文再复制一份进快照）。
+  const stats = ttlStatsSnapshotOf(ttlStats)
+  if (stats) snapshot.ttlStats = stats
+  const nextExpiry = Number.isSafeInteger(nextExpiryAt) && nextExpiryAt > 0 ? nextExpiryAt : 0
+  if (nextExpiry > 0) snapshot.nextExpiryAt = nextExpiry
   // 只有 status==='ok'（文件存在、合法 JSON、schema/revision/filter/keyword 全过校验）才可能判定「内容一致」；
   // missing / invalid / ioError 一律照常重写——损坏的快照要自愈，不能因为「比不出来」就留着。
   // 权限也参与判据：内容一致但目标不是 0600 时不得跳过（理由见函数头注释），直接落到 writeAtomic 重写。
@@ -2146,6 +2631,16 @@ function readAppliedSnapshot (cacheDir) {
   if (snapshotKeyword !== undefined && typeof snapshotKeyword !== 'string') {
     return { status: 'invalid', error: { code: 'invalid_schema', message: '生效快照 keyword.zkt_gjc 必须是字符串' } }
   }
+  // TTL 诊断字段：出现则必须形状正确（旧快照缺省=无 TTL，向后兼容）。
+  if (snapshot.ttlStats !== undefined) {
+    const stats = ttlStatsSnapshotOf(snapshot.ttlStats)
+    if (!stats || stats.entries !== snapshot.ttlStats.entries || stats.active !== snapshot.ttlStats.active || stats.expired !== snapshot.ttlStats.expired) {
+      return { status: 'invalid', error: { code: 'invalid_schema', message: '生效快照 ttlStats 必须是 {entries,active,expired} 且 entries=active+expired' } }
+    }
+  }
+  if (snapshot.nextExpiryAt !== undefined && (!Number.isSafeInteger(snapshot.nextExpiryAt) || snapshot.nextExpiryAt <= 0)) {
+    return { status: 'invalid', error: { code: 'invalid_schema', message: '生效快照 nextExpiryAt 必须是正的毫秒时间戳' } }
+  }
   return { status: 'ok', snapshot }
 }
 
@@ -2218,6 +2713,21 @@ module.exports = {
   filterRulesPaths,
   validateFilterRules,
   mergeActiveFilter,
+  // 临时屏蔽词（TTL）常量/纯函数：形状校验、过期剔除、reconcile、合并、新增/续期
+  FILTER_TTL_SCHEMA,
+  FILTER_TTL_MAX_ENTRIES,
+  FILTER_TTL_LINE_MAX_LEN,
+  FILTER_TTL_MIN_MS,
+  FILTER_TTL_MAX_MS,
+  emptyTtl,
+  ttlEntriesOf,
+  validateTtl,
+  addTtlEntry,
+  applyTtl,
+  // 保分隔符行剥离纯函数：控制台 sweep 物理清理直接复用，避免 split/join 把未动行的 <br>/CRLF 归一成 \n 漂移 hash。
+  stripRuleLinesByKeySet,
+  reconcileTtl,
+  mergeActiveFilterWithTtl,
   loadFilterRules,
   // O1：常驻进程内的「签名不变 ⇒ 复用上一轮 active」入口与它的进程内状态工厂。
   // 状态由调用方（App）持有：本模块不存任何跨轮状态（模块级只有 last-known-good，与既有边界一致）。
