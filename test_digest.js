@@ -2023,6 +2023,208 @@ checkAsync('DR1-7 发送期间队列条目被修订（同 key 新内容）：按
   }
 })
 
+// ==================== v3.562 每斤价接入 ====================
+const PerJin = require('./scripts/xbk-per-jin.js')
+const PER_JIN_OPEN = '<br><span style="color:#e4393c;font-size:14px;font-weight:600">≈'
+const FOOD_CAT = '好单线报-食品饮料-京东'
+const foodNorm = (over) => norm({ catename: FOOD_CAT, ...over })
+
+check('v3.562-1 解析器纯函数口径：computed 给出数值、skip/非食品/无价不猜', () => {
+  const ok = PerJin.evaluate({ title: '沃隆坚果礼盒1.32kg 99.9元', content: '' })
+  assert.strictEqual(ok.status, 'computed')
+  assert.strictEqual(ok.yuan_per_jin, 37.8409)
+  assert.strictEqual(PerJin.evaluate({ title: '无价格线报', content: '随便' }).status, 'skip')
+  assert.strictEqual(PerJin.evaluate({ title: '肥皂 500g 9.9元', content: '' }).status, 'skip')
+  assert.strictEqual(PerJin.evaluate({ title: '', content: '' }).status, 'skip')
+  assert.strictEqual(typeof PerJin.analyze, 'function', '保留 analyze 兼容导出')
+})
+
+check('v3.562-2 computed 在标题下一行、正文之前显示，样式与设计预览一致', () => {
+  const item = foodNorm({ id: 6001, title: '沃隆坚果礼盒1.32kg 99.9元', content: '礼盒装，送礼体面', price: '' })
+  const html = Digest.renderItem(item)
+  const span = `${PER_JIN_OPEN}37.84元/斤</span>`
+  const at = html.indexOf(span)
+  assert.ok(at > 0, `必须显示两位小数每斤价：${html}`)
+  assert.ok(html.includes(`style="${Digest.STYLE.perJin}"`), '样式必须来自 STYLE.perJin')
+  const titleEnd = html.indexOf('</a>')
+  const bodyAt = html.indexOf('礼盒装，送礼体面')
+  assert.ok(titleEnd > 0 && at === titleEnd + '</a>'.length, '每斤价必须紧随标题（标题链接之后）')
+  assert.ok(bodyAt > at, '每斤价必须在正文之前')
+  assert.ok(html.includes('打开原文 ›'), '原文入口照旧')
+})
+
+check('v3.562-3 两位小数：四舍五入到 2 位并补足尾零（5 → 5.00）', () => {
+  const html = Digest.renderItem(foodNorm({ id: 6002, title: '鸡蛋 1kg 10元', content: '', price: '' }))
+  assert.ok(html.includes(`${PER_JIN_OPEN}5.00元/斤</span>`), `必须两位小数：${html}`)
+  const r = PerJin.evaluate({ title: '佳贝艾特中老年羊奶粉400g赠搅拌杯 75元', content: '' })
+  assert.strictEqual(r.status, 'computed')
+  const html2 = Digest.renderItem(foodNorm({ id: 6003, title: '佳贝艾特中老年羊奶粉400g赠搅拌杯 75元', content: '', price: '' }))
+  assert.ok(html2.includes(`${PER_JIN_OPEN}93.75元/斤</span>`), `93.75 必须两位小数：${html2}`)
+})
+
+check('v3.562-4 skip 一律不显示每斤价（无价/非食品/只有体积/拿不准）', () => {
+  for (const title of ['无价格线报', '肥皂 500g 9.9元', '矿泉水 550ml 2元', '玉米8根 拍3件 9.9元']) {
+    const item = foodNorm({ id: 6004, title, content: '正文', price: '' })
+    assert.strictEqual(PerJin.evaluate({ title, content: item.body }).status, 'skip', `应 skip：${title}`)
+    const html = Digest.renderItem(item)
+    assert.ok(!html.includes('元/斤'), `skip 不得显示每斤价：${html}`)
+    assert.ok(!html.includes('#e4393c'), 'skip 不得带入每斤价样式')
+  }
+})
+
+check('v3.562-5 HTML 安全：标题/正文特殊字符照旧全角化，链接与转义不被每斤价破坏', () => {
+  const item = foodNorm({
+    id: 6005,
+    title: '坚果礼盒1.32kg 99.9元 <script>alert(1)</script>',
+    content: '<img src=x onerror=alert(1)>',
+    price: ''
+  })
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), '危险字符不影响每斤价计算')
+  assert.ok(!html.includes('<script>'), '标题脚本标签必须被全角化')
+  assert.ok(!html.includes('<img'), '正文标签必须被全角化')
+  assert.ok(html.includes(`href="${item.url}"`), '标题链接必须原样保留')
+  assert.strictEqual((html.match(/#e4393c/g) || []).length, 1, '每斤价只出现一次')
+})
+
+check('v3.562-6 分条字节计算包含每斤价新增行：多条守恒、不超双预算、html 字节与报告一致', () => {
+  const items = []
+  for (let i = 0; i < 80; i++) {
+    items.push(foodNorm({
+      id: 6100 + i,
+      title: `坚果礼盒1.32kg 99.9元 第${i}条`,
+      content: '正'.repeat(400),
+      price: ''
+    }))
+  }
+  const sorted = Digest.sortItems(Digest.dedupeItems(items))
+  const packed = Digest.packChunks(sorted, metaOf(sorted))
+  assert.ok(packed.count > 1, `必须切成多条才能验证分条预算：${packed.count}`)
+  let total = 0
+  for (const chunk of packed.chunks) {
+    assert.strictEqual(chunk.bytes, Buffer.byteLength(chunk.html, 'utf8'), '报告字节数必须等于实际 HTML 字节')
+    assert.ok(chunk.bytes <= Digest.PACK_LIMIT, `第 ${chunk.index} 条字节超限 ${chunk.bytes}`)
+    assert.ok(chunk.chars <= Digest.CHAR_LIMIT, `第 ${chunk.index} 条字符超限 ${chunk.chars}`)
+    assert.strictEqual((chunk.html.match(/#e4393c/g) || []).length, chunk.items.length, '每条都必须带上自己的每斤价行')
+    total += chunk.items.length
+  }
+  assert.strictEqual(total, 80, `Σ 条目数必须守恒：${total}`)
+  assert.doesNotThrow(() => Digest.verifyPack(packed.chunks, sorted, Digest.PACK_LIMIT), 'verifyPack 不得有违例')
+})
+
+check('v3.562-7 单条超大正文截断时每斤价行仍在且预算守恒', () => {
+  const item = foodNorm({ id: 6200, title: '坚果礼盒1.32kg 99.9元', content: '正'.repeat(30000), price: '' })
+  const packed = Digest.packChunks([item], metaOf([item]))
+  assert.strictEqual(packed.count, 1)
+  const html = packed.chunks[0].html
+  assert.ok(html.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), '截断正文不得丢掉每斤价')
+  assert.ok(html.includes('正文过长已截断'), '正文照旧截断并注明')
+  assert.ok(packed.chunks[0].bytes <= Digest.PACK_LIMIT)
+  assert.strictEqual(packed.chunks[0].bytes, Buffer.byteLength(html, 'utf8'))
+})
+
+check('v3.562-8 解析器分支直测：标题每斤价/规格×件数/买赠/净重/共W/带箱无净重/非食品/异常与≤0', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  // 标题已写每斤价：直接采用，不重复乘件数
+  let x = r('五常大米 5kg 2.7元/斤')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.yuan_per_jin, 2.7, '标题每斤价必须直接采用')
+  // 规格×件数
+  x = r('坚果 500g*2袋 20元')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 1000, '500g*2袋 必须按 1000g 计')
+  assert.strictEqual(x.yuan_per_jin, 10)
+  // 买一送一（重量×2）
+  x = r('牛奶 1kg 买一送一 20元')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 2000, '买一送一 必须按 2 倍重量计')
+  assert.strictEqual(x.yuan_per_jin, 5)
+  // 净重优先 / 共W 作为整单总净重
+  x = r('礼盒 带箱 净重1kg 20元')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 1000, '带箱但有净重时必须用净重')
+  assert.strictEqual(x.yuan_per_jin, 10)
+  x = r('苹果 共2kg 20元')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 2000, '共W 必须作为总净重')
+  assert.strictEqual(x.yuan_per_jin, 5)
+  // 带箱/含箱/毛重且没有净重 → skip
+  x = r('苹果 带箱2.5kg 20元')
+  assert.strictEqual(x.status, 'skip')
+  assert.strictEqual(x.reason, 'gross_weight_only')
+  // 非食品 → skip
+  x = r('洗衣液 2kg 19.9元')
+  assert.strictEqual(x.status, 'skip')
+  assert.strictEqual(x.reason, 'non_food')
+  // 异常 / NaN / ≤0 一律 skip，不抛错
+  for (const bad of [null, undefined, {}, { title: '' }]) {
+    assert.doesNotThrow(() => PerJin.evaluate(bad))
+    assert.strictEqual(PerJin.evaluate(bad).status, 'skip')
+  }
+  assert.strictEqual(r('鸡蛋 1kg 0元').status, 'skip', '0 元不是有效价格')
+  assert.strictEqual(r('鸡蛋 1kg -5元').status, 'skip', '负数价格必须 skip')
+  assert.strictEqual(r('鸡蛋 0元/斤').status, 'skip', '标题每斤价 0 必须 skip')
+  assert.strictEqual(r('鸡蛋 1kg NaN元').status, 'skip', 'NaN 价格必须 skip')
+  assert.strictEqual(r('鸡蛋 1kg 10元').status, 'computed', '正常输入仍可算')
+})
+
+check('v3.562-9 四舍五入进位到 10.00；toFixed(2) 为 0.00 时隐藏整行', () => {
+  const up = Digest.renderItem(foodNorm({ id: 6006, title: '鸡蛋 500g 4.998元', content: '', price: '' }))
+  assert.ok(up.includes(`${PER_JIN_OPEN}5.00元/斤</span>`), `4.998 应四舍五入进位为 5.00：${up}`)
+  const zero = Digest.renderItem(foodNorm({ id: 6007, title: '鸡蛋 500g 0.001元', content: '', price: '' }))
+  assert.ok(!zero.includes('元/斤'), `0.00 不得显示：${zero}`)
+  assert.ok(!zero.includes('#e4393c'), '0.00 不得带入每斤价样式')
+})
+
+check('v3.562-10 来源门槛：仅 好单线报-食品饮料- 显示，更多/生活服务/微博/酷安一律不显示', () => {
+  const title = '沃隆坚果礼盒1.32kg 99.9元'
+  const shown = Digest.renderItem(foodNorm({ id: 6008, title, content: '', price: '' }))
+  assert.ok(shown.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), '食品饮料来源必须显示')
+  for (const catename of ['好单线报-更多-京东', '好单线报-生活服务-京东', '微博线报-京东', '微博超话', '酷安', '好单线报-食品饮料']) {
+    const item = norm({ id: 6009, title, content: '', price: '', catename })
+    assert.strictEqual(item.catename, catename, 'normalizeItem 必须保留原始 catename')
+    const html = Digest.renderItem(item)
+    assert.ok(!html.includes('元/斤'), `${catename} 不得显示每斤价：${html}`)
+    assert.ok(!html.includes('#e4393c'), `${catename} 不得带入每斤价样式`)
+  }
+})
+
+check('v3.562-11 截断只影响展示：标题/正文截断后每斤价仍为原值（18.92 不变成 37.84）', () => {
+  const meta = metaOf([])
+  const pos = { index: 1, count: 1, chunkTotal: 1, chunkSpan: '09:00 – 09:00' }
+  const overhead = { bytes: 0, chars: 0 }
+  // 标题：原条目含“买一送一”（口径 18.92），截断后标题里丢掉该词，仍必须显示 18.92。
+  const title = '坚果礼盒1.32kg 99.9元 ' + '正'.repeat(200) + ' 买一送一'
+  const item = foodNorm({ id: 6010, title, content: '', price: '' })
+  assert.strictEqual(PerJin.evaluate({ title, content: '' }).yuan_per_jin, 18.9205)
+  const fitted = Digest.ensureSingleFits(item, meta, { bytes: 740, chars: 10000 }, pos, overhead)
+  assert.strictEqual(fitted.note, '标题过长已截断')
+  assert.ok(fitted.title.length < title.length, '标题必须确实被截断')
+  const html = Digest.renderItem(fitted)
+  assert.ok(html.includes(`${PER_JIN_OPEN}18.92元/斤</span>`), `截断后仍应为原值 18.92：${html}`)
+  assert.ok(!html.includes('37.84元/斤'), '不得按截断后的标题重算成 37.84')
+  // 正文：原本从正文“共1kg”得到 4.95，正文被截到 0 后仍必须显示 4.95。
+  const content = '正'.repeat(60) + '共1kg' + '正'.repeat(200)
+  const item2 = foodNorm({ id: 6011, title: '苹果 9.9元', content, price: '' })
+  assert.strictEqual(PerJin.evaluate({ title: '苹果 9.9元', content }).yuan_per_jin, 4.95)
+  const fitted2 = Digest.ensureSingleFits(item2, meta, { bytes: 740, chars: 10000 }, pos, overhead)
+  assert.strictEqual(fitted2.note, '正文过长已截断')
+  assert.strictEqual(fitted2.body, '', '正文必须被截断到 0')
+  const html2 = Digest.renderItem(fitted2)
+  assert.ok(html2.includes(`${PER_JIN_OPEN}4.95元/斤</span>`), `正文截断后仍应为原值 4.95：${html2}`)
+})
+
+check('v3.562-12 长数字标题性能：解析前限制标题 512 字，8000/20000 位数字标题均在 100ms 内', () => {
+  for (const n of [8000, 20000]) {
+    const title = '9'.repeat(n) + '元'
+    const start = process.hrtime.bigint()
+    const res = PerJin.evaluate({ title, content: '' })
+    const ms = Number(process.hrtime.bigint() - start) / 1e6
+    assert.ok(ms < 100, `标题 ${n} 位数字耗时 ${ms.toFixed(1)}ms，必须 <100ms`)
+    assert.ok(res && (res.status === 'computed' || res.status === 'skip'))
+  }
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {

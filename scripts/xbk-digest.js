@@ -30,6 +30,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 const http = require('node:http')
 const https = require('node:https')
+// v3.562：每斤价解析器（纯函数，无 IO）。只在 computed 时显示在标题下一行。
+const PerJin = require('./xbk-per-jin')
 
 // WxPusher 单条 content 的硬上限（UTF-8 字节）。分条时主动留 512B 余量：
 // 上限是硬拒绝线，贴线构造一旦上游清洗/追加字符就会整条被拒（审查 N7）。
@@ -96,6 +98,8 @@ const STYLE = {
   // 往正文方向引；再用 margin:-11px 0 抵掉 padding 的排版高度 ⇒ 视觉行高仍是 21px，
   // 不撑高条目、也不在链接下方留空。opacity .68 略低于正文 .74：动作入口不该比正文更重。
   link: 'color:inherit;opacity:.68;font-size:14px;font-weight:600;display:inline-block;padding:11px 0 11px 16px;margin:-11px 0;line-height:21px;white-space:nowrap;text-decoration:none',
+  // v3.562：每斤价独立一行（标题下、正文前）；样式与设计预览一致。
+  perJin: 'color:#e4393c;font-size:14px;font-weight:600',
   notice: 'color:inherit;font-weight:600;font-size:12px',
   rule: 'border:none;border-top:1px solid #949494;margin:12px 0'
 }
@@ -410,6 +414,9 @@ function normalizeItem (raw, baseUrl) {
     nonProse: isNonProseBody(body),
     price: priceText(raw.price),
     cat: shortCat(raw.catename),
+    // v3.562：原始来源分类（如“好单线报-食品饮料-京东”）。每斤价只对食品饮料来源展示，
+    // 渲染侧按此前缀做门槛；normalizeItem 的既有字段（cat）与用法不变。
+    catename: String(raw.catename === undefined || raw.catename === null ? '' : raw.catename),
     url,
     ts,
     date,
@@ -521,6 +528,52 @@ function noteBlock (note) {
   return note ? `<br><span style="${STYLE.notice}">（${safeText(note)}）</span>` : ''
 }
 
+// v3.562：每斤价（元/500g）。解析器只在有把握（computed）时返回数值，其余（skip / 异常）
+// 一律返回空串——拿不准宁可不显示，绝不能推一个算错的价格。只输出数字，不参与 HTML 拼接。
+// 范围门槛：只有来源分类以“好单线报-食品饮料-”开头的条目才显示（更多/生活服务/微博/酷安/
+// 超话等即使解析成功也不展示），口径紧于解析器本身。
+// 缓存只在同一对象且 title/body/catename 未变时命中；ensureSingleFits 的截断副本是每次新建的
+// 对象，不走缓存，而是通过 perJinText 显式携带原条目的每斤价（截断只影响展示，不重算价格）。
+const perJinCache = new WeakMap()
+const PER_JIN_CAT_PREFIX = '好单线报-食品饮料-'
+
+function perJinEligible (item) {
+  return typeof item.catename === 'string' && item.catename.startsWith(PER_JIN_CAT_PREFIX)
+}
+
+function perJinValue (item) {
+  try {
+    if (!item || typeof item !== 'object') return ''
+    // 截断副本：原条目的计算结果已算好并携带过来，绝不用截断后的 title/body 重算。
+    if (typeof item.perJinText === 'string') return item.perJinText
+    if (!perJinEligible(item)) return ''
+    const title = item.title
+    const body = item.body
+    const catename = item.catename
+    const cached = perJinCache.get(item)
+    if (cached && cached.title === title && cached.body === body && cached.catename === catename) return cached.value
+    let value = ''
+    try {
+      const res = PerJin.evaluate({ title, content: body })
+      const amount = res && res.status === 'computed' ? Number(res.yuan_per_jin) : NaN
+      if (Number.isFinite(amount) && amount > 0) value = amount.toFixed(2)
+      // 四舍五入后为 0.00 的极低价不显示（避免推一个“≈0.00元/斤”的假价）。
+      if (value === '0.00') value = ''
+    } catch (e) {
+      value = ''
+    }
+    perJinCache.set(item, { title, body, catename, value })
+    return value
+  } catch (e) {
+    return ''
+  }
+}
+
+function perJinHtml (item) {
+  const value = perJinValue(item)
+  return value ? `<br><span style="${STYLE.perJin}">≈${value}元/斤</span>` : ''
+}
+
 // 完整卡片：时间/分类/价格一行 → 加粗可点标题 → 正文 → 原文入口。
 // 任何条数都不降级；正文是参数墙/链接时只换成一句提示，原文入口照旧（审查 B4）。
 // v3.557：原文入口右对齐、热区 43px（样式在 STYLE.link，负 margin 抵掉 padding 的排版高度）。
@@ -530,7 +583,7 @@ function renderItem (item) {
     ? `<br><span style="${STYLE.notice}">（正文为链接参数，点「打开原文」查看）</span>`
     : (item.body ? `<br><span style="${STYLE.body}">${safeText(item.body).replace(/\n/g, '<br>')}</span>` : '')
   const linkRow = item.url ? `<div style="text-align:right"><a href="${item.url}" style="${STYLE.link}">打开原文 ›</a></div>` : ''
-  return `${metaHtml(item)}<br>${titleHtml(item)}${bodyHtml}${linkRow}${noteBlock(item.note)}`
+  return `${metaHtml(item)}<br>${titleHtml(item)}${perJinHtml(item)}${bodyHtml}${linkRow}${noteBlock(item.note)}`
 }
 
 // 页头：本条条数 + 本条时间范围，再给「第 k/n 条消息」与总量/总范围（审查 B2）。
@@ -665,13 +718,17 @@ function ensureSingleFits (item, meta, limits, pos, overhead) {
         chars: chunkOverheadChars(m, m.index, m.count, m.chunkTotal, m.chunkSpan)
       }
   const budget = { bytes: lim.bytes - pair.bytes, chars: lim.chars - pair.chars }
+  // v3.562：截断只影响展示——先用原条目的 title/body 算出每斤价并随副本携带，
+  // 否则标题/正文截断后重算可能变成另一个价格（30000 字标题丢掉“买一送一”即 18.92→37.84）。
+  const pjText = perJinValue(item)
+  const tag = (candidate) => (candidate.perJinText === pjText ? candidate : { ...candidate, perJinText: pjText })
   const fits = (candidate) => {
-    const html = renderItem(candidate)
+    const html = renderItem(tag(candidate))
     return byteLength(html) <= budget.bytes && charLength(html) <= budget.chars
   }
   if (fits(item)) return item
   const body = String(item.body || '')
-  const bodyFits = (n) => fits({ ...item, body: truncateChars(body, n), note: '正文过长已截断' })
+  const bodyFits = (n) => fits(tag({ ...item, body: truncateChars(body, n), note: '正文过长已截断' }))
   if (bodyFits(0)) {
     let lo = 0
     let hi = countChars(body)
@@ -680,10 +737,10 @@ function ensureSingleFits (item, meta, limits, pos, overhead) {
       const mid = Math.floor((lo + hi) / 2)
       if (bodyFits(mid)) { best = mid; lo = mid + 1 } else hi = mid - 1
     }
-    return { ...item, body: truncateChars(body, best), note: '正文过长已截断' }
+    return tag({ ...item, body: truncateChars(body, best), note: '正文过长已截断' })
   }
   const title = String(item.title || '')
-  const titleFits = (n) => fits({ ...item, title: truncateChars(title, n), body: '', note: '标题过长已截断' })
+  const titleFits = (n) => fits(tag({ ...item, title: truncateChars(title, n), body: '', note: '标题过长已截断' }))
   if (!titleFits(1)) {
     throw new DigestError(`单条内容即使截断标题仍超过上限（${lim.bytes} 字节 / ${lim.chars} 字符），无法构造消息`, 4)
   }
@@ -694,7 +751,7 @@ function ensureSingleFits (item, meta, limits, pos, overhead) {
     const mid = Math.floor((lo + hi) / 2)
     if (titleFits(mid)) { best = mid; lo = mid + 1 } else hi = mid - 1
   }
-  return { ...item, title: truncateChars(title, best), body: '', note: '标题过长已截断' }
+  return tag({ ...item, title: truncateChars(title, best), body: '', note: '标题过长已截断' })
 }
 
 // 区间内的首末时间（items 已按时间升序）。只看首尾：多天 ⇔ 首尾日期不同。

@@ -3647,6 +3647,28 @@ check('DR1-5 removeKeys(keys, expectedDigests)：队列条目内容与已发版�
   } finally { cleanup(dir) }
 })
 
+// ---------------- v3.562：攒批同样显示每斤价 ----------------
+check('v3.562 攒批出口走 renderItem：computed 显示每斤价（标题下、正文前），skip 不显示', () => {
+  const items = [
+    mkRaw(7001, { title: '沃隆坚果礼盒1.32kg 99.9元', content: '礼盒装', price: '', catename: '好单线报-食品饮料-京东' }),
+    mkRaw(7002, { title: '无价格线报', content: '随便写写', price: '' })
+  ]
+  const res = Batch.renderBatch(items, { now: T0900, baseUrl: BASE })
+  const html = res.chunks[0].html
+  const span = '<br><span style="color:#e4393c;font-size:14px;font-weight:600">≈37.84元/斤</span>'
+  const at = html.indexOf(span)
+  assert.ok(at > 0, `攒批必须显示每斤价：${html}`)
+  assert.ok(html.indexOf('</a>') + 4 === at, '每斤价必须紧跟在标题链接之后')
+  assert.ok(html.indexOf('礼盒装') > at, '每斤价必须在正文之前')
+  assert.strictEqual((html.match(/#e4393c/g) || []).length, 1, 'skip 条目不得显示每斤价')
+  // 与汇总共用同一份渲染：同一批条目经两个入口的 HTML 逐字一致。
+  const normalized = items.map((raw) => Digest.normalizeItem(raw, BASE)).filter(Boolean)
+  const digestHtml = Digest.packChunks(Digest.sortItems(Digest.dedupeItems(normalized)), {
+    title: '线报汇总 · 2026-12-07', label: '2026-12-07', total: 2, span: '09:00 – 09:00'
+  }).chunks[0].html
+  assert.ok(digestHtml.includes(span), '汇总侧也必须显示同一行每斤价')
+})
+
 // ==================== 汇总 ====================
 ;(async () => {
   for (const c of asyncCases) {

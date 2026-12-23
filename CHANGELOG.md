@@ -3388,3 +3388,13 @@ PR #462 的门禁收口（不改攒批行为，只修「慢机误红」与静态
 - **控制台 UI**：过滤规则页新增「临时屏蔽词（TTL）」区（11 字段多选、有效期 pill、绝对到期北京时间、倒计时锚点/304 外推、续期/转永久/删除前预览、重复与过期状态、移动端 ≥44px、IME composing 防误提交）；删除确认使用候选 `baseRevision` 并复检 dirty/revision，宽匹配/损坏二次确认弹窗纳入 TTL 忙碌态与单飞守卫；草稿 TTL 按「当前生效规则 + 草稿 patch」合并 reconcile，不丢未改字段。
 - **测试**：`test_filter_store` 144、`test_console` 422、`test_app` 203、`test_filter` 965、`test_check_mutation_ranges` 通过；新增 TTL 到期正证据、缺失用例与前端接线 AST/行为断言。
 - **版本**：`v3-entry` 行段 1-854 → 1-855（版本头新增一行）。
+
+## v3.562
+
+- **每斤价接入正式推送渲染**：新增纯函数解析器 `scripts/xbk-per-jin.js`（`evaluate` / `analyze`，无 IO/联网/依赖，只吃标题与正文文字，不按 id/标题硬编码）；`scripts/xbk-digest.js` 的 `renderItem` 在解析器返回 `computed` 时，于可点标题下一行、正文之前显示 `≈x.xx元/斤`（`#e4393c` / 14px / 600 字重，两位小数），`skip`/拿不准/异常一律不显示；`toFixed(2)` 后为 `0.00` 时隐藏。
+- **来源门槛**：只对 `raw.catename` 以 `好单线报-食品饮料-` 开头的条目显示（更多/生活服务/微博/酷安/超话即使解析成功也不显示）；`normalizeItem` 新增保留原始 `catename` 字段，既有 `cat` 字段与用法不变。
+- **共用一份渲染**：日汇总与攒批（`xbk-batch` 的 `renderBatch`）共用 `renderItem`，两边同时生效；新增行自动进入分条字节/字符预算，Σ条目守恒、`verifyPack` 不变量不变；截断只影响展示——`ensureSingleFits` 在截断前按原条目 `title`/`body` 算好每斤价并随副本携带，标题/正文截断后仍显示原值（不会重算成另一个价格）。
+- **解析口径修正**：忽略「淘金币可抵X元」的抵扣金额、`5kg2袋`/`10斤2袋` 按 2 份乘、正文「2件8斤」按整单总净重、多档并列标题取第一档价；解析前限制标题 512 字/正文 200 字（超长数字标题不再 O(n²)，8000/20000 位均 <100ms）；价格为 0/NaN/非正数或每斤价无效时 skip。
+- **测试**：`test_digest.js` 107 → 119 例（解析器分支直测、computed/skip 口径、标题下正文前位置与样式、两位小数与四舍五入进位、0.00 隐藏、来源门槛、标题/正文截断后仍为原值、HTML 安全与链接、分条字节守恒、长数字标题性能），`test_batch.js` 137 → 138 例（攒批出口同一行每斤价、skip 隐藏）。
+- **门禁登记**：`scripts/xbk-per-jin.js` 在 `check-mutation-ranges.js` 的 `MUTATION_EXEMPT` 中显式登记（纯函数行为由 `test_digest.js` 直测，矩阵未拆该段，豁免理由按实测覆盖改写，未测细分支明确写为缺口）；`v3-entry` 行段 1-855 → 1-856（版本头新增一行）。
+- **文档**：`README.md` / `SYSTEM_CONTRACT.md` / `XBK_DIGEST.md` / `XBK_BATCH.md` 写清每斤价的显示位置、样式、来源门槛与「skip 不显示」的保守口径。

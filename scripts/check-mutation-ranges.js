@@ -252,7 +252,13 @@ const MUTATION_EXEMPT = new Map([
     '与 fs/http/控制台接口强耦合、大量分支是「抓不到就退出码 3/4」的 IO 故障体；v3.545–v3.548 三轮独立复审已把它' +
     '的判定口径逐条钉进 test_digest.js（89 例：分条守恒/字节字符双预算/单条截断/实体注入/参数墙/价格上下文/CLI 端到端），' +
     'v3.549 起又被 test_batch.js 经 renderBatch 直测（同一批条目必须产出与 packChunks 逐字相同的 HTML）。' +
-    '矩阵未拆该段 ⇒ 显式登记为零变异覆盖的已知缺口']
+    '矩阵未拆该段 ⇒ 显式登记为零变异覆盖的已知缺口'],
+  ['scripts/xbk-per-jin.js',
+    '食品每斤价纯函数解析器（正则/单位换算/件数与赠品重量消歧，无 IO、无依赖、不按 id/标题特判）。' +
+    'v3.562 接入 xbk-digest renderItem；test_digest.js 直测了 computed/skip、两位小数与四舍五入进位、0.00 隐藏、' +
+    '来源门槛、标题已写每斤价、规格×件数、买赠、净重/共W、带箱无净重、非食品、异常/NaN/≤0、标题与正文截断保留原值、' +
+    '长数字标题性能；正文消歧的细分支（contentSaysPerUnit / contentTotals / contentCounts 的组合路径）与多规格歧义' +
+    '未逐条覆盖 ⇒ 已知缺口。矩阵未拆该段 ⇒ 显式登记为零变异覆盖的已知缺口']
 ])
 
 // 反向标注：是 mutate 目标、但**不在**运行入口的 require 闭包里的模块，必须写明原因。
