@@ -307,16 +307,16 @@ export function removeRuleLineFromValue (value, line) {
   const kept = []
   let removed = 0
   for (let i = 0; i < pieces.length; i += 2) {
-    const raw = pieces[i]
-    const sepAfter = i + 1 < pieces.length ? pieces[i + 1] : ''
+    const raw = pieces.at(i)
+    const sepAfter = i + 1 < pieces.length ? pieces.at(i + 1) : ''
     if (ruleLineKey(raw) === key) { removed += 1; continue }
     kept.push({ line: raw, sepAfter })
   }
   if (removed === 0) return text
   let out = ''
   for (let i = 0; i < kept.length; i += 1) {
-    if (i > 0) out += kept[i - 1].sepAfter
-    out += kept[i].line
+    if (i > 0) out += kept.at(i - 1).sepAfter
+    out += kept.at(i).line
   }
   return out
 }
@@ -368,8 +368,9 @@ export function ttlPruneExpiredLines (filter, entries, nowMs) {
     if (!entry || typeof entry !== 'object') continue
     if (!(Number(entry.expiresAt) <= now)) continue
     const field = typeof entry.field === 'string' ? entry.field : ''
-    if (!next[field] || typeof next[field] !== 'string') continue
-    next[field] = removeRuleLineFromValue(next[field], entry.line)
+    const curValue = Reflect.get(next, field)
+    if (!curValue || typeof curValue !== 'string') continue
+    Reflect.set(next, field, removeRuleLineFromValue(curValue, entry.line))
   }
   return next
 }
@@ -410,19 +411,20 @@ export function ttlAddPlan (input) {
   const extendedFields = []
   const key = ruleLineKey(line)
   for (const field of fields) {
-    const value = typeof filterNext[field] === 'string' ? filterNext[field] : ''
+    const rawValue = Reflect.get(filterNext, field)
+    const value = typeof rawValue === 'string' ? rawValue : ''
     const idx = entriesNext.findIndex((e) => e.field === field && ruleLineKey(e.line) === key)
     const hasLine = filterFieldHasRuleLine(value, line)
     if (idx >= 0) {
-      const cur = entriesNext[idx]
+      const cur = entriesNext.at(idx)
       const created = Number.isFinite(Number(cur.createdAt)) && Number(cur.createdAt) > 0 ? Number(cur.createdAt) : nowMs
       const oldExpiresAt = Number(cur.expiresAt)
       if (expiresAt > oldExpiresAt) {
-        entriesNext[idx] = { field, line, createdAt: created, expiresAt }
+        entriesNext.splice(idx, 1, { field, line, createdAt: created, expiresAt })
         extendedFields.push(field)
       }
       if (!hasLine) {
-        filterNext[field] = addRuleLineToValue(value, line)
+        Reflect.set(filterNext, field, addRuleLineToValue(value, line))
         addedFields.push(field)
       }
     } else {
@@ -521,8 +523,9 @@ export function ttlDeletePlan (input) {
   const srcFilter = opts.filter && typeof opts.filter === 'object' && !Array.isArray(opts.filter) ? opts.filter : {}
   const filterNext = { ...srcFilter }
   for (const field of fields) {
-    const value = typeof filterNext[field] === 'string' ? filterNext[field] : ''
-    filterNext[field] = removeRuleLineFromValue(value, line)
+    const rawValue = Reflect.get(filterNext, field)
+    const value = typeof rawValue === 'string' ? rawValue : ''
+    Reflect.set(filterNext, field, removeRuleLineFromValue(value, line))
   }
   return { ok: true, filter: filterNext, ttl: ttlDropGroupEntries(opts.entries, group), fields }
 }

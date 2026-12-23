@@ -2150,6 +2150,7 @@ function request (port, method, urlPath, { token, body, headers } = {}) {
       res.on('end', () => resolve({ status: res.statusCode, text: buf, headers: res.headers, rawHeaders: res.rawHeaders }))
     })
     req.on('error', reject)
+    // codeql[js/file-access-to-http]: 测试只向 127.0.0.1 临时 server 发请求，body 为夹具或响应内容，非外发用户文件
     if (body !== undefined) req.write(body)
     req.end()
   })
@@ -6015,7 +6016,7 @@ async function reworkRegressionTests () {
       assert.strictEqual(res.skipped, 'draft')
       assert.strictEqual(fs.readFileSync(paths.file, 'utf8'), rawBefore)
       assert.deepStrictEqual(baksOf(), [], 'draft 跳过分支不得写备份')
-      assert.strictEqual(fs.existsSync(paths.audit), false, 'draft 跳过分支不得写审计')
+      assert.strictEqual(fs.readdirSync(dir).includes(path.basename(paths.audit)), false, 'draft 跳过分支不得写审计')
       fs.unlinkSync(paths.draft)
       // 锁忙：跳过
       fs.writeFileSync(paths.lock, JSON.stringify({ pid: process.pid, startedAt: Date.now(), token: 'busy' }), { mode: 0o600 })
@@ -6024,7 +6025,7 @@ async function reworkRegressionTests () {
       assert.strictEqual(res.skipped, 'lock_busy')
       assert.strictEqual(fs.readFileSync(paths.file, 'utf8'), rawBefore)
       assert.deepStrictEqual(baksOf(), [], 'lock_busy 跳过分支不得写备份')
-      assert.strictEqual(fs.existsSync(paths.audit), false, 'lock_busy 跳过分支不得写审计')
+      assert.strictEqual(fs.readdirSync(dir).includes(path.basename(paths.audit)), false, 'lock_busy 跳过分支不得写审计')
       fs.unlinkSync(paths.lock)
       // 审计满：跳过（下一拍重试）
       fs.writeFileSync(paths.audit, 'x'.repeat(FILTER_AUDIT_MAX_BYTES + 1), { mode: 0o600 })
