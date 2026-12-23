@@ -2399,6 +2399,96 @@ check('v3.563-10 无分隔符 gNN袋 默认整单总重（每袋价信号才乘�
   assert.strictEqual(x.yuan_per_jin, 10)
 })
 
+check('v3.564-1 range weight lower bound and xN', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+
+  x = r('\u6e1d\u5fc3\u91cd\u5e86\u8363\u660c\u5364\u9e452.5\u65a4-2.7\u65a4 69.9\u5143', 'JD\u81ea\u8425 \u6e1d\u5fc3 \u91cd\u5e86\u8363\u660c\u5364\u9e452.5\u65a4-2.7\u65a4 \u2014\u201469.9\u5143\u5305\u90ae \u964d\u4ef7\u4e86\u9001\u9e45\u809d\u9e45\u5fc3\uff0c\u6bcf\u5929\u73b0\u5364\u65b0\u9c9c\u76f4\u53d1')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 1250)
+  assertClose(x.yuan_per_jin, 27.96)
+
+  x = r('\u4eac\u9c9c\u751f\u6d77\u5357\u897f\u5dde\u5bc6\u74dc1-2\u7c92\u51714.5-5.5\u65a4 19.9\u5143', '\u5feb\u203c\u4eac\u9c9c\u751f\u6d77\u5357\u897f\u5dde\u5bc6\u74dc1-2\u7c92\u51714.5-5.5\u65a4\ud83d\udcb019.9')
+
+  assert.strictEqual(x.total_weight_g, 2250)
+  assertClose(x.yuan_per_jin, 4.4222)
+
+  x = r('\u4f5f\u521b\u65b0\u9c9c\u5934\u832c\u9ec4\u7cef\u7389\u7c73250-280g*10\u68d2 18.9\u5143', '\u9ec4\u7cef\u7389\u7c73\u597d\u4ef7\u6765\u5566\ud83d\udc9718.9\ud83d\udcb0\u4f5f\u521b \u65b0\u9c9c\u5934\u832c\u9ec4\u7cef\u7389\u7c73250-280g\u221710\u68d2\u62cd*\u62981.89\u4e93/\u68d2 \u5934\u832c\u65b0\u9c9c\u91c7\u6458*\u7cef\u9999\u8f6f\u751c \u84b8\u716e\u5373\u98df\u5e97\u94fa\uff1a\u4f5f\u5c0f\u6ee1\u65d7\u8230\u5e97\uff08\u751f\u9c9c\uff09\u53bb\u8d2d\u4e70\uff1a')
+
+  assert.strictEqual(x.total_weight_g, 2500)
+  assertClose(x.yuan_per_jin, 3.78)
+})
+
+check('v3.564-2 count and packaging rules', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+
+  x = r('\u9648\u514b\u660e\u9762\u6761\u8f6f\u5f39\u6708\u7259100g\u62cd10\u4ef6\u53d114\u5305 18.9\u5143', '\u6dd8\u5b9d\u9648\u514b\u660e\u65d7\u8230\u5e97\u9648\u514b\u660e\u9762\u6761\u8f6f\u5f39\u6708\u7259100g\uff0c\u62cd10\u4ef6\u53d114\u5305\uff0c\u5b9e\u4ed818.9\u5143\uff0c\u6298\u54081.3\u5143/\u5305\u3002\u4e0b\u5355\uff1a')
+
+  assert.strictEqual(x.total_weight_g, 1400)
+  assertClose(x.yuan_per_jin, 6.75)
+
+  x = r('\u7c73\u76ca\u5eb7\u9655\u5317\u4e00\u7ea7\u7eff\u8c46500g2\u888b 11.9\u5143', '11.9\u5143 \u7c73\u76ca\u5eb7 \u9655\u5317\u4e00\u7ea7\u7eff\u8c46 500g 2\u888b')
+
+  assert.strictEqual(x.total_weight_g, 1000)
+  assertClose(x.yuan_per_jin, 5.95)
+
+  x = r('\u4e09\u5168\u704c\u6c64\u6c34\u997a1kg*5\u888b\u62cd5\u4ef6 44.50\u5143', 'JD\u301044.50/\u62cd5\u4ef6\u3011\u4e09\u5168.\u704c\u6c64\u7cfb\u5217\u6c34\u997a\uff0c\u62cd5\u4ef6\u5171\u53d11kg*5\u888b\uff0c\u6709\u732a\u8089\u9999\u83c7\u3001\u97ed\u83dc\u9e21\u86cb\u7b49\u51714\u4e2a\u53e3\u5473\u53ef\u9009\uff0c\u62988.90\u5143/\u888b\uff0c\u975ePlus\u4f1a\u5458\u4e5f\u5305\u90ae')
+
+  assert.strictEqual(x.total_weight_g, 5000)
+  assertClose(x.yuan_per_jin, 4.45)
+
+  x = r('\u559c\u4e4b\u90ce\u6447\u6447\u679c\u51bb117g*7\u6876 \u62cd7\u4ef6 18.8\u5143', '2.4\u5143/\u6876\u901f\u203c\u7ebf\u4e0b\u4e00\u6876\u5c31\u89815\u5143\u62cd7\u4ef618.8\u5143\uff01\u996d\uff12\u8679\u7b23\uff1d16.8\u5143\u3010\u559c\u4e4b\u90ce\u3011\u6447\u6447\u679c\u51bb117g*7\u6876\u4e0b\u5355:\u2600\u8fb9\u6447\u8fb9\u5403\uff01QQ\u5f39\u5f39\u8001\u5473\u9053\uff5e')
+
+  assert.strictEqual(x.total_weight_g, 819)
+  assertClose(x.yuan_per_jin, 11.4774)
+
+  x = r('\u5341\u6708\u7a3b\u7530\u5373\u98df\u4f4eGI\u6c34\u679c\u751c\u7389\u7c73\u7c9280g*8\u888b 6\u5143', '2\u4ef6\uff0c\u6bcf\u4ef66\uff0c(28\u53cd22\u5361) \u5341\u6708\u7a3b\u7530 [\u5373\u98df]\u4f4eGI\u6c34\u679c\u751c\u7389\u7c73\u7c92 80g*8\u888b \u4f4e\u8102\u65e9\u9910 \u6742\u7cae\u7c97\u7cae\u793c\u76d2\u200b\u200b\u200b')
+
+  assert.strictEqual(x.total_weight_g, 640)
+  assertClose(x.yuan_per_jin, 4.6875)
+
+  x = r('\u9648\u514b\u660e \u8f6f\u5f39\u6708\u7259\u9762 100g*10\u888b 1.89\u5143/\u4ef6', '\u5e97\u94fa\uff1a\u9648\u514b\u660e\u65d7\u8230\u5e97 ,\u5546\u54c1\u9762\u4ef79.99\u5143 \u9886\u5238\uff1a \u52a0\u8d2d\uff1a\u8d2d\u4e70 10 \u4ef6 \u5b9e\u4ed8\uff1a18.9\u5143 ( \u5b9e\u4ed8\u5355\u4ef61.89\u5143 ) \u53bb\u8d2d\u4e70\uff1a')
+
+  assert.strictEqual(x.total_weight_g, 1000)
+  assertClose(x.yuan_per_jin, 0.945)
+
+  x = r('\u601d\u5ff5\u5361\u901a\u732a\u732a\u5976\u9ec4\u5305300g\u00d710\u53ea 6.87\u5143', '\u552e\u4ef721.9\u5143\uff0c\u8fdb\u94fe\u63a5\u4efb\u90096\u4ef6\uff0810\u591a\u79cd\u53ef\u9009\uff09\uff0c\u51d1\u53551\u4ef6\uff0c\u9886\u6ee1131-71\u5238\uff0c\u9ed1\u4e94\u5238\u6ee1200-20\uff0c\u5171\u8fd46\u5143\u8d85\u5e02\u5361\uff0c\u5230\u624b\u4ef741.23\u5143\uff0c\u62986.87\u5143/\u888b\uff0c\u624b\u6162\u65e0\uff5e \u9886\u5238\uff1a\u6ee1131\u5143\u51cf71\u5143\u5238\uff0c\u6ee1200\u5143\u51cf20\u5143\u5238\uff08\u5546\u54c1\u8be6\u60c5\u9875\uff09\uff0c\u6d3b\u52a8\uff0c\u4e0b\u5355\u8fd4\u8d85\u5e02\u53616 \u52a0\u8d2d\uff1a\uff0c\u51d1\u5355\uff0c\uff0c\uff0c\u4e0b\u5355\uff0c\u5b9e\u4ed847.23\u5143\uff0c \u53bb\u8d2d\u4e70\uff1a')
+
+  assert.strictEqual(x.total_weight_g, 300)
+  assertClose(x.yuan_per_jin, 11.45)
+
+  x = r('\u6e7e\u4ed4\u7801\u5934\u7389\u7c73\u852c\u83dc\u732a\u8089\u6c34\u997a300g\u4efb\u90099\u4ef6 79.9\u5143', '\u6e7e\u4ed4\u7801\u5934\u65e9\u9910\u964d\u4ef7\u5566\ud83d\udc97\u6e7e\u4ed4\u7801\u5934\u65e9\u9910\u4efb\u9009\u6c34\u997a/\u5305\u5b50/\u9992\u5934/\u6c64\u5706/\u9984\u9968\u7b49\u4efb\u90099\u4ef679.9\ud83d\udcb0\uff0c\u90011\u4ef6\uff0c\u62987.9/\u4ef6\u9886\u62cd*\u65e9\u9910\u591a\u54c1\u7c7b\u4efb\u9009\u84b8\u716e\u7686\u5b9c\ud83e\udd5f\u5e97\u94fa\uff1a\u6e7e\u4ed4\u7801\u5934\u5b98\u65b9\u65d7\u8230\u5e97\uff08\u751f\u9c9c\uff09\u53bb\u8d2d\u4e70\uff1a')
+
+  assert.strictEqual(x.total_weight_g, 3000)
+  assertClose(x.yuan_per_jin, 13.3167)
+
+  // N包*W 无规格描述：单包<200g 的小包装按 N×W（5包*80g=400g），不当作整单单包 80g。
+  x = r('河南夏邑龙口宴粉丝5包*80g 9.9元', '河南正宗夏邑龙口宴粉丝5包*80g到手价：9.9元下单：严选优质原料')
+  assert.strictEqual(x.total_weight_g, 400)
+  assertClose(x.yuan_per_jin, 12.375)
+})
+
+check('v3.564-3 gross body weight without net', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x = r('N ONE\u7ea2\u9999\u9165\u68a89-10\u65a4 15.9\u5143', '\u7ea2\u9999\u9165\u68a89-10\u65a4\u5e26\u7bb115.9 \u200b\u200b\u200b')
+  assert.strictEqual(x.status, 'skip')
+  assert.strictEqual(x.reason, 'gross_weight_only')
+  x = r('\u7ea2\u9999\u9165\u68a8\u5e26\u7bb15\u65a4\u88c5 9.8\u5143', '\u5e26\u7bb15\u65a4\uff0c\u51c0\u91cd4.5\u65a4')
+  assert.strictEqual(x.status, 'computed')
+  assertClose(x.yuan_per_jin, Math.round(9.8 / 4.5 * 10000) / 10000)
+})
+
+check('v3.564-4 title per-jin vs body per-jin conflict', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content })
+  let x = r('\u798f\u4e34\u95e85kg*4\u888b 1.9\u5143/\u65a4', '\u5b9e\u4ed82.3\u5143/\u65a4')
+  assert.strictEqual(x.status, 'skip')
+  assert.strictEqual(x.reason, 'price_conflict')
+  x = r('\u798f\u4e34\u95e85kg*4\u888b 1.9\u5143/\u65a4', '\u5230\u624b1.9\u5143/\u65a4')
+  assert.strictEqual(x.status, 'computed')
+  assertClose(x.yuan_per_jin, 1.9)
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {

@@ -245,8 +245,8 @@ function parsePrice (title) {
   t = t.replace(/淘金币\s*(?:可\s*抵(?:扣)?|抵(?:扣)?)\s*\d+(?:\.\d+)?\s*元(?:起)?/g, '')
   // 否定式/负数价格（“-5元”）不是有效商品价；否则末尾正则会把 5 当价格。
   if (/(?:^|[^0-9])-\s*\d+(?:\.\d+)?\s*元\s*$/.test(t)) return null
-  let m = /(\d+(?:\.\d+)?)\s*元\s*\/\s*(?:件|袋|盒|包|瓶|箱|罐|个|只|提|桶)\s*$/.exec(t)
-  if (m) return { price: num(m[1]), unitTail: true }
+  let m = /(\d+(?:\.\d+)?)\s*元\s*\/\s*(件|袋|盒|包|瓶|箱|罐|个|只|提|桶)\s*$/.exec(t)
+  if (m) return { price: num(m[1]), unitTail: true, tailUnit: m[2] }
   m = /(\d+(?:\.\d+)?)\s*元(?:\s*\d+\s*(?:件|袋|盒|包|瓶|罐|桶|箱|提|个|只|份))?\s*$/.exec(t)
   if (m) return { price: num(m[1]), unitTail: false }
   // 多档价格（两个商品并列）：取第一个主价（排除 折X元/单位、+X元抵扣）
@@ -364,18 +364,35 @@ function parseWeightCore (rawTitle) {
     }, extra || {}))
   }
 
-  // 2.55) 区间重量×条数（“400g-500g×3条 / 750g-780g×2只”）：取下限×条数（保守口径）。
-  //       旧口径把 400g 与 500g×3条 当两个不同候选 → 歧义弃算（或正文只抓 400g 漏乘条数）。
+  // 2.55) 区间重量（“400g-500g×3条 / 750g-780g×2只 / 2.5斤-2.7斤 / 250-280g×10棒”）：
+  //       一律取下限（保守口径）；有 ×N 条/只/袋 时再乘 N。旧口径只处理带 ×N 的
+  //       “W1-W2×N”，普通区间会当多个重量 skip，或误取上限把每斤价压低。
+  //       v3.564：无分隔符的两段单位（W1u-W2u）和共享单位（N1-N2u）都覆盖。
   {
-    const rangeRe = new RegExp(W_SRC + '\\s*[-~—–]\\s*' + W_SRC +
-      '(?:\\s*[*×xX＊]\\s*(\\d+)\\s*(条|只|个|袋|盒|包|瓶|罐|桶))', 'g')
+    const tail = '(?:\\s*[*×xX＊]\\s*(\\d+)\\s*(条|只|个|袋|盒|包|瓶|罐|桶|棒))?'
+    const rangeRe = new RegExp(W_SRC + '\\s*[-~—–]\\s*' + W_SRC + tail, 'g')
     let rm
     while ((rm = rangeRe.exec(t))) {
       if (consumed[rm.index]) continue
       const lower = num(rm[1]) * UNIT_G[rm[2]]
-      const n = parseInt(rm[5], 10)
-      addCandidate(lower, n, rm[0] + '（区间取下限×' + n + '）', { multUnit: rm[6] })
+      const n = rm[5] ? parseInt(rm[5], 10) : 1
+      const note = rm[5]
+        ? rm[0] + '（区间取下限×' + n + '）'
+        : rm[0] + '（区间取下限）'
+      addCandidate(lower, n, note, { multUnit: rm[6] || null })
       markConsumed(consumed, rm.index, rangeRe.lastIndex)
+    }
+    const sharedRangeRe = new RegExp(
+      '(?<![\\d.])(\\d+(?:\\.\\d+)?)\\s*[-~—–]\\s*(\\d+(?:\\.\\d+)?)\\s*(' + UNIT_ALT + ')' + tail, 'g')
+    while ((rm = sharedRangeRe.exec(t))) {
+      if (consumed[rm.index]) continue
+      const lower = num(rm[1]) * UNIT_G[rm[3]]
+      const n = rm[4] ? parseInt(rm[4], 10) : 1
+      const note = rm[4]
+        ? rm[0] + '（区间取下限×' + n + '）'
+        : rm[0] + '（区间取下限）'
+      addCandidate(lower, n, note, { multUnit: rm[5] || null })
+      markConsumed(consumed, rm.index, sharedRangeRe.lastIndex)
     }
   }
 
@@ -427,7 +444,7 @@ function parseWeightCore (rawTitle) {
     let multUnit = null
     while (pos < t.length) {
       const rest = t.slice(pos)
-      const mm = /^\s*[*×xX＊]\s*(\d+)\s*(?:(袋|盒|包|瓶|罐|桶|箱|件|提|组|杯|串|支|根|条|枚|颗|只|个|片|对|粒))?/.exec(rest)
+      const mm = /^\s*[*×xX＊]\s*(\d+)\s*(?:(袋|盒|包|瓶|罐|桶|箱|件|提|组|杯|串|支|根|条|枚|颗|只|个|片|对|粒|棒))?/.exec(rest)
       if (!mm) break
       // 避免把 “* 3.5” 的小数拆开；(?!) 由 \d+ 后紧跟 '.' 判断
       if (mm[2] === undefined && /^\s*\./.test(rest.slice(mm[0].length))) break
@@ -459,11 +476,16 @@ function parseWeightCore (rawTitle) {
   //      （“2包*480g” 通常指 2 包共 480g，不乘）
   BEFORE_RE.lastIndex = 0
   while ((m = BEFORE_RE.exec(t))) {
-    if (consumed[m.index + m[0].length - 1]) continue
+    if (consumed[m.index]) continue
     const unit = m[2]
     const desc = m[3] || ''
     const pieceUnit = /^(支|根|条|枚|颗|只|个|片|对)$/.test(unit)
-    if (!pieceUnit && !desc.trim()) continue
+    if (!pieceUnit && !desc.trim()) {
+      // v3.564：“N包*W”无规格描述：小包装（单包 <200g，如 5包*80g）按 N×W；
+      // 大规格（如 2包*480g 豆奶粉）按整单总重，与旧金标一致。
+      const base0 = num(m[4]) * UNIT_G[m[5]]
+      if (!/^(袋|包|盒|罐|瓶|桶|箱|提|杯|串|组)$/.test(unit) || base0 >= 200) continue
+    }
     const cnt = parseInt(m[1], 10)
     const base = num(m[4]) * UNIT_G[m[5]]
     addCandidate(base, cnt, m[0], { multUnit: unit })
@@ -840,6 +862,18 @@ function evaluate (input) {
     if (/金币|足迹|拍下/.test(title) && !parseWeight(title)) {
       return skip('no_weight', '每斤价只出现在页面噪声文案里，且没有重量')
     }
+    // v3.564：标题明写每斤价，正文又明确“实付/到手/才/折合 X元/斤”且与标题不一致（>10%）
+    // 时无法判定哪个是成交口径 —— 宁可不显示也不显示错价，skip 而不是押任一边。
+    {
+      const cq = /(?:实付|到手|才|最终|折合)\s*[¥￥]?\s*(\d+(?:\.\d+)?)\s*(?:元\s*)?(?:\/\s*斤|一斤|每斤)/g
+      let qm
+      while ((qm = cq.exec(content))) {
+        const q = num(qm[1])
+        if (q > 0 && Math.abs(q - pj) > Math.max(0.05, pj * 0.1)) {
+          return skip('price_conflict', '标题每斤价 ' + pj + ' 与正文到手每斤价 ' + q + ' 冲突')
+        }
+      }
+    }
     return {
       status: 'computed',
       yuan_per_jin: round4(pj),
@@ -850,12 +884,16 @@ function evaluate (input) {
     }
   }
 
-  // 带箱/含箱/毛重：必须有净重
-  const hasGross = GROSS_RE.test(title)
+  // 带箱/含箱/毛重：必须有净重（正文也写“带箱X斤”而标题/正文都没净重时同样 skip）
+  const hasGross = GROSS_RE.test(title) || GROSS_RE.test(content)
   let netInfo = null
   if (hasGross) {
     const tClean = title.replace(FRUIT_SIZE_RE, ' 单果 ').replace(NOISE_RE, ' ')
     netInfo = parseNet(tClean)
+    if (!netInfo && /净重/.test(content)) {
+      const cClean = content.replace(FRUIT_SIZE_RE, ' 单果 ').replace(NOISE_RE, ' ')
+      netInfo = parseNet(cClean)
+    }
     if (!netInfo) {
       return skip('gross_weight_only', '只有带箱/含箱/毛重，未给净重')
     }
@@ -982,7 +1020,9 @@ function evaluate (input) {
   if (w && !w.fixedTotal && (w.mult || 1) > 1 && /^(袋|包)$/.test(w.multUnit || '')) {
     const ns = /(\d+(?:\.\d+)?)\s*(?:g|G|克)(\d+)\s*(袋|包)/.exec(title)
     if (ns && parseInt(ns[2], 10) === w.mult && ns[3] === w.multUnit &&
-      w.baseG >= 100 && w.baseG / w.mult >= 10) {
+      w.mult >= 4 && w.baseG >= 100 && w.baseG / w.mult >= 10) {
+      // v3.564：仅 4 袋以上才默认“整单总重内的内袋数”；“500g2袋/900g3袋”这类
+      // 2~3 袋无分隔符是小零售包装规格（每袋 W×N），旧口径会误压成单袋重量。
       let contentPerBag = false
       const bagRes = [
         new RegExp('(?:折合?|合)?\\s*(\\d+(?:\\.\\d+)?)\\s*元?\\s*/\\s*' + w.multUnit, 'g'),
@@ -1077,6 +1117,12 @@ function evaluate (input) {
       tcApplied = true
     } else if (tc.kind === 'shipped') {
       // “拍1发3袋”：发货件数已经体现在重量倍率里，不能再乘一次。
+      // v3.564：“100g拍10件发14包”这类标题重量是单包重、包装倍率仍为 1 时，
+      // 必须按发货件数 14 包计重（旧口径只标记已处理，导致重量只剩 100g）。
+      if (!w.fixedTotal && baseMult === 1 && tc.n > 1 && tc.n <= 60) {
+        mult = tc.n
+        w = Object.assign({}, w, { mult: tc.n, g: w.baseG * tc.n, source: (w.source || '') + '×' + tc.n })
+      }
       tcApplied = true
     } else if (w.multUnit === '件') {
       // “70g 9件”“720g 3件”：W×件数本身就是标题的件数，不是“规格 × 购买件数”。
@@ -1084,8 +1130,44 @@ function evaluate (input) {
     } else {
       // v3.563：包装倍率与件数相同也不能默认“同一含义”。“85g*3袋 拍3件”是
       // 一件含 3 袋、共拍 3 件（9 袋）；旧口径跳过倍率只算 3 袋。
-      mult = baseMult * tc.n
+      // v3.564：但正文明确每容器单价且单价×包装倍率≈标题价时（如 “1kg*5袋拍5件
+      // 44.5元” + “共发1kg*5袋 折8.9元/袋”），包装数本身已是整单量，不能再乘件数。
+      let baseOnly = false
+      if (baseMult > 1 && /^(袋|包|盒|罐|瓶|桶|提|箱)$/.test(w.multUnit || '')) {
+        const ur = new RegExp('(?:折合?\\s*)?(\\d+(?:\\.\\d+)?)\\s*元?\\s*/\\s*' + w.multUnit, 'g')
+        let um
+        while ((um = ur.exec(content))) {
+          const up = num(um[1])
+          if (up > 0 && near(up * baseMult, price, Math.max(1, price * 0.2)) &&
+            !near(up * baseMult * tc.n, price, Math.max(1, price * 0.1))) {
+            baseOnly = true
+            break
+          }
+        }
+        if (!baseOnly) {
+          const eu = new RegExp('每\\s*' + w.multUnit + '\\s*(\\d+(?:\\.\\d+)?)\\s*元?').exec(content)
+          if (eu) {
+            const up = num(eu[1])
+            if (up > 0 && near(up * baseMult, price, Math.max(1, price * 0.2)) &&
+              !near(up * baseMult * tc.n, price, Math.max(1, price * 0.1))) baseOnly = true
+          }
+        }
+      }
+      mult = baseOnly ? baseMult : baseMult * tc.n
       tcApplied = true
+    }
+  }
+
+  // v3.564：正文“任选9件79.9送1件，折7.9/件” → 到手是 10 件；只有正文单件价
+  // 与 price/(N+赠数) 对得上时才把赠品件数并进总件数（必须是同规格可计重商品）。
+  if (tc && tcApplied && tc.kind === 'verb' && /(?:送|加赠|加送)\s*(\d+)\s*件/.test(content)) {
+    const extra = parseInt(/(?:送|加赠|加送)\s*(\d+)\s*件/.exec(content)[1], 10)
+    const n2 = tc.n + extra
+    if (extra >= 1 && extra <= 5 && n2 <= 60 && price / n2 >= 1) {
+      const fu = /(?:折合?|每件)\s*(\d+(?:\.\d+)?)\s*元?\s*\/\s*件/.exec(content)
+      if (fu && near(num(fu[1]), price / n2, Math.max(0.05, (price / n2) * 0.03))) {
+        mult = baseMult * n2
+      }
     }
   }
 
@@ -1103,8 +1185,16 @@ function evaluate (input) {
     new RegExp(escNum(price) + '\\s*元').test(content)
 
   // 正文“单件价”信号：不乘件数（标题价按单件计）
+  // v3.564：标题已有包装倍率且单位是容器时，正文“每件 P / 一份 P”指的是整包（含全部
+  // 内袋）的单价，不能把包装倍率也清零（“80g*8袋 6元” + “每件6”仍是 640g/件）；
+  // 单位尾价与包装单位不同（“100g*10袋 1.89元/件”）同理保留 ×10，只有“元/袋”同单位
+  // 才表示按单袋重计。
+  const perOuterPiece = new RegExp('(?:每件|一份)[^0-9]{0,4}' + escNum(price) + '(?![0-9.])').test(content)
+  const outerTail = !!(priceInfo.unitTail && priceInfo.tailUnit && w.multUnit && priceInfo.tailUnit !== w.multUnit)
+  const keepPackMult = baseMult > 1 && /^(袋|包|盒|罐|瓶|桶|提|箱)$/.test(w.multUnit || '') &&
+    (outerTail || (!priceInfo.unitTail && perOuterPiece))
   if (contentSaysPerUnit(content, price, mult, cCounts, title, priceInfo.unitTail, w.baseG, w.multUnit)) {
-    mult = 1
+    mult = keepPackMult ? baseMult : 1
   } else if (!w.fixedTotal && (totalMatchesTitle || specialContentN) && !tcApplied) {
     // v3.563：不再因为正文出现“凑单/凑单1件”就放弃件数换算——大量京东条目的
     // “下单N件，实付低至X元”紧挨着“凑单1件”，旧口径会把总价当单件价（例：馄饨
@@ -1183,6 +1273,21 @@ function evaluate (input) {
   // v3.563：正文“买一赠一 / 到手共2袋”而标题只写了单袋重量时，按 2 份计。
   if (!w.fixedTotal && mult === baseMult && !BONUS_RE.test(title)) {
     if (/买一[送赠]一|买1[送赠]1|拍一赠一|拍1赠1/.test(content)) mult = baseMult * 2
+  }
+
+  // v3.564：标题“300g×10只”配正文“折6.87元/袋” → 300g 是整包净重、10 只是包内个数，
+  // 不是 10 只每只 300g；只有正文明确按“袋/盒/包/份”计价的同价信号才压成整包重。
+  if (!w.fixedTotal && (w.mult || 1) > 1 && /^(只|枚)$/.test(w.multUnit || '') &&
+    w.baseG / w.mult <= 40) {
+    const packPriceRe = new RegExp('(?:折合?|每)\\s*' + escNum(price) + '\\s*元?\\s*/\\s*(?:袋|盒|包|份)')
+    if (packPriceRe.test(content)) {
+      mult = 1
+      w = Object.assign({}, w, {
+        mult: 1,
+        g: w.baseG,
+        source: (w.source || '') + '（包内个数，按整包重）'
+      })
+    }
   }
 
   // v3.563：标题只写单份价、正文明确整单实付（P的整数倍）时，用整单实付计总价。
