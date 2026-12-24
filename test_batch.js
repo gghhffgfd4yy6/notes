@@ -3937,7 +3937,8 @@ checkAsync('v3.566 快照字段与整体预算有上限（防状态超 32MiB）'
     assert.ok(runtime.status().stateFatal !== true)
     // 形态不对的字段（数组形态的 louzhu、字符串形态的 louzhuregtime、大数字时间戳）也不能撑破上限
     runtime.enqueue([mkRaw(7102, {
-      title: '抽纸 24包 29.9元', content: 'x',
+      title: '抽纸 24包 29.9元',
+      content: 'x',
       louzhu: Array.from({ length: 8 }, () => '楼主'.repeat(40)),
       louzhuregtime: 'R'.repeat(300),
       catename: '食品'.repeat(80)

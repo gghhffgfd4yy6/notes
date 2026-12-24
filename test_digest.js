@@ -2539,6 +2539,32 @@ check('v3.565-3 100*3g*2袋 数量在前并带后置包装倍率', () => {
   assert.ok(html.includes(`${PER_JIN_OPEN}51.67元/斤</span>`), `应显示 51.67：${html}`)
 })
 
+check('v3.566-1 加购N件不是购买件数（7868170 → 21元/斤）；真拍N件仍按件数换算', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content })
+  // 正文“自动跳🍑金币，加购2件”只是加购动作，不是买了 2 件 → 2斤 42元 = 21元/斤（不是 42÷4=10.5）
+  const a = r('乌拉圭进口牛尾巴2斤 42元',
+    '到手价 42元好价‼21元/斤西捷牛尾骨乌拉圭进口牛尾巴2斤💰421?⃣自动跳🍑金币，加购2件2?⃣叠99-12超市券➕消费券下单:')
+  assert.strictEqual(a.status, 'computed')
+  assert.strictEqual(a.total_weight_g, 1000)
+  assert.strictEqual(a.yuan_per_jin, 21, '加购2件不得当成购买件数（不能是 10.5）')
+  // 标题 500g 20元 + 正文“拍4件”但无整单实付：仍是单件价 → 20元/斤
+  assert.strictEqual(r('牛肉500g 20元', '拍4件').yuan_per_jin, 20)
+  // 正文明确 4 件整单实付 20 元 → 500g×4 / 20元 → 5元/斤（拍N件未被误伤）
+  const b = r('牛肉500g 20元', '拍4件，实付20元')
+  assert.strictEqual(b.total_weight_g, 2000)
+  assertClose(b.yuan_per_jin, 5)
+})
+
+check('v3.566-2 7868478 “需买4件”是门槛条件，250g×2 19.17元 仍为 19.17元/斤', () => {
+  const x = PerJin.evaluate({
+    title: '潮兴记香甜玉米烧250g×2 19.17元',
+    content: '潮兴记 香甜玉米烧 250g×2 19.17元（需买4件，需用券）  '
+  })
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 500)
+  assertClose(x.yuan_per_jin, 19.17)
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {
