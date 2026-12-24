@@ -972,6 +972,21 @@ function createRuntime (deps = {}) {
         if (typeof digest === 'string' && key) expected.set(key, digest)
       }
     }
+    // v3.565：比较已发送版本时忽略展示派生的 perJinText——升级后旧队列条目可能为空、新条目带值；
+    // 只比 key/内容，避免“已发出去但因为每斤价字段不同而留在队列再推一次”。
+    const comparable = (value) => {
+      try {
+        const o = typeof value === 'string' ? JSON.parse(value) : value
+        if (o && typeof o === 'object') {
+          const copy = { ...o }
+          delete copy.perJinText
+          return JSON.stringify(copy)
+        }
+      } catch (e) {
+        return JSON.stringify(value || null)
+      }
+      return JSON.stringify(value || null)
+    }
     const outcome = withState((state) => {
       const kept = []
       const removedKeys = []
@@ -980,7 +995,7 @@ function createRuntime (deps = {}) {
         if (!wanted.has(key)) { kept.push(entry); continue }
         if (expected.size > 0) {
           const sent = expected.get(key) || ''
-          if (!sent || JSON.stringify(entry.digest || null) !== sent) { kept.push(entry); continue }
+          if (!sent || comparable(entry.digest) !== comparable(sent)) { kept.push(entry); continue }
         }
         removedKeys.push(key)
       }
