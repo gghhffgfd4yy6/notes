@@ -222,6 +222,13 @@
   `windowStart`/`quietSuppressed`；无命中不重写状态文件。
   状态文件超过 32 MiB 上限时 **fail-closed**（不写空 `.corrupt` 副本、不用空状态覆盖原文件），
   待发条目原样留给人工处理。
+  发送前重匹配（v3.566：`maybeFlush` 求 due 之前 + 手动 `flush`；`--tick`、app 每轮抓取、`--flush-now` 都会走到，
+  100ms 快轮询 / `--watch` 未到点不进；规则文件按 `XBK_CACHE_DIR` 找，与批处理目录独立；带 App 的 keyword/defaults 上下文）用同一缓存目录的当前生效规则（`filter-rules.json`，TTL 过期行已剔除、带 App 同口径 deps 深度校验）
+  重判队列条目：被拦下的移出队列并立即落盘，其余照常发；全部被拦按空批处理（不发、`windowStart` 归零且清 `quietSuppressed`）；
+  部分被拦按剩余条目重算 `windowStart` 与 `quietSuppressed`；重判用入队快照原文标题/正文 + 楼主/登记时间/分类别名/分类名
+  （快照有上限，单条序列化 ≤ 256 字符）；旧条目无快照不判；无覆盖文件 = 按代码默认层不重判不告警，规则损坏/降级 fail-open
+  （一条不删、照原样发、告警每 runtime 一次）；落盘失败本轮不发并回滚；`--status` 与 `--preview` 只读重判
+  （不写 batch.state.json；加载规则模块会按既有契约生成 0600 的 filter-capacity.json）并报 `blocked`。只删不补：屏蔽词删掉后已移出的条目不回到队列。
 - **可观测**：`--status [--json]` 给出待发条数、最早一条时间、上次发送时间与条数、下次预计发送时间与原因、
   配置错误、上次失败原因。只开条数且未达阈值时「下次预计」写成「攒满 N 条才发（当前 X 条，还差 Y 条）」；
   关闭但队列非空时明确写出「不会自动发送」与 `--flush-now` / 重新开启两条出路。

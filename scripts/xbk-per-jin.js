@@ -757,7 +757,9 @@ function contentTotals (content) {
 function contentCounts (content) {
   const out = []
   if (!content) return out
-  const reVerb = /(?:下单|任选|购买|加购物车|加购|买|拍|共|到手)\s*([0-9一二两三四五六七八九十]+)\s*(?:件|袋|盒|包|瓶|罐|箱|提|桶)/g
+  // 注意：“加购/加购物车 N 件”只是加购物车动作，不是实际购买件数（例：“自动跳金币，加购2件”），
+  // 不能拿来当件数倍率（否则“2斤 42元”会被算成 42÷4=10.5）。
+  const reVerb = /(?:下单|任选|购买|买|拍|共|到手)\s*([0-9一二两三四五六七八九十]+)\s*(?:件|袋|盒|包|瓶|罐|箱|提|桶)/g
   let m
   while ((m = reVerb.exec(content))) { const n = /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : ({ 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }[m[1]] || 0); if (n) out.push({ n, at: m.index }) }
   // 裸件数（如 “360g 10袋...拍下59.9元”）
@@ -832,7 +834,8 @@ function contentOrderCount (content) {
   }
   m = /发\s*(\d+)\s*(?:包|袋|盒|瓶|罐|桶|件)/.exec(content)
   if (m && parseInt(m[1], 10) > 1) return parseInt(m[1], 10)
-  const re = /(?:下单|任选|购买|加购物车|加购|买|拍|选)\s*([0-9一二两三四五六七八九十]+)\s*(件|份|单|袋|盒|包|瓶|罐|箱|提|桶)/g
+  // “加购/加购物车”是购物车动作而非购买件数，不参与件数倍率。
+  const re = /(?:下单|任选|购买|买|拍|选)\s*([0-9一二两三四五六七八九十]+)\s*(件|份|单|袋|盒|包|瓶|罐|箱|提|桶)/g
   let best = 0
   while ((m = re.exec(content))) {
     const n = /^\d+$/.test(m[1]) ? parseInt(m[1], 10) : (cn[m[1]] || 0)
@@ -1227,7 +1230,7 @@ function evaluate (input) {
     }
     if (mult === baseMult) {
       // 正文明确“下单/买/拍/任选 N件（实付=标题价）”：按 N 件计。
-      // N 与标题包装倍率相同（如 “10斤装*2 加购2件”）时不重复乘。
+      // N 与标题包装倍率相同（如 “10斤装*2 拍2件”）时不重复乘。
       const N = contentOrderCount(content)
       if (N > 1 && N !== baseMult && !/[*×xX]\s*\d+\s*件/.test(w.source || title) && !(w.uncertainCount > 0 && /个\s*装/.test(title))) {
         // v3.563：“下12袋到手7.23元”这类总价低到每件不足 1 元，说明 7.23 是单件价

@@ -3866,6 +3866,10 @@ function createApp ({
       const runtime = this._batchRuntime()
       if (!runtime) return
       if (runtime.isDisabled()) return
+      // v3.566：把本轮生效的关键词白名单 / 默认层交给批处理运行时（重判与入队过滤同口径）。
+      if (typeof runtime.setFilterContext === 'function' && ctx.config) {
+        runtime.setFilterContext({ keyword: ctx.config.keyword, defaults: ctx.config.filter })
+      }
       let view
       try {
         view = runtime.status()
@@ -3899,6 +3903,9 @@ function createApp ({
       const runtime = this._batchRuntime()
       if (!runtime) return false
       if (runtime.isDisabled()) return false
+      if (typeof runtime.setFilterContext === 'function' && ctx.config) {
+        runtime.setFilterContext({ keyword: ctx.config.keyword, defaults: ctx.config.filter })
+      }
       let view
       try {
         view = runtime.status()

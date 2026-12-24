@@ -3669,6 +3669,514 @@ check('v3.562 攒批出口走 renderItem：computed 显示每斤价（标题下�
   assert.ok(digestHtml.includes(span), '汇总侧也必须显示同一行每斤价')
 })
 
+// ==================== v3.566 发送前重匹配 ====================
+// 入队之后用户又加了屏蔽词（或 TTL 临时词）——到点发送前必须用当前生效规则再判一次，
+// 被拦下的移出队列且落盘；规则读不到/坏了时按 fail-open 一条都不删。
+function writeFilterRulesFile (dir, filter, ttl) {
+  const data = { schema: 1, revision: 1, filter }
+  if (ttl) data.ttl = ttl
+  fs.writeFileSync(path.join(dir, 'filter-rules.json'), JSON.stringify(data), { mode: 0o600 })
+}
+
+checkAsync('v3.566 入队后新增的屏蔽词：发送前拦掉，剩下的照发', async () => {
+  const dir = tmpDir()
+  try {
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: false } })
+    assert.strictEqual(runtime.enqueue([
+      mkRaw(7001, { title: '9.9找搭子' }),
+      mkRaw(7002, { title: '抽纸 24包 29.9元' })
+    ], { baseUrl: BASE }).ok, true)
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true)
+    assert.strictEqual(result.count, 1, '被当前规则拦下的那条不能发')
+    assert.strictEqual(runtime.status().pending, 0)
+    assert.strictEqual(sent.length, 1)
+    assert.ok(!sent[0].html.includes('找搭子'), '被拦条目不得出现在已发消息里')
+    assert.ok(sent[0].html.includes('抽纸'), '未命中规则的条目照常发送')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 全部被拦：不发消息、队列清空并落盘', async () => {
+  const dir = tmpDir()
+  try {
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: false } })
+    runtime.enqueue([mkRaw(7011, { title: '9.9找搭子' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, false)
+    assert.strictEqual(result.reason, 'empty')
+    assert.strictEqual(sent.length, 0, '空批不发')
+    assert.strictEqual(runtime.status().pending, 0, '被拦条目已移出队列')
+    // 落盘：同一目录新实例也看不到被拦条目
+    const fresh = Batch.createRuntime({ dir, env: {}, now: () => T(9, 10), log: () => {}, send: async () => {} })
+    assert.strictEqual(fresh.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 规则文件损坏：fail-open 不删条目，照原样发送', async () => {
+  const dir = tmpDir()
+  try {
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: false } })
+    runtime.enqueue([mkRaw(7021, { title: '9.9找搭子' }), mkRaw(7022, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    fs.writeFileSync(path.join(dir, 'filter-rules.json'), '{ 这不是 JSON', { mode: 0o600 })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true)
+    assert.strictEqual(result.count, 2, '规则读坏时一条都不许丢')
+    assert.strictEqual(sent.length, 1)
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 没有规则文件：不受影响（照原样发送）', async () => {
+  const dir = tmpDir()
+  try {
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: false } })
+    runtime.enqueue([mkRaw(7031), mkRaw(7032)], { baseUrl: BASE })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true)
+    assert.strictEqual(result.count, 2)
+    assert.strictEqual(sent.length, 1)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 过期的 TTL 词不再拦截；未过期的照拦', async () => {
+  const dir = tmpDir()
+  try {
+    const nowMs = Date.now()
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: { enabled: true, timeEnabled: false, countEnabled: false, hourlyEnabled: false } })
+    runtime.enqueue([
+      mkRaw(7041, { title: '9.9找搭子' }),
+      mkRaw(7042, { title: '蓝月亮洗衣液 10元' }),
+      mkRaw(7043, { title: '抽纸 24包 29.9元' })
+    ], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子\n蓝月亮', pingbineirong: '' }, {
+      schema: 1,
+      entries: [
+        { field: 'pingbibiaoti', line: '找搭子', createdAt: nowMs - 7200000, expiresAt: nowMs - 3600000 },
+        { field: 'pingbibiaoti', line: '蓝月亮', createdAt: nowMs - 3600000, expiresAt: nowMs + 86400000 }
+      ]
+    })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.count, 2, '过期 TTL 词放行、未过期 TTL 词照拦')
+    assert.ok(sent[0].html.includes('找搭子'), '过期 TTL 词对应条目应照发')
+    assert.ok(!sent[0].html.includes('蓝月亮'), '未过期 TTL 词对应条目应被拦')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 全部被拦清空后重设 quietSuppressed，新条目不被 quiet-end 立即发', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    let NOW = T(3, 30)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: cfg })
+    runtime.enqueue([mkRaw(7051, { title: '9.9找搭子' })], { baseUrl: BASE })
+    assert.strictEqual((await runtime.maybeFlush()).reason, 'quiet')
+    assert.strictEqual(runtime.status().quietSuppressed, true)
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    NOW = T(7, 0)
+    const cleared = await runtime.maybeFlush()
+    assert.strictEqual(cleared.sent, false)
+    assert.strictEqual(cleared.reason, 'empty')
+    assert.strictEqual(runtime.status().quietSuppressed, false, '队列被清空时必须清 quietSuppressed')
+    NOW = T(9, 5)
+    runtime.enqueue([mkRaw(7052, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    const again = await runtime.maybeFlush()
+    assert.strictEqual(again.sent, false, '新条目不得被当成 07:00 补发立刻发出去')
+    assert.strictEqual(runtime.status().pending, 1)
+    assert.strictEqual(sent.length, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 部分被拦：windowStart 按剩余条目最早入队时间重算', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 60, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    let NOW = T(10, 0)
+    const { runtime } = mkRuntime(dir, { now: () => NOW, config: cfg })
+    runtime.enqueue([mkRaw(7061, { title: '9.9找搭子' })], { baseUrl: BASE })
+    NOW = T(10, 50)
+    runtime.enqueue([mkRaw(7062, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    assert.strictEqual(runtime.status().windowStart, T(10, 0))
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    NOW = T(11, 0)
+    const result = await runtime.maybeFlush()
+    assert.strictEqual(result.sent, false, '剩余条目只等了 10 分钟，不触发 60 分钟窗口')
+    assert.strictEqual(runtime.status().pending, 1)
+    assert.strictEqual(runtime.status().windowStart, T(10, 50), '窗口起点要跟着剩余条目走')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 楼主/大类/时间规则在重判时也生效，白名单不被误删', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([
+      mkRaw(7071, { title: '楼主帖一', louzhu: '张三' }),
+      mkRaw(7072, { title: '楼主帖二', louzhu: '李四' }),
+      mkRaw(7073, { title: '好价商品', catename: '好单线报-食品饮料-京东', cate_names: ['食品饮料'] })
+    ], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '', pingbineirong: '', pingbilouzhu: '张三', zhanxianlouzhu: '李四', pingbifenlei: '大类:食品饮料' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true)
+    assert.strictEqual(result.count, 1, '楼主屏蔽与分类屏蔽必须命中，白名单那条保留')
+    assert.strictEqual(sent.length, 1)
+    assert.ok(sent[0].html.includes('楼主帖二'), 'zhanxianlouzhu 白名单不得被误删')
+    assert.ok(!sent[0].html.includes('楼主帖一'))
+    assert.ok(!sent[0].html.includes('好价商品'))
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 没有入队快照的旧条目按不判处理（不误删）', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([mkRaw(7081, { title: '9.9找搭子' })], { baseUrl: BASE })
+    // 模拟升级前入队的旧条目：删掉 match 快照
+    const statePath = path.join(dir, 'batch.state.json')
+    const state = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+    for (const entry of state.items) delete entry.match
+    fs.writeFileSync(statePath, JSON.stringify(state))
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true)
+    assert.strictEqual(result.count, 1, '旧条目缺快照时不得被重判误删')
+    assert.strictEqual(sent.length, 1)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 规则文件损坏：跳过重匹配并留告警（同一告警只打一次）', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, logs } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([mkRaw(7091), mkRaw(7092)], { baseUrl: BASE })
+    fs.writeFileSync(path.join(dir, 'filter-rules.json'), '{not json', { mode: 0o600 })
+    const first = await runtime.flush({ manual: true })
+    assert.strictEqual(first.sent, true, '损坏时 fail-open：照原样发送')
+    assert.strictEqual(first.count, 2)
+    const warns = () => logs.filter((line) => line.includes('重匹配跳过')).length
+    assert.strictEqual(warns(), 1, '损坏时要有告警')
+    runtime.enqueue([mkRaw(7093, { title: '新入队一条' })], { baseUrl: BASE })
+    await runtime.maybeFlush()
+    assert.strictEqual(warns(), 1, '同一告警每 runtime 只打一次，不能每轮刷')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 非法正则的规则文件按 App 口径判损坏（fail-open 不删条目）', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([mkRaw(7095, { title: '9.9找搭子' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '[' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true, 'App 判 corrupt 的文件，重判也判 corrupt → 不删条目')
+    assert.strictEqual(result.count, 1)
+    assert.ok(sent[0].html.includes('9.9找搭子'))
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 没有覆盖文件按代码默认层运行：不重判、不刷告警', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, logs } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    const recent = Math.floor((Date.now() - 3600000) / 1000)
+    runtime.enqueue([mkRaw(7096, { title: '新号帖', louzhuregtime: recent }), mkRaw(7097)], { baseUrl: BASE })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true)
+    assert.strictEqual(result.count, 2, '没有覆盖文件时按默认层运行、不重判（否则默认 pingbitime=5 会拦掉新号帖）')
+    assert.ok(!logs.some((line) => line.includes('重匹配跳过')), '没有覆盖文件是正常默认态，不得当不可用告警')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 部分被拦后重算 quietSuppressed：07:00 后的新条目不得被当补发发出去', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    let NOW = T(3, 30)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: cfg })
+    runtime.enqueue([mkRaw(7098, { title: '9.9找搭子' })], { baseUrl: BASE })
+    assert.strictEqual((await runtime.maybeFlush()).reason, 'quiet')
+    assert.strictEqual(runtime.status().quietSuppressed, true)
+    NOW = T(7, 5)
+    runtime.enqueue([mkRaw(7099, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const result = await runtime.maybeFlush()
+    assert.strictEqual(result.sent, false, '夜里那条被拦掉后，07:00 后入队的条目不该被当 07:00 补发立刻发')
+    assert.strictEqual(runtime.status().pending, 1)
+    assert.strictEqual(runtime.status().quietSuppressed, false)
+    assert.strictEqual(sent.length, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 快照字段与整体预算有上限（防状态超 32MiB）', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    const big = '食'.repeat(5000)
+    runtime.enqueue([mkRaw(7101, {
+      title: big,
+      content: big,
+      louzhu: big,
+      catename: big,
+      catename_legacy: big,
+      cate_names: Array.from({ length: 50 }, (_, i) => `分类${i}${big}`),
+      subcate_names: Array.from({ length: 50 }, (_, i) => `子类${i}${big}`)
+    })], { baseUrl: BASE })
+    const state = JSON.parse(fs.readFileSync(path.join(dir, 'batch.state.json'), 'utf8'))
+    const match = state.items[0].match
+    assert.ok(match && typeof match === 'object')
+    assert.ok(JSON.stringify(match).length <= 256, `快照序列化后不得超过 256 字符，实际 ${JSON.stringify(match).length}`)
+    assert.ok(typeof match.content !== 'string' || match.content.length <= 1024)
+    assert.ok(!Array.isArray(match.cate_names) || match.cate_names.length <= 8)
+    assert.ok(runtime.status().stateFatal !== true)
+    // 形态不对的字段（数组形态的 louzhu、字符串形态的 louzhuregtime、大数字时间戳）也不能撑破上限
+    runtime.enqueue([mkRaw(7102, {
+      title: '抽纸 24包 29.9元',
+      content: 'x',
+      louzhu: Array.from({ length: 8 }, () => '楼主'.repeat(40)),
+      louzhuregtime: 'R'.repeat(300),
+      catename: '食品'.repeat(80)
+    })], { baseUrl: BASE })
+    const state2 = JSON.parse(fs.readFileSync(path.join(dir, 'batch.state.json'), 'utf8'))
+    const m2 = state2.items[1].match
+    assert.ok(!Array.isArray(m2.louzhu), 'louzhu 只收字符串')
+    assert.ok(JSON.stringify(m2).length <= 256, `异常形态字段也不得超过 256，实际 ${JSON.stringify(m2).length}`)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 --status 的待发数与实发同口径（按当前规则只读重判，报 blocked）', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([mkRaw(7102, { title: '9.9找搭子' }), mkRaw(7103, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const st = runtime.status()
+    assert.strictEqual(st.pending, 1, '状态页不能把将被拦下的条目算进待发')
+    assert.strictEqual(st.blocked, 1)
+    assert.strictEqual(runtime.status().pending, 1, 'status 只读，不得改状态')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 只有 content_html 的条目不得被正文规则误删', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([mkRaw(7104, { title: '普通帖子', content: undefined, content_html: '<p>9.9找搭子超值</p>' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '', pingbineirong: '找搭子' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, true, 'App 入队判定只看 content，重判不得拿 content_html 派生文本删条目')
+    assert.strictEqual(result.count, 1)
+    assert.strictEqual(sent.length, 1)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 正文规则按原文判定（digest 剥掉重复标题前缀也不漏）', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([mkRaw(7101, { title: '9.9找搭子超值好物推荐', content: '9.9找搭子超值好物推荐 详细说明' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '', pingbineirong: '好物推荐' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.sent, false, '入队判定会拦的正文词，重判也必须拦下')
+    assert.strictEqual(sent.length, 0)
+    assert.strictEqual(runtime.status().pending, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 登记时间规则（pingbitime）在重判时生效', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([
+      mkRaw(7111, { title: '新号帖', louzhuregtime: Date.now() - 2 * 86400000 }),
+      mkRaw(7112, { title: '老号帖', louzhuregtime: Date.now() - 100 * 86400000 })
+    ], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '', pingbineirong: '', pingbitime: '5' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.count, 1, '注册不足 5 天的帖子要被重判拦下，老号保留')
+    assert.ok(sent[0].html.includes('老号帖'))
+    assert.ok(!sent[0].html.includes('新号帖'))
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 --flush-now --preview 只读重判：pending/blocked 与状态文件一致不变', async () => {
+  const dir = tmpDir()
+  try {
+    const env = { XBK_BATCH_DIR: dir, XBK_CACHE_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
+    const rt = Batch.createRuntime({ dir, env: {}, now: () => Date.now(), log: () => {} })
+    rt.writeConfig({ enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 })
+    rt.enqueue([mkRaw(7121, { title: '9.9找搭子' }), mkRaw(7122, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const statePath = path.join(dir, 'batch.state.json')
+    const before = fs.readFileSync(statePath, 'utf8')
+    const out = await runCli(['--flush-now', '--preview'], env)
+    assert.strictEqual(out.code, 0, out.stdout + out.stderr)
+    const json = JSON.parse(out.stdout)
+    assert.strictEqual(json.preview, true)
+    assert.strictEqual(json.pending, 1, '预览按重判后的队列报数')
+    assert.strictEqual(json.blocked, 1)
+    assert.strictEqual(json.chunks[0].count, 1)
+    assert.strictEqual(fs.readFileSync(statePath, 'utf8'), before, '预览不得改动状态文件')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 静默窗口之前（00:10–01:00）部分被拦不得打补发标记', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    let NOW = T(0, 10)
+    const { runtime, sent } = mkRuntime(dir, { now: () => NOW, config: cfg })
+    runtime.enqueue([mkRaw(7131, { title: '9.9找搭子' }), mkRaw(7132, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    NOW = T(0, 40)
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const result = await runtime.maybeFlush()
+    assert.strictEqual(result.sent, false, '静默窗口之前不补发，必须等时间窗口')
+    assert.strictEqual(runtime.status().quietSuppressed, false)
+    assert.strictEqual(runtime.status().pending, 1)
+    assert.strictEqual(sent.length, 0)
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 status 在夜里条目被拦后不报 quiet-end', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    let NOW = T(3, 30)
+    const { runtime } = mkRuntime(dir, { now: () => NOW, config: cfg })
+    runtime.enqueue([mkRaw(7135, { title: '9.9找搭子' })], { baseUrl: BASE })
+    await runtime.maybeFlush()
+    NOW = T(7, 5)
+    runtime.enqueue([mkRaw(7136, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const st = runtime.status()
+    assert.strictEqual(st.pending, 1)
+    assert.strictEqual(st.blocked, 1)
+    assert.strictEqual(st.quietSuppressed, false, '夜里那条被拦后剩下的 07:05 条目不带补发标记')
+    assert.notStrictEqual(st.nextReason, 'quiet-end')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 关键词白名单（zkt_gjc）收紧后重判也生效', async () => {
+  const dir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([mkRaw(7143, { title: '抽纸超值装 29.9元' }), mkRaw(7144, { title: '9.9找搭子' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '', pingbineirong: '' })
+    runtime.setFilterContext({ keyword: { zkt_gjc: '超值' } })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.count, 1, '当前白名单不命中的条目不继续留着')
+    assert.ok(sent[0].html.includes('抽纸超值装'))
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 规则文件按 XBK_CACHE_DIR 读（与批处理目录分开时也生效）', async () => {
+  const batchDir = tmpDir()
+  const cacheDir = tmpDir()
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    let sends = 0
+    const runtime = Batch.createRuntime({
+      dir: batchDir,
+      env: { XBK_CACHE_DIR: cacheDir },
+      now: () => T(9, 10),
+      log: () => {},
+      send: async () => { sends += 1 }
+    })
+    runtime.writeConfig(cfg)
+    runtime.enqueue([mkRaw(7145, { title: '9.9找搭子' }), mkRaw(7146, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    writeFilterRulesFile(cacheDir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const result = await runtime.flush({ manual: true })
+    assert.strictEqual(result.count, 1, '规则要去 XBK_CACHE_DIR 找，不是批处理目录')
+    assert.strictEqual(sends, 1)
+  } finally { cleanup(batchDir); cleanup(cacheDir) }
+})
+
+checkAsync('v3.566 落盘失败：不发送、回滚内存、磁盘保持原队列（error 带原因）', async () => {
+  const dir = tmpDir()
+  const realRename = fs.renameSync
+  try {
+    const cfg = { enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 }
+    const { runtime, sent } = mkRuntime(dir, { now: () => T(9, 10), config: cfg })
+    runtime.enqueue([mkRaw(7151, { title: '9.9找搭子' }), mkRaw(7152, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const statePath = path.join(dir, 'batch.state.json')
+    fs.renameSync = (from, to) => {
+      if (to === statePath) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })
+      return realRename(from, to)
+    }
+    let result
+    try {
+      result = await runtime.maybeFlush()
+    } finally {
+      fs.renameSync = realRename
+    }
+    assert.strictEqual(result.sent, false, '被拦条目没落盘就不能继续发')
+    assert.strictEqual(result.reason, 'state-write-failed')
+    assert.ok(result.error, '要带 error，CLI/App 才能按失败处理')
+    assert.strictEqual(sent.length, 0)
+    const onDisk = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+    assert.strictEqual(onDisk.items.length, 2, '磁盘上还是原队列')
+    assert.strictEqual(runtime.status().pending, 1, '内存已回滚（仍按 2 条原队列，重判后剩 1 条）')
+    // 直接验内存队列：删掉规则后手动 flush，回滚到位应发 2 条（没回滚只会剩 1 条）
+    fs.unlinkSync(path.join(dir, 'filter-rules.json'))
+    const second = await runtime.flush({ manual: true })
+    assert.strictEqual(second.count, 2, '失败后内存队列仍是原 2 条（已回滚）')
+  } finally { fs.renameSync = realRename; cleanup(dir) }
+})
+
+checkAsync('v3.566 全部被拦时 --tick 仍会进 maybeFlush 把被拦条目移出队列', async () => {
+  const dir = tmpDir()
+  try {
+    const env = { XBK_BATCH_DIR: dir, XBK_CACHE_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
+    const rt = Batch.createRuntime({ dir, env: {}, now: () => Date.now(), log: () => {} })
+    rt.writeConfig({ enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 })
+    rt.enqueue([mkRaw(7161, { title: '9.9找搭子' }), mkRaw(7162, { title: '10.9找搭子' })], { baseUrl: BASE })
+    writeFilterRulesFile(dir, { pingbibiaoti: '找搭子', pingbineirong: '' })
+    const out = await runCli(['--tick', '--json'], env)
+    assert.strictEqual(out.code, 0, out.stdout + out.stderr)
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'batch.state.json'), 'utf8'))
+    assert.strictEqual(onDisk.items.length, 0, '全被拦也要真正移出队列（不能因 pending=0 早退）')
+  } finally { cleanup(dir) }
+})
+
+checkAsync('v3.566 preview 如实报 recheckSkipped（missing 静默 / unavailable 告警）', async () => {
+  const dir = tmpDir()
+  try {
+    const env = { XBK_BATCH_DIR: dir, XBK_CACHE_DIR: dir, XBK_BATCH_SEND_MODULE: path.join(__dirname, 'test_support', 'batch-fake-sender.js') }
+    const rt = Batch.createRuntime({ dir, env: {}, now: () => Date.now(), log: () => {} })
+    rt.writeConfig({ enabled: true, timeEnabled: true, timeMinutes: 120, countEnabled: false, hourlyEnabled: false, earlyStartMinute: 0, earlyEndMinute: 0 })
+    rt.enqueue([mkRaw(7171, { title: '9.9找搭子' }), mkRaw(7172, { title: '抽纸 24包 29.9元' })], { baseUrl: BASE })
+    const statePath = path.join(dir, 'batch.state.json')
+    const before = fs.readFileSync(statePath, 'utf8')
+    const missing = await runCli(['--flush-now', '--preview'], env)
+    assert.strictEqual(missing.code, 0, missing.stdout + missing.stderr)
+    const jm = JSON.parse(missing.stdout)
+    assert.strictEqual(jm.recheckSkipped, 'missing')
+    assert.strictEqual(jm.pending, 2)
+    assert.strictEqual(jm.blocked, 0)
+    assert.ok(!/⚠️ 预览未重判/.test(missing.stderr), '没有覆盖文件是正常默认形态，不告警')
+    fs.writeFileSync(path.join(dir, 'filter-rules.json'), '{not json', { mode: 0o600 })
+    const broken = await runCli(['--flush-now', '--preview'], env)
+    assert.strictEqual(broken.code, 0, broken.stdout + broken.stderr)
+    const jb = JSON.parse(broken.stdout)
+    assert.strictEqual(jb.recheckSkipped, 'unavailable')
+    assert.strictEqual(jb.pending, 2, '规则损坏时按 fail-open 全量预览')
+    assert.ok(/⚠️ 预览未重判/.test(broken.stderr), '规则损坏要告警')
+    assert.strictEqual(fs.readFileSync(statePath, 'utf8'), before, '预览不得改状态文件')
+  } finally { cleanup(dir) }
+})
+
 // ==================== 汇总 ====================
 ;(async () => {
   for (const c of asyncCases) {
