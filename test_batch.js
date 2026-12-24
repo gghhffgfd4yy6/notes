@@ -3931,10 +3931,21 @@ checkAsync('v3.566 快照字段与整体预算有上限（防状态超 32MiB）'
     const state = JSON.parse(fs.readFileSync(path.join(dir, 'batch.state.json'), 'utf8'))
     const match = state.items[0].match
     assert.ok(match && typeof match === 'object')
-    assert.ok(JSON.stringify(match).length <= 1024, `快照序列化后不得超过 1024 字符，实际 ${JSON.stringify(match).length}`)
+    assert.ok(JSON.stringify(match).length <= 256, `快照序列化后不得超过 256 字符，实际 ${JSON.stringify(match).length}`)
     assert.ok(typeof match.content !== 'string' || match.content.length <= 1024)
     assert.ok(!Array.isArray(match.cate_names) || match.cate_names.length <= 8)
     assert.ok(runtime.status().stateFatal !== true)
+    // 形态不对的字段（数组形态的 louzhu、字符串形态的 louzhuregtime、大数字时间戳）也不能撑破上限
+    runtime.enqueue([mkRaw(7102, {
+      title: '抽纸 24包 29.9元', content: 'x',
+      louzhu: Array.from({ length: 8 }, () => '楼主'.repeat(40)),
+      louzhuregtime: 'R'.repeat(300),
+      catename: '食品'.repeat(80)
+    })], { baseUrl: BASE })
+    const state2 = JSON.parse(fs.readFileSync(path.join(dir, 'batch.state.json'), 'utf8'))
+    const m2 = state2.items[1].match
+    assert.ok(!Array.isArray(m2.louzhu), 'louzhu 只收字符串')
+    assert.ok(JSON.stringify(m2).length <= 256, `异常形态字段也不得超过 256，实际 ${JSON.stringify(m2).length}`)
   } finally { cleanup(dir) }
 })
 
@@ -4116,6 +4127,10 @@ checkAsync('v3.566 落盘失败：不发送、回滚内存、磁盘保持原队�
     const onDisk = JSON.parse(fs.readFileSync(statePath, 'utf8'))
     assert.strictEqual(onDisk.items.length, 2, '磁盘上还是原队列')
     assert.strictEqual(runtime.status().pending, 1, '内存已回滚（仍按 2 条原队列，重判后剩 1 条）')
+    // 直接验内存队列：删掉规则后手动 flush，回滚到位应发 2 条（没回滚只会剩 1 条）
+    fs.unlinkSync(path.join(dir, 'filter-rules.json'))
+    const second = await runtime.flush({ manual: true })
+    assert.strictEqual(second.count, 2, '失败后内存队列仍是原 2 条（已回滚）')
   } finally { fs.renameSync = realRename; cleanup(dir) }
 })
 

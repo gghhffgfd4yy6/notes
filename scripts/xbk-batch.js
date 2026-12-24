@@ -159,7 +159,7 @@ function itemKeyOf (item) {
 // 而这些字段有对应的规则（pingbilouzhu / pingbilouzhuplus / zhanxianlouzhu / pingbifenlei 的
 // 「大类:」「细类:」行 / pingbitime）——发送前重判时拿不到字段就会永不命中。入队时按原样留一份。
 const RECHECK_SNAPSHOT_FIELDS = ['louzhu', 'louzhuregtime', 'catename', 'catename_legacy', 'cate_names', 'subcate_names']
-// 快照字段一律设上限，避免 feed 可控的超长字段把状态撑到 32MiB fail-closed（整份快照 JSON ≤ 1024 字符）。
+// 快照字段一律设上限，避免 feed 可控的超长字段把状态撑到 32MiB fail-closed（整份快照 JSON ≤ 256 字符）。
 const RECHECK_FIELD_CAP = 256
 const RECHECK_NAMES_MAX = 8
 const RECHECK_NAME_CAP = 64
@@ -178,9 +178,9 @@ function recheckSnapshotOf (raw) {
   for (const field of RECHECK_SNAPSHOT_FIELDS) {
     let value
     try { value = raw[field] } catch (e) { value = undefined }
-    if (typeof value === 'string') out[field] = value.slice(0, RECHECK_FIELD_CAP)
-    else if (typeof value === 'number') out[field] = value
-    else if (Array.isArray(value)) {
+    if (Array.isArray(value)) {
+      // 只有分类名别名允许数组形态；其他字段收数组会绕开字符串上限把快照撑大。
+      if (field !== 'cate_names' && field !== 'subcate_names') continue
       const names = []
       for (const name of value) {
         if (typeof name !== 'string') continue
@@ -188,6 +188,11 @@ function recheckSnapshotOf (raw) {
         if (names.length >= RECHECK_NAMES_MAX) break
       }
       if (names.length > 0) out[field] = names
+    } else if (typeof value === 'string') {
+      // louzhuregtime 只认有限数字；字符串形态按普通文本截断（时间规则读数字，字符串无效）。
+      out[field] = value.slice(0, RECHECK_FIELD_CAP)
+    } else if (typeof value === 'number' && Number.isFinite(value)) {
+      out[field] = value
     }
   }
   return trimRecheckSnapshot(out)
@@ -210,6 +215,21 @@ function trimRecheckSnapshot (out) {
     if (typeof out[key] === 'string' && out[key].length > 32) out[key] = out[key].slice(0, 32)
     text = JSON.stringify(out)
     if (text.length <= cap) break
+  }
+  // 硬兜底：无论字段形态如何（大数字时间戳、数组别名等），逐级删字段/截文本直到真的 ≤ cap。
+  const dropOrder = ['catename_legacy', 'louzhu', 'louzhuregtime', 'catename', 'cate_names', 'subcate_names']
+  while (JSON.stringify(out).length > cap) {
+    let changed = false
+    for (const key of dropOrder) {
+      if (Object.prototype.hasOwnProperty.call(out, key)) { delete out[key]; changed = true; break }
+    }
+    if (!changed && typeof out.content === 'string' && out.content.length > 0) {
+      out.content = out.content.slice(0, Math.max(0, out.content.length - 64)); changed = true
+    }
+    if (!changed && typeof out.title === 'string' && out.title.length > 0) {
+      out.title = out.title.slice(0, Math.max(0, out.title.length - 32)); changed = true
+    }
+    if (!changed) break
   }
   return out
 }
