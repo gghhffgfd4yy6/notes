@@ -48,7 +48,7 @@ XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache node scripts/xbk-batch.js --set enable
 「照文档命令每小时只发一次」有回归用例锁住（`test_batch.js` 的「⑨ 照文档主用法命令」）：09:30 发一批，
 09:31 之后来的条目要等 10:30，09:55 不会因为默认窗口再发一次。
 
-`--tick` 给 cron 用（见下文「部署」）。`--flush-now --preview` 只打印将要发的消息数与每条字节/字符，不发送。
+`--tick` 给 cron 用（见下文「部署」）。`--flush-now --preview` 只打印将要发的消息数与每条字节/字符，不发送（v3.566 起按当前规则只读重判，与实发一致）。
 
 ## 配置项
 
@@ -239,6 +239,41 @@ v3.562 起，仅 `好单线报-食品饮料-` 来源且解析器返回 `computed
 损坏/状态过大时 digest 仍发送成功（损坏文件只留证不覆盖）；`busy` 时 digest 重试一次，仍拿不到就如实告警、
 不失败。细节见 [XBK_DIGEST.md](XBK_DIGEST.md)。
 
+### 发送前按当前规则重匹配（v3.566）
+
+入队时只按当时的规则判过一次：如果攒批期间用户又加了屏蔽词 / 临时屏蔽（TTL），队列里的旧条目原本会在到点时照发。
+现在每轮 `maybeFlush` 求 due **之前**（以及手动 `flush`、`--flush-now`）都会从**同一缓存目录**读当前生效规则
+（`filter-rules.json`，已剔除过期 TTL 行）重判一遍；`--tick` 与 app 每轮抓取（`_runBatchPush`）都会走到，
+100ms 快轮询 / `--watch` 在未到点时不进 `maybeFlush`（只做纯内存判定），条目最迟在发送点被重判删掉；
+`--tick` 在全被拦（`pending=0` 但 `blocked>0`）时也会进 `maybeFlush` 把条目真正移出队列：
+
+- 被当前规则拦下的条目**移出队列并立即落盘**（即使随后发送失败也不会再带回来重试），其余照常发；
+  落盘本身失败时**本轮不发送**、内存回滚、原队列保留（结果带 `error`，`--flush-now` 退 3、`--tick` 写原因），
+  磁盘还是旧队列，继续发会在重启后重复发被删条目；
+- 全部被拦时按空批处理（不发消息），`windowStart` 归零并**同时清 `quietSuppressed`**（否则下一批新条目会被当 07:00 补发立刻发出）；
+- 部分被拦时 `windowStart` 按剩余条目最早的入队时间重算，`quietSuppressed` 也跟着重算（剩下的条目都在今天 07:00 之后就不带补发标记）；
+- 重判字段：入队快照里的**原文标题/正文**（title ≤ 256 / content ≤ 1024 字符；App 入队判定读的就是 `item.title` / `item.content`，
+  digest 的 body 已归一化且会剥掉重复标题）+ 楼主 `louzhu`、登记时间 `louzhuregtime`、分类名 `catename` / `catename_legacy` /
+  `cate_names` / `subcate_names`（`normalizeItem` 会丢掉后几项，所以入队时在条目的 `match` 里留一份快照）。
+  快照其余字符串字段 ≤ 256 字符、别名数组 ≤ 8 项 × 64 字符，且整份快照序列化后 ≤ 256 字符（超了逐级收缩）——
+  feed 可控的超长字段不能把状态撑到 32MiB fail-closed；`writeState` 写侧也守 32MiB（超了拒写并告警，不写出读不回来的状态）。代码默认层取 `Config.filter`（App 路径每轮传入 `ctx.config.filter`，CLI 用代码默认层）；
+  升级前入队的旧条目没有 `match`，重判时按「不判、保留」处理（不拿残字段误删）；
+- 规则文件在**缓存目录**（`XBK_CACHE_DIR`，未设才用 `XBK_BATCH_DIR`；与 App 读面一致，两目录不同时不会去批处理目录找）；
+  与 App 同口径：带 `deps`（`RuleEngine`/`compileUserRegex`/`re2Available`）走深度校验——含非法正则的文件
+  在 App 侧判 corrupt 不生效，重判同样判 corrupt 并 fail-open；规则读入走 `loadFilterRulesCached` 签名缓存、
+  编译产物按 `filter` 对象身份缓存，缓存命中时不读盘不重编译；
+- **没有 `filter-rules.json` 是正常默认形态**（只有代码默认层）：不重判、不告警；规则文件**损坏 / 降级 / 读不到**时
+  **fail-open**：一条都不删，照原样发送（丢条目比多推一条更糟），日志打一行告警（同一告警每个 runtime 只打一次）；
+- 关键词白名单 `zkt_gjc`：App 每轮把生效 keyword / 默认层交给批处理运行时（`setFilterContext`）；CLI 路径（`--tick`/`--status`/`--preview`）
+  取代码配置层 `Config.keyword`，白名单收紧后标题不再命中的队列条目同样被移出；
+- 队列里全是升级前入队的旧条目（没有 `match` 快照）时直接跳过重判，不加载规则、不读盘、不编译；
+- `--status` 与 `--flush-now --preview` 做同一份**只读**重判（不写 `batch.state.json`；首次加载规则模块时
+  `xbk_filter_store` 会按既有契约生成/刷新 0600 的 `filter-capacity.json` 容量文件、并可能把 `filter-rules.json` 收紧到 0600）：
+  `pending` / `nextSendAt` 按剩余条目算、
+  另报 `blocked` 条数（文本状态写「另有 N 条被当前规则拦下，发送前会移出队列」）；
+- 只做「发送前删」。**反向不做**：把屏蔽词删掉后，先前被删的条目不会补回队列（那需要给被删条目留档）；
+- `xbk-digest --send`（汇总直发）不走 `flushLocked`，不在此列。
+
 ### 失败之后（语义锁定）
 
 | 场景 | 行为 |
@@ -416,7 +451,7 @@ XBK_BATCH_DIR=/home/ubuntu/xbk-prod-cache XBK_BATCH_SEND_MODULE=/path/to/fake-se
 
 ## 测试与门禁
 
-- `TZ=UTC node test_batch.js`：**138 例**（含 DR1 `removeKeys` 5 例与 v3.562 每斤价 1 例），覆盖数字边界（合法/非法/范围文案）、组合语义（只时间/只条数/谁先到）、
+- `TZ=UTC node test_batch.js`：**164 例**（含 DR1 `removeKeys` 5 例、v3.562 每斤价 1 例与 v3.566 发送前重匹配 26 例），覆盖数字边界（合法/非法/范围文案）、组合语义（只时间/只条数/谁先到）、
   整点定点（分/秒 0 与 59 边界、60/-1/1.5/5-10 被拒且报 0–59、只开定点的主用法 09:29:59 不发 / 09:30:00 发并清零 /
   09:31 之后等下一个小时、到点空批不发、02:30 静默不发而 07:00 补发、三条件同开谁先到、跨小时跨日时刻计算、
   默认 30 分与自定义 0/59 都生效）、

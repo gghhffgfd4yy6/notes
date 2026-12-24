@@ -246,6 +246,9 @@ const MUTATION_EXEMPT = new Map([
     '入队幂等、状态四项、xbk_app 集成缝、CLI 端到端；另含 v3.550 复审 16 例：跨重启 07:00 补发、落盘失败 fail-closed、' +
     'busy 不假报成功、锁 token 归属与陈旧回收、缺配置=关闭、显式关闭优先、03:00 CST 确定性时钟、状态人话、文档命令每小时一次、' +
     '批次层脱敏、CLI/运行入口同目录、状态过大 fail-closed、FIFO 不阻塞）+ test_app 的既有管线用例经 run() 覆盖关闭路径。' +
+    'v3.566 新增发送前重匹配直测 26 例（test_batch.js 138→164：新增词拦掉剩余照发、全拦不发且落盘、规则损坏 fail-open、告警只打一次、' +
+    '非法正则按 App 口径判损坏、无覆盖文件不告警、TTL 过期放行/未过期照拦、全拦清 quietSuppressed、部分拦 windowStart/quietSuppressed 重算、' +
+    '楼主/大类规则与白名单、正文按原文判定、登记时间规则、content_html 不误删、旧条目无快照不判、快照上限、status blocked、preview 只读重判、00:10 静默前不打补发标记、夜里被拦后 status 不报 quiet-end、zkt_gjc 白名单收紧、规则按 XBK_CACHE_DIR 读、落盘失败停发回滚、--tick 全拦清队列、preview recheckSkipped）；' +
     '矩阵未拆该段 ⇒ 显式登记为零变异覆盖的已知缺口'],
   ['scripts/xbk-digest.js',
     '线报汇总的渲染/分条/抓取编排（HTML 卡片、双预算贪心分条、verifyPack 不变量、控制台区间抓取与 total 对账），' +

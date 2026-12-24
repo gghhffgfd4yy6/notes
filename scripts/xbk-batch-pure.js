@@ -571,7 +571,8 @@ const REASON_TEXT = Object.freeze({
   disabled: '攒批已关闭',
   waiting: '等待触发条件',
   'waiting-count': '等待攒满条数',
-  busy: '另一处正在发送'
+  busy: '另一处正在发送',
+  'state-write-failed': '被拦条目落盘失败，本轮不发送'
 })
 
 function reasonText (reason) {
@@ -698,7 +699,7 @@ function formatStatus (st) {
   for (const err of st.configErrors) lines.push(`❌ 配置不合法：${err}`)
   if (st.configErrors.length) lines.push(`   当前生效的是${st.configSource === 'last-good' ? '上一次合法配置' : st.configSource === 'file-disabled' ? '配置里的关闭开关（其它字段有错也不影响关闭）' : '默认配置（全关）'}；修正配置后自动恢复。`)
   if (st.stateFatal) lines.push('❌ 状态文件过大/无法安全读取：本轮不会写入（保护待发条目不被空状态覆盖），请人工检查 batch.state.json')
-  lines.push(`待发：${st.pending} 条${st.pending ? ` · 最早 ${formatTime(st.oldestAt)}` : ''}`)
+  lines.push(`待发：${st.pending} 条${st.blocked ? `（另有 ${st.blocked} 条被当前规则拦下，发送前会移出队列）` : ''}${st.pending ? ` · 最早 ${formatTime(st.oldestAt)}` : ''}`)
   if (!st.enabled && st.pending > 0) {
     lines.push(`⚠️ 这 ${st.pending} 条不会自动发送：用 --flush-now 手动发，或重新开启（--set enabled=true）`)
   }

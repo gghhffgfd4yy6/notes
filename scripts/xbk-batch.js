@@ -155,15 +155,75 @@ function itemKeyOf (item) {
   return raw === undefined || raw === null ? '' : String(raw)
 }
 
-// 入队前把接口原始条目转成「归档条目」：{ key, addedAt, digest }。
+// v3.566：重判快照。normalizeItem 只留 title/body/catename，楼主/登记时间/分类别名会被丢掉，
+// 而这些字段有对应的规则（pingbilouzhu / pingbilouzhuplus / zhanxianlouzhu / pingbifenlei 的
+// 「大类:」「细类:」行 / pingbitime）——发送前重判时拿不到字段就会永不命中。入队时按原样留一份。
+const RECHECK_SNAPSHOT_FIELDS = ['louzhu', 'louzhuregtime', 'catename', 'catename_legacy', 'cate_names', 'subcate_names']
+// 快照字段一律设上限，避免 feed 可控的超长字段把状态撑到 32MiB fail-closed（整份快照 JSON ≤ 1024 字符）。
+const RECHECK_FIELD_CAP = 256
+const RECHECK_NAMES_MAX = 8
+const RECHECK_NAME_CAP = 64
+// 标题/正文按原始文本留（App 入队判定读的是 item.title / item.content，digest 的 title/body 已归一化、
+// 正文还会剥掉开头重复的标题）；留原文才能与入队判定同口径。上限与展示截断同量级，防超长字段撑大状态。
+const RECHECK_TITLE_CAP = 256
+const RECHECK_CONTENT_CAP = 1024
+// 整个快照（JSON 序列化后）的字符上限：feed 可控的超长字段不能把状态整体撑到 32MiB fail-closed。
+const RECHECK_SNAPSHOT_CAP = 256
+
+function recheckSnapshotOf (raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object') return out
+  if (typeof raw.title === 'string') out.title = raw.title.slice(0, RECHECK_TITLE_CAP)
+  if (typeof raw.content === 'string') out.content = raw.content.slice(0, RECHECK_CONTENT_CAP)
+  for (const field of RECHECK_SNAPSHOT_FIELDS) {
+    let value
+    try { value = raw[field] } catch (e) { value = undefined }
+    if (typeof value === 'string') out[field] = value.slice(0, RECHECK_FIELD_CAP)
+    else if (typeof value === 'number') out[field] = value
+    else if (Array.isArray(value)) {
+      const names = []
+      for (const name of value) {
+        if (typeof name !== 'string') continue
+        names.push(name.slice(0, RECHECK_NAME_CAP))
+        if (names.length >= RECHECK_NAMES_MAX) break
+      }
+      if (names.length > 0) out[field] = names
+    }
+  }
+  return trimRecheckSnapshot(out)
+}
+
+// 超预算时逐级收缩（先正文，再别名数组，再各字符串字段），保证序列化长度 ≤ RECHECK_SNAPSHOT_CAP。
+function trimRecheckSnapshot (out) {
+  const cap = RECHECK_SNAPSHOT_CAP
+  let text = JSON.stringify(out)
+  if (text.length <= cap) return out
+  if (typeof out.content === 'string') { out.content = out.content.slice(0, 512); text = JSON.stringify(out) }
+  if (text.length <= cap) return out
+  if (typeof out.content === 'string') { out.content = out.content.slice(0, 128); text = JSON.stringify(out) }
+  if (text.length <= cap) return out
+  delete out.cate_names
+  delete out.subcate_names
+  text = JSON.stringify(out)
+  if (text.length <= cap) return out
+  for (const key of ['content', 'title', 'louzhu', 'catename', 'catename_legacy']) {
+    if (typeof out[key] === 'string' && out[key].length > 32) out[key] = out[key].slice(0, 32)
+    text = JSON.stringify(out)
+    if (text.length <= cap) break
+  }
+  return out
+}
+
+// 入队前把接口原始条目转成「归档条目」：{ key, addedAt, digest, match }。
 // digest 是 xbk-digest 的规范化条目——渲染时直接喂给 packChunks，保证与汇总推送同形。
+// match 是重判用的原始字段快照（见 recheckSnapshotOf）；旧状态没有这个键，重判时按「不判」处理。
 function toEntry (raw, baseUrl, addedAt) {
   const digest = Digest.normalizeItem(raw, baseUrl)
   if (!digest) return null
   const key = String(digest.key || digest.id || '')
   if (!key) return null
   // digest 原样保存（含 key）：渲染侧 dedupeItems 依赖 key，删掉会让整批退化成「只保留第一条」。
-  return { key, addedAt, digest }
+  return { key, addedAt, digest, match: recheckSnapshotOf(raw) }
 }
 
 // v3.553：窗口聚合的**快照标题**。整点定点/日汇总仍走「线报汇总 · 日期」，只有窗口内
@@ -514,11 +574,199 @@ function normalizeState (raw) {
 
 // ── 运行时：配置 + 状态 + 触发/发送 ────────────────────────────────────────────
 // deps: { dir, fs?, now?, send?, log?, env?, sendIntervalMs?, sleep? }
+// ── v3.566：发送前重匹配（入队之后才加的屏蔽词也要生效）─────────────────────────
+// 入队时只按当时的规则判过一次；用户随后加的屏蔽词 / 临时屏蔽（TTL）不回溯队列，
+// 条目会在到点时照发（2026-12-24「9.9找搭子」实测：17:07 入库、17:10 汇总、17:18 才加词）。
+// 这里在发送前用**当前生效规则**再判一次：被拦下的条目移出队列并立即落盘，其余照常发。
+// **不做反向**（删掉屏蔽词后把已删条目补回队列）——那需要给被删条目留档，用户明确不做。
+let recheckEngine = null
+
+function loadRecheckEngine () {
+  if (recheckEngine) return recheckEngine
+  // 懒加载：xbk_function_v3 反向 require 本模块所在链条（xbk_app → scripts/xbk-batch），
+  // 顶层 require 会成环；只在实际要发送时解析一次。
+  const FilterStore = require('../xbk_filter_store')
+  const V3 = require('../xbk_function_v3')
+  let re2 = null
+  try { re2 = require('re2') } catch (e) { re2 = null }
+  // 与 App 读面（xbk_app._loadActiveRules）同一份深度校验 deps：含非法正则/嵌套量词的文件
+  // 在 App 侧会被判 corrupt（回退默认/LKG、不生效），重判侧必须同样判 corrupt 走 fail-open，
+  // 不能拿 App 从未生效的规则删队列条目。
+  const deps = {
+    RuleEngine: {
+      hasNestedQuantifier: V3.hasNestedQuantifier,
+      compileRules: V3.compileRules,
+      simpleSourceCompiles: V3.simpleSourceCompiles,
+      _normalizeReInput: V3._normalizeReInput
+    },
+    compileUserRegex: V3.compileUserRegex,
+    re2Available: Boolean(re2)
+  }
+  recheckEngine = {
+    loadFilterRules: FilterStore.loadFilterRules,
+    loadFilterRulesCached: FilterStore.loadFilterRulesCached,
+    compileRules: V3.compileRules,
+    explainFilter: V3.explainFilter,
+    whitelistFilter: V3.whitelistFilter,
+    // 与 App 入队判定同一份代码默认层（App 传 defaults: config.filter；缺它 pingbitime 默认值缺失）。
+    defaults: (V3.Config && V3.Config.filter) || {},
+    // CLI 路径（--tick/--status/--preview）没有 App 的 ctx.config，白名单取代码配置层；App 侧仍可用
+    // setFilterContext 覆盖。
+    keyword: (V3.Config && V3.Config.keyword) || {},
+    deps,
+    // 规则签名缓存 + 编译产物缓存：app 每轮（约 5 秒）都会走到重判，不能每轮重读 120KB 规则并重编译。
+    rulesCache: FilterStore.createRulesReuseCache(),
+    compiled: null,
+    compiledOf: null
+  }
+  return recheckEngine
+}
+
+// 重判用的条目视图：title/content 只认入队快照原文（与入队过滤同口径，不回落 digest）；
+// 楼主/分类别名/登记时间取入队快照（digest 里没有）。
+// **没有快照的旧条目返回 null**——按「不判、保留」处理，避免拿残字段判出假拦截把条目误删。
+function recheckViewOf (entry) {
+  if (!entry || !entry.match || typeof entry.match !== 'object') return null
+  const digest = entry.digest && typeof entry.digest === 'object'
+    ? entry.digest
+    : Digest.normalizeItem(entry, '')
+  if (!digest) return null
+  const snap = entry.match
+  // 标题/正文只认入队快照的原文（App 入队判定读的就是 item.title / item.content，从不读 content_html
+  // 派生的 digest.body；回落 digest 会出现「入队能过、重判误删」）。缺原文按空串，宁可不拦。
+  const plain = (v) => (v === undefined || v === null ? '' : String(v))
+  const view = {
+    title: plain(snap.title),
+    content: plain(snap.content),
+    catename: String(snap.catename || '')
+  }
+  if (snap.catename_legacy) view.catename_legacy = String(snap.catename_legacy)
+  if (Array.isArray(snap.cate_names)) view.cate_names = snap.cate_names
+  if (Array.isArray(snap.subcate_names)) view.subcate_names = snap.subcate_names
+  if (snap.louzhu !== undefined) view.louzhu = String(snap.louzhu)
+  if (snap.louzhuregtime !== undefined) view.louzhuregtime = snap.louzhuregtime
+  return view
+}
+
+// 夜间补发标记口径（与 evaluateDue 的 quietCarryDue 同源）：只有在静默期里、或今天 07:00 之后，
+// 且队列里确有「今天 07:00 之前」入队的条目时才算「夜里攒的」。
+function quietCarryFlag (nowMs, items, windowStart) {
+  const q = quietInfo(nowMs)
+  if (!q.inQuiet && nowMs < q.todayEndsAt) return false
+  // 与 xbk-batch-pure.quietCarryDue 同口径：取 items 中正的 addedAt 最小值，缺了才回退 windowStart，
+  // 且必须 > 0（旧状态没 addedAt、windowStart=0 时不能当成「夜里攒的」）。
+  let oldest = 0
+  for (const entry of items) {
+    const at = addedAtOf(entry)
+    if (at > 0 && (oldest === 0 || at < oldest)) oldest = at
+  }
+  if (oldest === 0 && windowStart > 0) oldest = windowStart
+  return oldest > 0 && oldest < q.todayEndsAt
+}
+
+// 规则文件（filter-rules.json）在缓存目录：优先 XBK_CACHE_DIR（与 App 读面一致），
+// 批处理目录只在未设 XBK_CACHE_DIR 时使用（两目录不同时不能去批处理目录找规则）。
+function resolveRulesDir (env, dir) {
+  const cache = env && typeof env.XBK_CACHE_DIR === 'string' ? env.XBK_CACHE_DIR.trim() : ''
+  // 与 resolveDir 同口径：只认绝对路径（相对路径受 cwd 影响，误配时会读到 App 从未生效的规则）。
+  return cache && path.isAbsolute(cache) ? cache : dir
+}
+
+// 用当前生效规则给队列条目重判一次。
+// 返回 { ok:true, kept, blocked } 或 { ok:false, kept:entries, blocked:[], error }；
+// ok:false（规则文件损坏降级 / 编译失败 / 读不到）时**一条都不删**——读规则失败绝不能变成丢条目。
+function pruneBlockedEntries (entries, { cacheDir = '', engine = null, defaults = null, keyword = null } = {}) {
+  const fail = (error) => ({ ok: false, kept: entries, blocked: [], error })
+  // 队列里全是升级前的旧条目（没有 match 快照）时不必加载规则/读盘/编译（生产队列里有旧条目，
+  // 每轮都白付 60ms 的读+深校验+编译）。
+  if (!entries.some((entry) => entry && entry.match && typeof entry.match === 'object')) {
+    return { ok: true, kept: entries, blocked: [], skipped: 'no-snapshot' }
+  }
+  let mod = engine
+  try { if (!mod) mod = loadRecheckEngine() } catch (e) { return fail(e) }
+  let active
+  try {
+    // persistLastGood:false —— 只保证不写/不删 last-known-good；读路径仍会走 enforceOwnerOnlyMode
+    // 把宽松权限收紧到 0600（幂等，不动内容）。deps 与 App 同口径（深度校验）。
+    const defs = defaults && typeof defaults === 'object' ? defaults : (mod.defaults || {})
+    const kw = keyword && typeof keyword === 'object' ? keyword : (mod.keyword || {})
+    const opts = { cacheDir, defaults: defs, keyword: kw, persistLastGood: false, deps: mod.deps }
+    if (typeof mod.loadFilterRulesCached === 'function' && mod.rulesCache) {
+      const got = mod.loadFilterRulesCached({ ...opts, cache: mod.rulesCache })
+      active = got && got.active ? got.active : got
+    } else {
+      active = mod.loadFilterRules(opts)
+    }
+  } catch (e) { return fail(e) }
+  if (!active || active.degraded === true) return fail(new Error('过滤规则不可用（降级或损坏）'))
+  // 没有覆盖文件（用户从没保存过屏蔽词）是正常默认形态：只有代码默认层，不重判、不告警。
+  if (active.source === 'default') return { ok: true, kept: entries, blocked: [], skipped: 'missing' }
+  const filter = active.filter && typeof active.filter === 'object' ? active.filter : {}
+  const optsKw = keyword && typeof keyword === 'object' ? keyword : (active.keyword && typeof active.keyword === 'object' ? active.keyword : null)
+  let compiled
+  try {
+    if (mod.compiledOf === filter && mod.compiled) {
+      compiled = mod.compiled
+    } else {
+      compiled = mod.compileRules(filter)
+      mod.compiled = compiled
+      mod.compiledOf = filter
+    }
+  } catch (e) { return fail(e) }
+  const kept = []
+  const blocked = []
+  for (const entry of entries) {
+    const view = recheckViewOf(entry)
+    if (!view) { kept.push(entry); continue }
+    let passed
+    try {
+      const verdict = mod.explainFilter(view, compiled, filter)
+      passed = !verdict || verdict.passed !== false
+      // zkt_gjc 关键词白名单（与 App 入队过滤同一函数）：当前白名单已收紧、标题不再命中的条目
+      // 也不该继续留着（空关键词 = 全部通过）。
+      if (passed && typeof mod.whitelistFilter === 'function') {
+        const whitelist = optsKw && typeof optsKw.zkt_gjc === 'string' ? optsKw.zkt_gjc : ''
+        if (whitelist.trim() !== '') passed = mod.whitelistFilter(view, 'title', whitelist) !== false
+      }
+    } catch (e) { passed = true } // 判定异常按放行处理：不因重判报错丢条目
+    if (passed) kept.push(entry); else blocked.push(entry)
+  }
+  return { ok: true, kept, blocked }
+}
+
 function createRuntime (deps = {}) {
   const env = deps.env || process.env
   const log = typeof deps.log === 'function' ? deps.log : () => {}
   const now = typeof deps.now === 'function' ? deps.now : () => Date.now()
   const dir = deps.dir || resolveDir(env)
+  const rulesDir = resolveRulesDir(env, deps.dir ? dir : resolveDir(env))
+  // 当前生效的关键词白名单 / 默认层：App 每轮通过 setFilterContext 传入（对象身份变化即重载规则缓存）。
+  const filterContext = {
+    keyword: deps.filterKeyword && typeof deps.filterKeyword === 'object' ? deps.filterKeyword : null,
+    defaults: deps.filterDefaults && typeof deps.filterDefaults === 'object' ? deps.filterDefaults : null,
+    defaultsSig: ''
+  }
+  // 按内容而不是对象身份更新（App 每轮可能重建 config 对象；身份每次都变会让规则缓存每轮重载）。
+  function setFilterContext ({ keyword, defaults } = {}) {
+    let changed = false
+    if (keyword && typeof keyword === 'object') {
+      const next = typeof keyword.zkt_gjc === 'string' ? keyword.zkt_gjc : ''
+      if (!filterContext.keyword || filterContext.keyword.zkt_gjc !== next) {
+        filterContext.keyword = { zkt_gjc: next }
+        changed = true
+      }
+    }
+    if (defaults && typeof defaults === 'object') {
+      let sig = ''
+      try { sig = JSON.stringify(defaults) } catch (e) { sig = '' }
+      if (sig !== '' && sig !== filterContext.defaultsSig) {
+        filterContext.defaults = defaults
+        filterContext.defaultsSig = sig
+        changed = true
+      }
+    }
+    return changed
+  }
   const configPath = deps.configPath || env.XBK_BATCH_CONFIG || path.join(dir, FILES.config)
   const statePath = path.join(dir, FILES.state)
   const lockPath = path.join(dir, FILES.lock)
@@ -796,7 +1044,13 @@ function createRuntime (deps = {}) {
     state.schema = SCHEMA
     state.updatedAt = now()
     ensureDir()
-    const ok = writeAtomic(statePath, JSON.stringify(state), '攒批状态')
+    const text = JSON.stringify(state)
+    // 写侧也守 32MiB：写出比读上限还大的状态会让下一次 readState fail-closed（队列永久卡死）。
+    if (Buffer.byteLength(text, 'utf8') > STATE_MAX_BYTES) {
+      log('⚠️ 攒批状态将超过 32 MiB 上限，本轮拒绝写入（请人工清理队列）')
+      return false
+    }
+    const ok = writeAtomic(statePath, text, '攒批状态')
     if (!ok) log('⚠️ 攒批状态落盘失败（本轮改动只在内存里，重启会丢）')
     // 写成功后刷新镜像签名：下一次 reloadMirror 不该把「自己刚写的」当成别人改的。
     mirrorSig = ok ? stateSig() : ''
@@ -1038,6 +1292,62 @@ function createRuntime (deps = {}) {
     }
   }
 
+  // v3.566：发送前按当前生效规则重匹配队列（入队后新增的屏蔽词 / TTL 要即时生效）。
+  // 放在 maybeFlush 求 due **之前**（部分被拦后 windowStart 要按剩余条目重算，due 跟着变），
+  // 手动 flush 也走这里。被拦条目立刻落盘，发送失败也不会再带回来重试。
+  let lastPruneWarn = ''
+  function pruneQueue (state, nowMs) {
+    if (state.items.length === 0) return { blocked: 0, ok: true }
+    const rechecked = pruneBlockedEntries(state.items, {
+      cacheDir: rulesDir,
+      defaults: filterContext.defaults,
+      keyword: filterContext.keyword
+    })
+    if (!rechecked.ok) {
+      // fail-open：读不到/读坏了规则时一条都不删，照原样发送（丢条目比放错更糟）。
+      // 同一告警每个 runtime 只打一次（app 每轮都会走到这里，规则坏着不能每 5 秒刷一行）。
+      const message = `⚠️ 攒批重匹配跳过（当前规则不可用，队列照原样发送）：${safeErrorMessage(rechecked.error)}`
+      if (message !== lastPruneWarn) {
+        lastPruneWarn = message
+        log(message)
+      }
+      return { blocked: 0, ok: true }
+    }
+    lastPruneWarn = ''
+    if (rechecked.blocked.length === 0) return { blocked: 0, ok: true }
+    const blockedCount = rechecked.blocked.length
+    const before = { items: state.items, windowStart: state.windowStart, quietSuppressed: state.quietSuppressed }
+    state.items = rechecked.kept
+    if (state.items.length === 0) {
+      // 与「发完清零」/ removeKeys 同口径：只归零 windowStart 会留下 quietSuppressed=true，
+      // evaluateDue 下一轮会把新入队条目当 07:00 补发立刻发出去（绕过时间/条数窗口）。
+      state.windowStart = 0
+      state.quietSuppressed = false
+    } else {
+      // 部分被拦：窗口起点按剩余条目最早入队时间重算（旧起点可能正是被删掉的那条）。
+      let earliest = 0
+      for (const entry of state.items) {
+        const at = addedAtOf(entry)
+        if (at > 0 && (earliest === 0 || at < earliest)) earliest = at
+      }
+      if (earliest > 0) state.windowStart = earliest
+      // 剩下的条目如果都在今天 07:00 之后入队，就不该再带「夜里攒的」补发标记——
+      // 否则 evaluateDue 会凭 quietSuppressed=true 把 07:00 后的新条目立刻当补发发出去。
+      // 另外 00:00–02:00（静默窗口之前）不算补发时段：那时入队的条目不能打这个标记，否则立刻被发。
+      state.quietSuppressed = quietCarryFlag(nowMs, state.items, state.windowStart)
+    }
+    if (writeState(state) !== true) {
+      // 被拦条目没落盘就不能继续发：磁盘上还是旧队列，重启后会把它们再读回来（重复发）。
+      state.items = before.items
+      state.windowStart = before.windowStart
+      state.quietSuppressed = before.quietSuppressed
+      log('⚠️ 攒批重匹配：被拦条目落盘失败，本轮不发送（保留原队列，下轮再试）')
+      return { blocked: blockedCount, ok: false, error: new Error('被拦条目落盘失败，本轮不发送') }
+    }
+    log(`🧹 攒批重匹配：当前规则拦下 ${blockedCount} 条已移出队列（剩余 ${state.items.length} 条）`)
+    return { blocked: blockedCount, ok: true }
+  }
+
   // 需求⑥/⑨：发送的**临界区内部**实现（调用方已持锁、已读状态）。
   // manual=true 时忽略静默窗口（用户主动行为）与总开关/触发条件。
   // 失败语义：只移除「已成功发出的分条」里的条目，其余原样保留；绝不整批丢弃、绝不重发已成功部分。
@@ -1165,6 +1475,8 @@ function createRuntime (deps = {}) {
       const nowMs = now()
       const cfg = effectiveConfig(read.state)
       syncMirror(read.state, cfg.config)
+      const pruned = pruneQueue(read.state, nowMs)
+      if (!pruned.ok) return { sent: false, reason: 'state-write-failed', error: pruned.error, message: safeErrorMessage(pruned.error), pending: read.state.items.length, remaining: read.state.items.length, due: reason }
       const result = await flushLocked(read.state, nowMs, { manual, reason })
       return { ...result, due: reason }
     })
@@ -1179,6 +1491,8 @@ function createRuntime (deps = {}) {
       const cfg = effectiveConfig(state)
       // 发送（含失败）都会原地改 state：先把镜像指向同一个对象，tick 立刻看到 lastEarlySlotAt/queue 变化。
       syncMirror(state, cfg.config)
+      const pruned = pruneQueue(state, nowMs)
+      if (!pruned.ok) return { sent: false, reason: 'state-write-failed', error: pruned.error, message: safeErrorMessage(pruned.error), pending: state.items.length, remaining: state.items.length }
       const due = evaluateDue({ state, config: cfg.config, nowMs })
       if (!due.due) {
         // 静默期内「本该发」的批次打上补发标记（07:00 之后第一轮补发）；顺带记住 lastGoodConfig。
@@ -1223,9 +1537,23 @@ function createRuntime (deps = {}) {
     if (!read.fatal) syncMirror(state, cfg.config)
     const nowMs = now()
     const quiet = quietInfo(nowMs)
-    const next = nextSendAt({ state, config: cfg.config, nowMs })
-    const pending = state.items.length
-    const addedTimes = state.items.map((entry) => entry.addedAt).filter((at) => Number.isFinite(at) && at > 0)
+    // v3.566：状态页与实发同口径——按当前规则只读重判（不写状态），待发条数/下次预计都按剩余条目算，
+    // 否则加了屏蔽词后 --status 还会说「条数到·下次预计现在」，实际却不会发。
+    let recheckBlocked = 0
+    let viewState = state
+    if (!read.fatal && state.items.length > 0) {
+      const rc = pruneBlockedEntries(state.items, { cacheDir: rulesDir, defaults: filterContext.defaults, keyword: filterContext.keyword })
+      if (rc.ok && rc.blocked.length > 0) {
+        recheckBlocked = rc.blocked.length
+        const kept = rc.kept
+        const times = kept.map((entry) => addedAtOf(entry)).filter((at) => at > 0)
+        const winStart = times.length ? Math.min(...times) : state.windowStart
+        viewState = { ...state, items: kept, windowStart: winStart, quietSuppressed: quietCarryFlag(nowMs, kept, winStart) }
+      }
+    }
+    const next = nextSendAt({ state: viewState, config: cfg.config, nowMs })
+    const pending = viewState.items.length
+    const addedTimes = viewState.items.map((entry) => entry.addedAt).filter((at) => Number.isFinite(at) && at > 0)
     return {
       enabled: !!cfg.config.enabled,
       config: {
@@ -1245,14 +1573,15 @@ function createRuntime (deps = {}) {
       configSource: cfg.source,
       configErrors: cfg.errors,
       pending,
+      blocked: recheckBlocked,
       oldestAt: addedTimes.length ? Math.min(...addedTimes) : null,
       newestAt: addedTimes.length ? Math.max(...addedTimes) : null,
-      windowStart: state.windowStart || null,
+      windowStart: viewState.windowStart || null,
       lastSentAt: state.lastSentAt || null,
       lastSentCount: state.lastSentCount || 0,
       lastFlush: state.lastFlush,
       lastError: state.lastError,
-      quietSuppressed: state.quietSuppressed === true,
+      quietSuppressed: viewState.quietSuppressed === true,
       lastEarlyAt: state.lastEarlyAt || null,
       lastEarlySlotAt: state.lastEarlySlotAt || null,
       earlyWindowSent: state.earlyWindowSent || null,
@@ -1274,7 +1603,7 @@ function createRuntime (deps = {}) {
         }
       })(),
       // 需求⑫（v3.552）：状态页要能看出「窗口内逐分钟发送」当前处于哪一分钟、下一分钟会不会发。
-      earlySlot: earlySlotStatus({ state, config: cfg.config, nowMs }),
+      earlySlot: earlySlotStatus({ state: viewState, config: cfg.config, nowMs }),
       quiet: { inQuiet: quiet.inQuiet, endsAt: quiet.todayEndsAt },
       nextSendAt: next ? next.at : null,
       nextReason: next ? next.reason : 'empty',
@@ -1328,6 +1657,7 @@ function createRuntime (deps = {}) {
     tickOnce,
     startTicker,
     writeConfig,
+    setFilterContext,
     render: (entries, opts) => renderBatch(entries, opts)
   }
 }
@@ -1547,8 +1877,16 @@ async function main (argv = process.argv.slice(2), env = process.env, deps = {})
     if (has('--flush-now')) {
       if (has('--preview')) {
         const read = runtime.readState()
-        const rendered = renderBatch(read.state.items, { now: Date.now() })
-        printJson({ preview: true, pending: read.state.items.length, messages: rendered.messages, title: rendered.title, chunks: rendered.chunks.map((c) => ({ index: c.index, count: c.items.length, bytes: c.bytes, chars: c.chars })) })
+        // v3.566：预览与实发同口径——实发会先按当前规则重匹配，预览也按同一份规则只读筛一次
+        // （不写状态），否则「看到的条数」比真发多。
+        const rechecked = pruneBlockedEntries(read.state.items, { cacheDir: resolveRulesDir(env, resolveDir(env)) })
+        const kept = rechecked.ok ? rechecked.kept : read.state.items
+        // 预览也要如实说明「这次没重判」（规则缺失/损坏），不能静默按未筛队列报数。
+        const recheckSkipped = rechecked.ok ? (rechecked.skipped || null) : 'unavailable'
+        // 只有规则不可用（损坏/读不到）才告警；没有覆盖文件是正常默认形态，静默（JSON 里仍带 recheckSkipped）。
+        if (recheckSkipped === 'unavailable') process.stderr.write(`⚠️ 预览未重判（${safeErrorMessage(rechecked.error)}）\n`)
+        const rendered = renderBatch(kept, { now: Date.now() })
+        printJson({ preview: true, pending: kept.length, blocked: rechecked.ok ? rechecked.blocked.length : 0, recheckSkipped, messages: rendered.messages, title: rendered.title, chunks: rendered.chunks.map((c) => ({ index: c.index, count: c.items.length, bytes: c.bytes, chars: c.chars })) })
         return 0
       }
       const withSender = createRuntime({ dir: resolveDir(env), env, now: deps.now, log: (line) => process.stderr.write(line + '\n'), send: loadSender(env) })
@@ -1608,8 +1946,10 @@ async function main (argv = process.argv.slice(2), env = process.env, deps = {})
         process.stderr.write('攒批状态文件过大/无法安全读取：本轮拒绝写入（请人工检查 batch.state.json）\n')
         return 1
       }
-      if (!st.enabled || st.pending === 0) {
-        if (has('--json')) printJson({ sent: false, reason: st.enabled ? 'empty' : 'disabled', pending: st.pending, configErrors: st.configErrors })
+      // 注意：st.pending 是「按当前规则只读重判后」的条数；全被拦时 pending=0 但 blocked>0，
+      // 这时仍要进 maybeFlush 把被拦条目真正移出队列（否则它们永远留在 batch.state.json）。
+      if (!st.enabled || (st.pending === 0 && !st.blocked)) {
+        if (has('--json')) printJson({ sent: false, reason: st.enabled ? 'empty' : 'disabled', pending: st.pending, blocked: st.blocked || 0, configErrors: st.configErrors })
         else process.stdout.write(`未发送：${st.enabled ? '没有待发线报' : '攒批已关闭'}${st.configErrors.length ? `（配置不合法：${st.configErrors.join('；')}）` : ''}\n`)
         return st.configErrors.length ? 2 : 0
       }

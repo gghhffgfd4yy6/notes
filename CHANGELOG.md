@@ -3424,3 +3424,16 @@ PR #462 的门禁收口（不改攒批行为，只修「慢机误红」与静态
 - **队列兼容**：旧队列空 `perJinText` 不再当终值，重新计算；已发送版本比对忽略 `perJinText`，避免升级后旧“更多”条目已发仍留队列重推。
 - **测试**：`test_digest.js` 133 → 136 例（v3.565-1…3）；`test_batch.js` 138 例保持通过。
 - **版本**：`v3-entry` 行段 1-858 → 1-859（版本头新增一行）。
+
+## v3.566
+
+- **发送前重匹配**：攒批发送前（`maybeFlush` 求 due 之前 + 手动 `flush`；`--tick`、app 每轮抓取、`--flush-now` 都会走到，100ms 快轮询 / `--watch` 未到点不进）用**当前生效规则**（同目录 `filter-rules.json`，TTL 过期行已剔除）重新判定队列条目，被拦下的移出队列并立即落盘，其余照常发。解决「入队后才加屏蔽词，条目还是照发」（如 `9.9找搭子`）。
+- **窗口/补发标记**：全部被拦按空批处理（不发、`windowStart` 归零并清 `quietSuppressed`）；部分被拦按剩余条目重算 `windowStart`，`quietSuppressed` 也跟着重算（剩下的都在今天 07:00 之后就不带补发标记，避免新条目被当 07:00 补发立刻发出）。
+- **落盘/目录/白名单**：被拦条目落盘失败时本轮不发送、内存回滚并返回 `error`（`--flush-now` 退 3、`--tick` 写原因；避免重启后重复发被删条目）；`writeState` 写侧也守 32MiB；`--tick` 全被拦时仍进 `maybeFlush` 真正移除条目；队列全是无快照旧条目时跳过重判不读规则；CLI 白名单取 `Config.keyword`；规则文件按 `XBK_CACHE_DIR` 读（与 `XBK_BATCH_DIR` 分开时也生效）；App 每轮把生效 keyword / 默认层交给批处理运行时（`setFilterContext`），`zkt_gjc` 白名单收紧后标题不再命中的队列条目同样移出。
+- **重判字段**：入队快照原文标题/正文（title ≤ 256 / content ≤ 1024 字符，只认 `item.title`/`item.content`，不回落 digest，避免「入队能过、重判误删」）+ 快照 `match` 里的楼主/登记时间/分类别名/分类名（`normalizeItem` 会丢这些字段，缺它们则 `pingbilouzhu`、`zhanxianlouzhu`、`pingbifenlei` 的「大类:」「细类:」与 `pingbitime` 永不命中）；其余字段 ≤ 256 字符、别名数组 ≤ 8×64、整份快照 JSON ≤ 1024 字符（逐级收缩），防 feed 超长字段把状态撑到 32MiB fail-closed。代码默认层取 `Config.filter`（与 App 同源）；旧条目无快照按「不判、保留」处理。
+- **规则读取**：带 App 同口径 `deps`（`RuleEngine`/`compileUserRegex`/`re2Available`）走深度校验——非法正则文件在 App 判 corrupt，这里同样判 corrupt 并 fail-open，不拿 App 未生效的规则删条目；读入走 `loadFilterRulesCached` 签名缓存 + 编译产物缓存（app 每 5 秒一轮，不能每轮重读 120KB 并重编译）。
+- **fail-open 口径**：**没有** `filter-rules.json` 是正常默认形态（只有代码默认层）→ 不重判、不告警；规则**损坏/降级/读不到**才一条不删、照原样发送并留告警（同一告警每 runtime 只打一次）。**不做反向**（删掉屏蔽词后不补回已删条目）。
+- **状态与预览**：`--status` 与 `--flush-now --preview` 做同一份**只读**重判（不写状态），`pending`/`nextSendAt` 按剩余条目算、另报 `blocked` 条数。
+- **测试**：`test_batch.js` 138 → 164 例（v3.566 二十六例：新增词拦掉剩余照发、全拦不发且落盘、规则损坏 fail-open、损坏告警只打一次、非法正则按 App 口径判损坏、无覆盖文件不重判不告警、TTL 过期放行/未过期照拦、清 `quietSuppressed`、部分拦 windowStart 重算、部分拦 quietSuppressed 重算、00:10 静默前不打补发标记、夜里被拦后 status 不报 quiet-end、楼主/大类规则与白名单、正文按原文判定、登记时间规则、只有 content_html 不误删、旧条目无快照不误删、快照上限、`--status` blocked、`--preview` 只读重判）。
+- **文档**：`XBK_BATCH.md` 新增「发送前按当前规则重匹配（v3.566）」节；`SYSTEM_CONTRACT.md`、`README.md` 同步。
+- **版本**：`v3-entry` 行段 1-859 → 1-860（版本头新增一行）。
