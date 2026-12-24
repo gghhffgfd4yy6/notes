@@ -421,6 +421,25 @@ function parseWeightCore (rawTitle) {
     }
   }
 
+  // 2.8) “100*3g”：数量在前、无单位，按 N 份 × W 计（与“100条3g/条”同口径）
+  {
+    const starBefore = new RegExp('(?<![\\d.])(\\d+)\\s*[*×xX＊]\\s*' + W_SRC, 'g')
+    let sb
+    while ((sb = starBefore.exec(t))) {
+      if (consumed[sb.index]) continue
+      let end = starBefore.lastIndex
+      let count = parseInt(sb[1], 10)
+      const trail = /^\s*[*×xX＊]\s*(\d+)\s*(?:袋|包|盒|件|份|个|瓶|罐|桶|箱)/.exec(t.slice(end))
+      if (trail) {
+        count *= parseInt(trail[1], 10)
+        end += trail[0].length
+      }
+      addCandidate(num(sb[2]) * UNIT_G[sb[3]], count, t.slice(sb.index, end), { multUnit: '条' })
+      markConsumed(consumed, sb.index, end)
+      starBefore.lastIndex = end
+    }
+  }
+
   // 3) 大闸蟹 “3.0两×4对8只” -> 按 8 只计
   CRAB_RE.lastIndex = 0
   let m

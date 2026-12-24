@@ -538,19 +538,24 @@ function noteBlock (note) {
 
 // v3.562：每斤价（元/500g）。解析器只在有把握（computed）时返回数值，其余（skip / 异常）
 // 一律返回空串——拿不准宁可不显示，绝不能推一个算错的价格。只输出数字，不参与 HTML 拼接。
-// 范围门槛：只有来源分类以“好单线报-食品饮料-”开头的条目才显示（更多/生活服务/微博/酷安/
-// 超话等即使解析成功也不展示），口径紧于解析器本身。
+// 范围门槛：来源分类以“好单线报-食品饮料-”或“好单线报-更多-”开头的条目才显示（生活服务/微博/
+// 酷安/超话等即使解析成功也不展示），口径紧于解析器本身。2026-12-24：源站把部分食品归到“更多”
+// （如 7862715 牛胸肋条，解析成功 35.955 元/斤），允许“更多”来源显示；非食品标题仍由解析器 skip。
 // 缓存只在同一对象且 title/body/catename 未变时命中；ensureSingleFits 的截断副本是每次新建的
 // 对象，不走缓存，而是通过 perJinText 显式携带原条目的每斤价（截断只影响展示，不重算价格）。
 const perJinCache = new WeakMap()
-const PER_JIN_CAT_PREFIX = '好单线报-食品饮料-'
+// “更多”是混合来源：只有标题/正文出现明确食品词才放行，避免洗衣液等非食品因标题带重量而误显示。
+const PER_JIN_MORE_FOOD_RE = /(?:食|吃|牛|羊|猪|鸡|鸭|鹅|鱼|虾|蟹|肉|蛋|奶|乳|米|面|油|茶|咖啡|果|蔬|菜|豆|坚果|零食|饼|糕|糖|酱|醋|盐|酒|饮料|蜂蜜|麦片|速食|火锅|螺蛳|肠|丸|粽|月饼|奶酪|黄油|酸奶|罐头|海苔|紫菜|菌|菇|枣|粮|调味|矿泉水|饮用水|苏打水|可乐|雪碧|方便面|自热|卤|烤|炸|冻|饺|馒|粉)/
 
 function perJinEligible (item) {
-  return typeof item.catename === 'string' && item.catename.startsWith(PER_JIN_CAT_PREFIX)
+  if (typeof item.catename !== 'string') return false
+  if (item.catename.startsWith('好单线报-食品饮料-')) return true
+  if (!item.catename.startsWith('好单线报-更多-')) return false
+  return PER_JIN_MORE_FOOD_RE.test(`${item.title || ''} ${item.body || item.content || ''}`)
 }
 
 function computePerJinText (title, content, catename) {
-  if (typeof catename !== 'string' || !catename.startsWith(PER_JIN_CAT_PREFIX)) return ''
+  if (!perJinEligible({ catename, title, body: content })) return ''
   try {
     const res = PerJin.evaluate({ title, content })
     const amount = res && res.status === 'computed' ? Number(res.yuan_per_jin) : Number.NaN
@@ -565,10 +570,14 @@ function computePerJinText (title, content, catename) {
 function perJinValue (item) {
   try {
     if (!item || typeof item !== 'object') return ''
-    if (!perJinEligible(item)) return ''
     // 截断副本：原条目的计算结果已算好并携带过来，绝不用截断后的 title/body 重算。
     // 只接受严格的两位小数（本地状态被写坏/注入 HTML 时直接丢弃，不拼进 HTML）。
-    if (typeof item.perJinText === 'string') return /^\d+\.\d{2}$/.test(item.perJinText) ? item.perJinText : ''
+    // v3.565：旧队列条目可能存的是 perJinText:''（升级前未纳入“更多”），空值不能当终值，
+    // 继续走下面的计算；非空值仍是终值（含截断副本与 skip）。
+    if (typeof item.perJinText === 'string' && item.perJinText) {
+      return /^\d+\.\d{2}$/.test(item.perJinText) ? item.perJinText : ''
+    }
+    if (!perJinEligible(item)) return ''
     const title = item.title
     const body = item.body
     const catename = item.catename

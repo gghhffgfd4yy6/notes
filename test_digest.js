@@ -2181,11 +2181,13 @@ check('v3.562-9 四舍五入进位到 10.00；toFixed(2) 为 0.00 时隐藏整�
   assert.ok(!zero.includes(Digest.STYLE.perJin), '0.00 不得带入每斤价样式')
 })
 
-check('v3.562-10 来源门槛：仅 好单线报-食品饮料- 显示，更多/生活服务/微博/酷安一律不显示', () => {
+check('v3.562-10 来源门槛：食品饮料/更多显示，生活服务/微博/酷安不显示', () => {
   const title = '沃隆坚果礼盒1.32kg 99.9元'
-  const shown = Digest.renderItem(foodNorm({ id: 6008, title, content: '', price: '' }))
-  assert.ok(shown.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), '食品饮料来源必须显示')
-  for (const catename of ['好单线报-更多-京东', '好单线报-生活服务-京东', '微博线报-京东', '微博超话', '酷安', '好单线报-食品饮料']) {
+  for (const catename of ['好单线报-食品饮料-京东', '好单线报-更多-京东']) {
+    const shown = Digest.renderItem(norm({ id: 6008, title, content: '', price: '', catename }))
+    assert.ok(shown.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), `${catename} 必须显示：${shown}`)
+  }
+  for (const catename of ['好单线报-生活服务-京东', '微博线报-京东', '微博超话', '酷安', '好单线报-食品饮料']) {
     const item = norm({ id: 6009, title, content: '', price: '', catename })
     assert.strictEqual(item.catename, catename, 'normalizeItem 必须保留原始 catename')
     const html = Digest.renderItem(item)
@@ -2487,6 +2489,54 @@ check('v3.564-4 title per-jin vs body per-jin conflict', () => {
   x = r('\u798f\u4e34\u95e85kg*4\u888b 1.9\u5143/\u65a4', '\u5230\u624b1.9\u5143/\u65a4')
   assert.strictEqual(x.status, 'computed')
   assertClose(x.yuan_per_jin, 1.9)
+})
+
+check('v3.565-1 更多分类食品（7862715）显示每斤价', () => {
+  const item = norm({
+    id: 6020,
+    title: '惠选进口原切牛胸肋条净重2斤 拍2件 143.82元',
+    content: '京东此款目前活动售价89.9元，25日10点单价79.9元，下单领取满2件打9折优惠券，下单2件，实付低至143.82元。',
+    price: '',
+    catename: '好单线报-更多-京东|整点'
+  })
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes(`${PER_JIN_OPEN}35.95元/斤</span>`), `更多分类应显示 35.95：${html}`)
+
+  const nonFood = norm({ id: 6022, title: '维生素C泡腾片1kg 99元', content: '', price: '', catename: '好单线报-更多-京东' })
+  const nonFoodHtml = Digest.renderItem(nonFood)
+  assert.ok(!nonFoodHtml.includes('元/斤'), `更多分类非食品不得显示：${nonFoodHtml}`)
+})
+
+check('v3.565-2 100*3g 与赠20条 计 360g', () => {
+  const item = norm({
+    id: 6021,
+    title: '有机甜菜根粉100*3g加赠20条摇摇杯 62元',
+    content: '甜菜根粉100*3g到手62元，拍一盒加赠20条。',
+    price: '',
+    catename: '好单线报-更多-淘宝'
+  })
+  const res = PerJin.evaluate({ title: item.title, content: item.body })
+  assert.strictEqual(res.status, 'computed')
+  assert.strictEqual(res.total_weight_g, 360)
+  assertClose(res.yuan_per_jin, 86.1111)
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes(`${PER_JIN_OPEN}86.11元/斤</span>`), `应显示 86.11：${html}`)
+})
+
+check('v3.565-3 100*3g*2袋 数量在前并带后置包装倍率', () => {
+  const item = norm({
+    id: 6023,
+    title: '有机甜菜根粉100*3g*2袋 62元',
+    content: '',
+    price: '',
+    catename: '好单线报-更多-淘宝'
+  })
+  const res = PerJin.evaluate({ title: item.title, content: item.body })
+  assert.strictEqual(res.status, 'computed')
+  assert.strictEqual(res.total_weight_g, 600)
+  assertClose(res.yuan_per_jin, 51.6667)
+  const html = Digest.renderItem(item)
+  assert.ok(html.includes(`${PER_JIN_OPEN}51.67元/斤</span>`), `应显示 51.67：${html}`)
 })
 
 // ==================== 汇总 ====================
