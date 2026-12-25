@@ -35,6 +35,7 @@
 //      的信息，(b) 是唯一能活到 job 末尾的通道。
 // ============================================================
 const fs = require('node:fs')
+const os = require('node:os')
 const path = require('node:path')
 
 // TAP 写出口：历史上**想**要一个 fd 1 之外的私有出口——动机（实测，非推测）：xbk_storage.js 里有
@@ -201,6 +202,106 @@ const isDryRun = process.env.STRYKER_DRY_RUN === 'true'
 // （`stryker-output-${pid}.json`，写在 spawn 出来的被测进程 cwd）。
 const coverageJsonName = `stryker-output-${process.pid}.json`
 
+// 子进程覆盖桥（dry run）：tap-runner 只把覆盖率 hook 预加载到本测试文件进程；本测试文件
+//   spawn 的 node 子进程（如 `execFileSync(node, ['-e', probe])`）里 require 的插桩模块把覆盖
+//   写在自己的 `global.__stryker__.mutantCoverage`，父进程看不到 ⇒ perTest 归因缺失 ⇒ TAP 档判
+//   NoCoverage 且不跑任何测试。这里给子进程挂 `--require <bridge>`（`NODE_OPTIONS` 被 spawn 继承，
+//   孙进程同样挂上），子进程退出时把覆盖写到私有目录；父进程退出时按 mutation id 累加合并进
+//   自己那份 stryker-output-<pid>.json 的 `mutantCoverage`（由 annotateCoverageJson 在 hook 落盘后做）。
+// 只对 dry run 生效：变异体跑不需要覆盖（hook 在非 dry run 会删掉 mutantCoverage），且避免给
+//   每个变异体 × 测试文件 × 子进程加 --require 开销。任何失败都只降级（不改变退出码/输出），
+//   没有桥时行为与旧实现逐字相同。
+const CHILD_COV_DIR_ENV = 'XBK_TAP_CHILD_COV_DIR'
+let childCovDir = null
+let childCovInstalled = false
+
+function installChildCoverageBridge () {
+  if (!isDryRun || childCovInstalled) return childCovDir
+  childCovInstalled = true
+  try {
+    const bridgeFile = path.resolve(__dirname, 'tap-child-coverage-bridge.js')
+    // 桥文件不在（例如只复制了 shim 的旧夹具沙箱）⇒ 不注入 NODE_OPTIONS：否则之后任何 node 子进程
+    // （包括看门狗 Worker）启动都会因找不到 --require 模块直接失败 ⇒ 退化为旧行为（fail-soft），
+    // 不放一个必然炸的预加载选项出去。
+    if (!fs.existsSync(bridgeFile)) return null
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-cov-'))
+    // NODE_OPTIONS 是空格分词：路径含空白时加双引号（Node 的 NODE_OPTIONS 解析支持引号，实测）。
+    const requireOpt = `--require=${/\s/.test(bridgeFile) ? `"${bridgeFile}"` : bridgeFile}`
+    const inherited = (process.env.NODE_OPTIONS || '').trim()
+    if (!inherited.includes(bridgeFile)) {
+      process.env.NODE_OPTIONS = inherited ? `${inherited} ${requireOpt}` : requireOpt
+    }
+    process.env[CHILD_COV_DIR_ENV] = dir
+    childCovDir = dir
+    return dir
+  } catch (err) {
+    // 建不了目录/改了 env 失败 ⇒ 退化为没有桥（与旧实现一致），只留 stderr 证据不动退出码。
+    try {
+      fs.writeSync(2, `tap-shim: 子进程覆盖桥未能启用（${err && err.code ? err.code : 'unknown'}）——本 dry run 的 perTest 归因可能退化\n`)
+    } catch { /* stderr 也不可写：桥本来就是纯增益路径 */ }
+    return null
+  }
+}
+
+function mergeCoverageCounts (dst, src) {
+  if (!src || typeof src !== 'object' || Array.isArray(src)) return
+  for (const [mutantId, count] of Object.entries(src)) {
+    const n = Number(count)
+    if (!Number.isFinite(n) || n <= 0) continue
+    dst[mutantId] = (dst[mutantId] || 0) + n
+  }
+}
+
+// 把子进程写出的覆盖文件合并进父进程 coverage 对象：
+//   - static 按 mutation id 累加（同一 mutant 在父子两处各命中若干次 ⇒ 总共命中次数）；
+//   - perTest 按当前测试 id 分桶（dry run 里 tap-runner 不设 currentTestId，实际通常为空；
+//     但若插桩代码或将来设置了，也要按 testId 各自合并，不能混进 static）。
+// 每个子进程只写它自己的覆盖（不写它孙进程的），所以目录里每个文件只合并一次，不重复计数。
+function mergeChildCoverage (parsed) {
+  if (!childCovDir) return
+  try {
+    const names = fs.readdirSync(childCovDir)
+    let cov = parsed.mutantCoverage
+    for (const name of names) {
+      // 以点开头的是桥的临时文件；只读完成的 .json（<pid>.json 形态）
+      if (!name.endsWith('.json') || name.startsWith('.')) continue
+      let child
+      try {
+        child = JSON.parse(fs.readFileSync(path.join(childCovDir, name), 'utf8'))
+      } catch {
+        // 单个坏文件（写了一半被读、或子进程是旧版本写的）跳过，不影响其它文件与最终 JSON。
+        continue
+      }
+      if (!child || typeof child !== 'object') continue
+      if (!cov || typeof cov !== 'object' || Array.isArray(cov)) {
+        cov = { static: {}, perTest: {} }
+        parsed.mutantCoverage = cov
+      }
+      if (!cov.static || typeof cov.static !== 'object' || Array.isArray(cov.static)) cov.static = {}
+      if (!cov.perTest || typeof cov.perTest !== 'object' || Array.isArray(cov.perTest)) cov.perTest = {}
+      mergeCoverageCounts(cov.static, child.static)
+      if (child.perTest && typeof child.perTest === 'object' && !Array.isArray(child.perTest)) {
+        for (const [testId, perTestCoverage] of Object.entries(child.perTest)) {
+          if (!cov.perTest[testId] || typeof cov.perTest[testId] !== 'object') cov.perTest[testId] = {}
+          mergeCoverageCounts(cov.perTest[testId], perTestCoverage)
+        }
+      }
+    }
+  } catch {
+    // 桥是纯增益路径：读目录/合并任何异常都只损失「子进程那份覆盖」，绝不拖垮本进程的
+    // tapPoints/退出码/已有 coverage 输出（仍写回 hook 落的原 JSON，行为退回无桥）。
+  }
+}
+
+function cleanupChildCovDir () {
+  if (!childCovDir) return
+  const dir = childCovDir
+  childCovDir = null
+  try {
+    fs.rmSync(dir, { recursive: true, force: true })
+  } catch { /* 清理失败不得改变退出码；临时目录在 os.tmpdir 下，由系统兜底回收 */ }
+}
+
 // (a) 把 tapPoints 写进**已产出**的 coverage JSON。hook.cjs 的 process.on('exit', finalCleanup) 比本
 //    文件先注册 ⇒ 退出时它先写、这里后读，读到的就是它刚落的文件（文件头 10-13 行记了这个顺序）。
 //    任何失败都只留 stderr 证据、**不动退出码**：tap-runner 拿这个文件当唯一输入（JSON.parse），
@@ -223,6 +324,8 @@ function annotateCoverageJson (points) {
     }
     const parsed = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    // 子进程覆盖先并入（父进程自己的 static/perTest 在 hook 落盘的 raw 里；合并只会增加命中数）。
+    mergeChildCoverage(parsed)
     parsed.tapPoints = points
     fs.writeFileSync(coverageJsonName, JSON.stringify(parsed))
   } catch (err) {
@@ -268,6 +371,8 @@ process.on('exit', (code) => {
   // code 是 process.exit() 的入参（硬退出那条路径上仍是 0）——记录里必须写**真实**退出码，
   // 否则「投递失败」在记录里会伪装成「正常退出、只是 0 个点」。
   appendTapPointRecord(deliveredPoints, process.exitCode == null ? code : process.exitCode)
+  // 合并/注解都做完后清理私有目录（子进程已退出并写完文件；清理失败不影响退出码）。
+  cleanupChildCovDir()
 })
 
 // 4) 每个 TAP 测试文件子进程的看门狗（XBK_TAP_FILE_TIMEOUT_MS，未设/≤0 关闭 ⇒ 本地默认行为不变）。
@@ -355,6 +460,8 @@ function startFileWatchdog (ms) {
       '    try { fs.writeFileSync(workerData.output.file, workerData.output.payload) } catch {}\n' +
       '  }\n' +
       '  try { fs.writeSync(1, workerData.lines) } catch {}\n' +
+      // 看门狗路径不经 exit handler（SIGKILL 前先清掉子进程覆盖私有目录，避免 /tmp 残留）
+      '  if (workerData.cleanupDir) { try { fs.rmSync(workerData.cleanupDir, { recursive: true, force: true }) } catch {} }\n' +
       '  try { process.kill(workerData.pid, \'SIGKILL\') } catch {}\n' +
       '}, workerData.ms)\n',
       // execArgv: [] 必须显式清空：Worker 默认继承 process.execArgv（含 `-r tap-shim.js`），
@@ -362,11 +469,19 @@ function startFileWatchdog (ms) {
       {
         eval: true,
         execArgv: [],
+        // Worker 会按继承的 process.env.NODE_OPTIONS 再预加载一次（实测：缺文件即 worker 启动失败，
+        // 看门狗静默失效 → 同步死循环永远挂住）。看门狗不需要任何预加载，显式清掉 NODE_OPTIONS。
+        env: (() => {
+          const workerEnv = { ...process.env }
+          delete workerEnv.NODE_OPTIONS
+          return workerEnv
+        })(),
         workerData: {
           ms,
           pid: process.pid,
           lines,
           exitFlag,
+          cleanupDir: childCovDir,
           output: (() => {
             const payload = watchdogCoveragePayload()
             return payload === null ? null : { file: coverageJsonName, payload }
@@ -401,6 +516,8 @@ if (!testFileName) {
 } else {
   // 看门狗只在真正要执行被测文件时启用；skip/fatal 分支已同步退出，不需要它。
   const fileTimeoutMs = Number(process.env.XBK_TAP_FILE_TIMEOUT_MS || 0)
+  // 子进程覆盖桥必须在被测文件开始执行前装好（NODE_OPTIONS 传给之后 spawn 的 node 子进程）。
+  installChildCoverageBridge()
   startFileWatchdog(fileTimeoutMs)
 }
 // 正常路径无需注册任何东西：上方模块加载期注册的单一 exit handler 会在被测文件跑完后投点 + 落记录。

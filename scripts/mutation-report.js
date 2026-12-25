@@ -494,12 +494,12 @@ function writeReuseMeta (options) {
 }
 
 // ===== runner 档位：逐段披露「该段走哪个 stryker 配置」=========================================
-// 背景（独立审查 A2 · F-2）：PR-1 起 mutation.yml 的矩阵**逐段**用 `config` 选 runner——33 段走
-// `stryker.tap.config.js`（`coverageAnalysis:'perTest'`，会产出 NoCoverage），6 段留在
+// 背景（独立审查 A2 · F-2）：PR-1 起 mutation.yml 的矩阵**逐段**用 `config` 选 runner——34 段走
+// `stryker.tap.config.js`（`coverageAnalysis:'perTest'`，会产出 NoCoverage），5 段留在
 // `stryker.config.js`（command 档，`coverageAnalysis:'off'`）。command 档**结构上不产出 NoCoverage**
 // （见 mutation.yml 的矩阵注释与 .local/cmd-arts 的同段对照：`{'Killed':369,'Survived':75,'Timeout':1}`
-// 里根本没有 NoCoverage 状态）⇒ 这 6 段的 `无覆盖` 恒为 0 是 **runner 的盲区**，不是「已全部覆盖」。
-// 不披露 runner 会怎样：这 6 段上新增的 `covered 口径` 必然等于 `分数`（分母相同），再配上表下
+// 里根本没有 NoCoverage 状态）⇒ 这 5 段的 `无覆盖` 恒为 0 是 **runner 的盲区**，不是「已全部覆盖」。
+// 不披露 runner 会怎样：这 5 段上新增的 `covered 口径` 必然等于 `分数`（分母相同），再配上表下
 // 「NC=0 ⇒ 两列相等」的说明，读者会把「runner 看不见覆盖」读成「不存在未覆盖区域」——与本 PR
 // 「让不诚实的可见性浮出来」的立意相反。故日报必须**逐段**披露 runner 档位。
 //
