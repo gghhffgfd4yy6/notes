@@ -2902,10 +2902,10 @@ checkAsync('⑬ 状态路径被换成 FIFO：不阻塞（openNonBlocking），�
     // S4036：按名调用依赖 PATH，改为在固定目录里解析绝对路径（Linux/macOS 都在 /usr/bin 或 /bin）。
     const mkfifo = ['/usr/bin/mkfifo', '/bin/mkfifo'].find((p) => fs.existsSync(p))
     assert.ok(mkfifo, '本套件需要 mkfifo 构造 FIFO 夹具')
-    execFileSync(mkfifo, [path.join(dir, 'batch.state.json')], { timeout: 5000 })
+    execFileSync(mkfifo, [path.join(dir, 'batch.state.json')], { timeout: 5000, killSignal: 'SIGKILL' })
     // 裸 O_RDONLY 打开无写者的 FIFO 会永远阻塞：在进程内跑会把整套件挂死（连失败都打不出）。
     // 放进子进程 + 硬 timeout（与 test_filter_store.js 的取数口径一致：15s 强杀、内部 10s 返回），
-    // 挂死时 exit=124 / ETIMEDOUT 且 status 非 0；正常路径断言状态仍 unsafe。
+    // 挂死时 spawnSync 报 ETIMEDOUT 且由 SIGKILL 强杀（status/signal 非 0）；正常路径断言状态仍 unsafe。
     const probe = `
 const Batch = require('./scripts/xbk-batch.js')
 const dir = process.env.XBK_FIFO_DIR
@@ -3339,7 +3339,7 @@ checkAsync('⑯-2b 进程级：另一个进程入队的条目，独立 --watch �
     const raw = JSON.stringify([mkRaw(9701)])
     const producer = execFileSync(process.execPath, ['-r', shim, '-e',
       `const B = require(${JSON.stringify(CLI)}); const rt = B.createRuntime({ dir: process.env.XBK_BATCH_DIR, env: process.env, log: () => {} }); const r = rt.enqueue(${raw}, { baseUrl: ${JSON.stringify(BASE)} }); process.stdout.write(JSON.stringify(r.result || {}))`
-    ], { env, encoding: 'utf8', timeout: 10000 })
+    ], { env, encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL' })
     assert.strictEqual(JSON.parse(producer).added, 1, `生产者进程必须把条目入队：${producer}`)
 
     // watcher 必须看得到（重读镜像），但这一段已处理 ⇒ 不发。这里是「不该发生」的判定，
@@ -3362,7 +3362,7 @@ checkAsync('⑯-2b 进程级：另一个进程入队的条目，独立 --watch �
     // 发送成功到状态落盘有一个毫秒级窗口，这里轮询到两个口径同时成立（最多 5s）。
     setClock(T(9, 57, 5))
     const status = await waitUntil(() => {
-      const text = execFileSync(process.execPath, ['-r', shim, CLI, '--status'], { env, encoding: 'utf8', timeout: 10000 })
+      const text = execFileSync(process.execPath, ['-r', shim, CLI, '--status'], { env, encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL' })
       return (/本窗口已发 1 条消息 \/ 1 条线报/.test(text) && /上次发送：2026-12-07 09:57 · 1 条/.test(text)) ? text : null
     }, 5000, '--status 对账（本窗口已发/上次发送）')
     assert.ok(/本窗口已发 1 条消息 \/ 1 条线报/.test(status), status)

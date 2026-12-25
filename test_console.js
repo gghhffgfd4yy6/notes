@@ -1117,8 +1117,9 @@ const WATCHDOG_MARGIN_MS = 5000 // 看门狗在内层上界之外留的余量
 const TEST_TIMEOUT_MS = Math.max(RUN_DEADLINE_MS, SSE_SERIAL_WAIT_MS) + WATCHDOG_MARGIN_MS
 // 本地 HTTP 请求/建连兜底超时（可经 XBK_TEST_HTTP_TIMEOUT_MS 覆盖）：变异体让路由不
 // res.end / 不监听时，request()/listen()/openLiveStream() 不能一直等到 35s 看门狗；
-// 默认 8s 主动断开并报错（两条挂死用例从 70s+ 降到 ~16s）。
-const HTTP_TIMEOUT_MS = Math.min(Math.max(Number(process.env.XBK_TEST_HTTP_TIMEOUT_MS) || 8000, 1000), 15000)
+// 默认 10s 主动断开并报错（生产 LINE_DETAIL/LINE_SEARCH 超时是 8s，测试侧留 2s 余量，
+// 避免正常慢响应先被测试客户端判死；两条挂死用例从 70s+ 降到 ~20s）。
+const HTTP_TIMEOUT_MS = Math.min(Math.max(Number(process.env.XBK_TEST_HTTP_TIMEOUT_MS) || 10000, 1000), 15000)
 // ── C5-067：阈值只能引用常量，不能在用例里复制成裸数 ──
 // 陈旧锁判定阈值由 scripts/console.js 定义但**未导出**（`const FILTER_LOCK_STALE_MS = 10 * 1000`），
 // 测试侧只能持有一份具名常量（下方注释钉住来源），样本则由它派生——旧写法是 3 处裸 11000，
@@ -1182,7 +1183,7 @@ async function aok (name, fn) {
   let timedOut = false
   try {
     const work = Promise.resolve().then(fn)
-    // 看门狗判定超时后 work 仍可能稍后 reject（例如用例内部自己的 8s 等待又失败）；
+    // 看门狗判定超时后 work 仍可能稍后 reject（例如用例内部自己的 HTTP 请求超时又失败）；
     // race 已定局，这里显式吞掉，避免 unhandledRejection 把整个套件带崩、把失败数算错。
     work.catch(() => {})
     await Promise.race([
