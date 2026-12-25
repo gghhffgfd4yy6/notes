@@ -25,7 +25,7 @@ const SPECIAL_SEGMENTS = {
   'xbk_sendNotify_slim.js': ['sendnotify-part1', 'sendnotify-part2'],
   'xbk_storage.js': ['storage-part1', 'storage-part2'],
   'qinglong/xbk_push.js': ['qinglong-push-part1', 'qinglong-push-part2', 'qinglong-push-part3', 'qinglong-push-part4'],
-  'scripts/check-deps.js': ['check-deps-part1', 'check-deps-part2'],
+  'scripts/check-deps.js': ['check-deps-part1', 'check-deps-part2', 'check-deps-part3'],
   'scripts/status.js': ['status'],
   'scripts/console.js': ['console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13'],
   'scripts/xbk-batch-pure.js': ['batch-pure'],
@@ -33,7 +33,7 @@ const SPECIAL_SEGMENTS = {
 }
 // 拆段边界固定（与 mutation.yml 真实矩阵一致），终点随文件增长自动跟随。
 // 值为边界数组：N 个边界 ⇒ N+1 段（单边界即两段拆法）。
-const SPLIT_BOUNDARY_RANGES = { 'xbk_sendNotify_slim.js': [750], 'xbk_storage.js': [258], 'qinglong/xbk_push.js': [162, 303, 386], 'scripts/check-deps.js': [225], 'xbk_filter_store.js': [1217, 1947], 'scripts/console.js': [531, 1070, 1621, 2160, 2702, 3242, 3783, 4323, 4863, 5372, 5913, 6374] }
+const SPLIT_BOUNDARY_RANGES = { 'xbk_sendNotify_slim.js': [750], 'xbk_storage.js': [258], 'qinglong/xbk_push.js': [162, 303, 386], 'scripts/check-deps.js': [157, 225], 'xbk_filter_store.js': [1217, 1947], 'scripts/console.js': [531, 1070, 1621, 2160, 2702, 3242, 3783, 4323, 4863, 5372, 5913, 6374] }
 
 // 构造包含所有生产文件的 yml，行段可按文件覆盖
 function buildYml (overrides = {}) {
@@ -774,7 +774,7 @@ function run (ymlText) {
     const instrumenter = new Instrumenter(logger2)
     const audits = [
       { label: 'filter-store', file: 'xbk_filter_store.js', prefix: 'filter-store-part' },
-      { label: 'check-deps', file: 'scripts/check-deps.js', prefix: 'check-deps-part' },
+      { label: 'check-deps', file: 'scripts/check-deps.js', prefix: 'check-deps-part', expectedFull: 650, expectedCounts: [202, 230, 218] },
       { label: 'storage', file: 'xbk_storage.js', prefix: 'storage-part', expectedFull: 533, expectedCounts: [271, 262] }
     ]
     for (const audit of audits) {

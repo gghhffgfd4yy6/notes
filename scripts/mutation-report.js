@@ -17,7 +17,7 @@ const EXPECTED_SEGMENTS = Object.freeze([
   'sendnotify-part1', 'sendnotify-part2',
   'failure-policy', 'storage-part1', 'storage-part2', 'agents', 'http', 'loop',
   'qinglong-push-part1', 'qinglong-push-part2', 'qinglong-push-part3', 'qinglong-push-part4',
-  'check-deps-part1', 'check-deps-part2', 'status',
+  'check-deps-part1', 'check-deps-part2', 'check-deps-part3', 'status',
   'console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13',
   'filter-store-part1', 'filter-store-part2', 'filter-store-part3', 'state-schema', 'batch-pure'
 ])
@@ -496,12 +496,12 @@ function writeReuseMeta (options) {
 }
 
 // ===== runner 档位：逐段披露「该段走哪个 stryker 配置」=========================================
-// 背景（独立审查 A2 · F-2）：PR-1 起 mutation.yml 的矩阵**逐段**用 `config` 选 runner——34 段走
-// `stryker.tap.config.js`（`coverageAnalysis:'perTest'`，会产出 NoCoverage），8 段留在
+// 背景（独立审查 A2 · F-2）：PR-1 起 mutation.yml 的矩阵**逐段**用 `config` 选 runner——36 段走
+// `stryker.tap.config.js`（`coverageAnalysis:'perTest'`，会产出 NoCoverage），9 段留在
 // `stryker.config.js`（command 档，`coverageAnalysis:'off'`）。command 档**结构上不产出 NoCoverage**
 // （见 mutation.yml 的矩阵注释与 .local/cmd-arts 的同段对照：`{'Killed':369,'Survived':75,'Timeout':1}`
-// 里根本没有 NoCoverage 状态）⇒ 这 8 段的 `无覆盖` 恒为 0 是 **runner 的盲区**，不是「已全部覆盖」。
-// 不披露 runner 会怎样：这 8 段上新增的 `covered 口径` 必然等于 `分数`（分母相同），再配上表下
+// 里根本没有 NoCoverage 状态）⇒ 这 9 段的 `无覆盖` 恒为 0 是 **runner 的盲区**，不是「已全部覆盖」。
+// 不披露 runner 会怎样：这 9 段上新增的 `covered 口径` 必然等于 `分数`（分母相同），再配上表下
 // 「NC=0 ⇒ 两列相等」的说明，读者会把「runner 看不见覆盖」读成「不存在未覆盖区域」——与本 PR
 // 「让不诚实的可见性浮出来」的立意相反。故日报必须**逐段**披露 runner 档位。
 //
