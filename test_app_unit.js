@@ -22,6 +22,9 @@ const { createApp, SIMILAR_WINDOW_MAX_BYTES, runLockPidLimit } = require('./xbk_
 // 在负载尖峰下会把「慢」误判成「挂死」；只给余量，不丢「挂死必判红」语义。
 const FIFO_TIMEOUT_MS = 15000
 const FIFO_RETURN_MAX_MS = 10000
+// 异步用例的默认墙上界（可经 XBK_TEST_CASE_TIMEOUT_MS 覆盖）：单用例 await 永不返回时
+// 在秒级判失败并继续，不让整套件被一条挂死用例拖到 CI step timeout。
+const CASE_TIMEOUT_MS = Math.max(1000, Number(process.env.XBK_TEST_CASE_TIMEOUT_MS) || 20000)
 
 let passed = 0
 let failed = 0
@@ -5156,34 +5159,53 @@ checkAsync('F3-1 两进程并发写窗口 100 次：读取侧不产生 .corrupt-
     ].join('\n')
     const startAt = Date.now() + 500
     // 两个写进程各写 50 次 = 100 次原子 rename；父进程同时反复读，逼出 replaced/ioError。
+    // 硬 deadline 兜底：任一子进程卡死（或父进程轮询等待）时强杀并判红，不让 for(;;) 永久自旋。
+    const CHILD_DEADLINE_MS = 15000
     const children = [0, 1].map(() => spawn(process.execPath,
       ['-e', script, storagePath, simPath, '50', String(startAt)], { cwd: __dirname, stdio: 'ignore' }))
+    const killChildren = () => {
+      for (const c of children) { try { c.kill('SIGKILL') } catch (e) { /* 已退出 */ } }
+    }
     // SonarCloud javascript:S9383（R3-4）：`allDone.then(() => { done = true })` 是未 await、无 rejection
     // handler 的浮动 Promise（rejection 会被静默吞掉）。改为子进程退出计数：每个 exit 记 code/signal 并递减
     // pending，归零时 resolve；busy-wait 循环直接看 pending（不再依赖浮动 then 翻标志），
     // `await allDone` 取回与轮询同源的退出结果。
     const exits = new Array(children.length)
     let pending = children.length
-    const allDone = new Promise((resolve) => {
+    let hardTimer = null
+    const allDone = new Promise((resolve, reject) => {
       children.forEach((c, i) => {
+        c.on('error', reject)
         c.on('exit', (code, signal) => {
           exits[i] = { code, signal }
           pending -= 1
           if (pending === 0) resolve(exits)
         })
       })
+      hardTimer = setTimeout(() => {
+        killChildren()
+        reject(new Error(`并发写子进程 ${CHILD_DEADLINE_MS}ms 内未退出（失败清理：已强杀）`))
+      }, CHILD_DEADLINE_MS)
     })
+    allDone.catch(() => {}) // 提前抛错时别让 rejected promise 变成 unhandledRejection
     let corruptSeen = 0
     let reads = 0
-    for (;;) {
-      if (pending === 0) break
-      const res = h.App._readSimilarWindow(simPath)
-      if (res.corrupt) corruptSeen++
-      reads++
-      await new Promise((resolve) => setTimeout(resolve, 2))
+    try {
+      const spinDeadline = Date.now() + CHILD_DEADLINE_MS
+      for (;;) {
+        if (pending === 0) break
+        if (Date.now() > spinDeadline) throw new Error(`等待并发写子进程退出超时 ${CHILD_DEADLINE_MS}ms`)
+        const res = h.App._readSimilarWindow(simPath)
+        if (res.corrupt) corruptSeen++
+        reads++
+        await new Promise((resolve) => setTimeout(resolve, 2))
+      }
+      const codes = await allDone
+      assert.deepStrictEqual(codes.map(c => c.code), [0, 0], `两个写进程必须正常结束：${JSON.stringify(codes)}`)
+    } finally {
+      if (hardTimer) clearTimeout(hardTimer)
+      killChildren()
     }
-    const codes = await allDone
-    assert.deepStrictEqual(codes.map(c => c.code), [0, 0], `两个写进程必须正常结束：${JSON.stringify(codes)}`)
     assert.ok(reads > 0, '读取侧必须真的读过窗口')
     assert.strictEqual(corruptSeen, 0, '并发替换（replaced/ioError）绝不允许被判成可隔离')
     const backups = realFs.readdirSync(cacheDir).filter(n => n.includes('.corrupt-'))
@@ -7771,13 +7793,24 @@ checkAsync(ASYNC_SKIP_PROBE, async () => skip(ASYNC_SKIP_PROBE, '自检探针：
   for (const [name, fn] of pending) {
     const before = { passed, skipped, failed }
     let outcome = 'pass'
+    let timer = null
     try {
-      if (await fn() === 'skip') outcome = 'skip'
+      const work = Promise.resolve().then(fn)
+      work.catch(() => {}) // 超时后 work 仍可能迟到 reject，避免 unhandledRejection 带崩套件
+      const result = await Promise.race([
+        work,
+        new Promise((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error(`用例超时 ${CASE_TIMEOUT_MS}ms（内部 await 未返回）`)), CASE_TIMEOUT_MS)
+        })
+      ])
+      if (result === 'skip') outcome = 'skip'
       else passed++
     } catch (e) {
       outcome = 'fail'
       failed++
       failures.push(`${name} :: ${e.message}`)
+    } finally {
+      if (timer) clearTimeout(timer)
     }
     deltas.set(name, {
       outcome,

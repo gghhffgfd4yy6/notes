@@ -173,6 +173,39 @@ const PERF_LOCK_BUSY_LIMIT = perfLimit(100)
 const FIFO_TIMEOUT_SEC = 15
 const FIFO_RETURN_MAX_MS = 10000
 
+// 同步大输入正则性能用例的子进程探针：同步退化时同线程看门狗打不断（Promise.race 的定时器
+// 要等同步调用返回才轮到），只能把它丢进子进程并用 spawnSync 的硬 timeout 强杀。
+// 硬杀线封顶 10s（默认预算 1000ms → 8s；沙箱放宽后也不超过 10s），保证单用例挂死秒级退出。
+function runSlimRegexProbe (label, bodyCode, budgetMs) {
+  const timeoutMs = Math.min(Math.max(budgetMs + 3000, 8000), 10000)
+  const script = [
+    "'use strict'",
+    `const slim = require(${JSON.stringify(path.join(__dirname, 'xbk_sendNotify_slim.js'))})`,
+    'let result = null',
+    bodyCode,
+    "process.stdout.write('\\n' + JSON.stringify(result) + '\\n')"
+  ].join('\n')
+  const probe = require('node:child_process').spawnSync(process.execPath, ['-e', script], {
+    cwd: __dirname,
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    killSignal: 'SIGKILL',
+    env: { ...process.env }
+  })
+  const out = `${probe.stdout || ''}${probe.stderr || ''}`
+  const timedOut = !!(probe.error && probe.error.code === 'ETIMEDOUT')
+  assertEqual(timedOut, false, `${label} 子进程在 ${timeoutMs}ms 内未返回（同步大输入正则挂死/严重退化）：${out.slice(-400)}`)
+  assertEqual(probe.error === undefined, true, `${label} 探针启动失败：${probe.error && probe.error.message}`)
+  assertEqual(probe.status, 0, `${label} 探针必须以 0 结束：status=${probe.status} signal=${probe.signal} ${out.slice(-400)}`)
+  const line = String(probe.stdout).trim().split('\n').pop()
+  try {
+    return JSON.parse(line)
+  } catch (e) {
+    assertEqual(false, true, `${label} 探针输出非法 JSON：${out.slice(-400)}`)
+    return null
+  }
+}
+
 // CodeAnt R7 建议：运行前/后清理 test_ 前缀缓存残留（含 .seen.json/.seen.lock 与临时目录），
 // 避免上次异常中断残留影响本次结果；真实运行缓存 push.json 保留
 function cleanupTestCache () {
@@ -201,12 +234,15 @@ function cleanupTestCache () {
 let passed = 0
 let failed = 0
 const errors = []
-// 每用例硬超时。必须**严格大于**最大的内部墙钟阈值（10000 条 listfilter 基准 3000ms
-// → perfLimit 后 36000ms），否则「内部阈值还没到期、harness 先判超时」⇒ 上面的缩放等于白做
-// （3s 的 harness 会把任何 3s+ 的基准直接判红）。取 1.5× 余量。
-// C4-007：默认模式同样受此约束 —— 原 3000ms 与 perfLimit(3000)=3000 相等（不满足严格大于），
-// 而旧守卫 `PERF_SCALE === 1 || ...` 恰好把它短路成恒真。默认提到 4000ms，守卫去掉短路。
-const TIMEOUT_MS = PERF_SCALE > 1 ? Math.round(3000 * PERF_SCALE * 1.5) : 4000
+// 每用例硬超时。默认 4000ms；沙箱（PERF_MS=3000 ⇒ PERF_SCALE=12）不再无限制放大到
+// 54000ms（一条挂死用例会拖 54s 才判失败，套件级超时/变异评估被拖死）：封顶 10000ms，
+// 保证任何单用例挂死都在秒级~十几秒内退出。大输入同步性能用例已移到子进程探针
+// （runSlimRegexProbe，自带硬 timeout），不再依赖 harness 超时覆盖其墙钟预算。
+// C4-007：默认模式仍须严格大于最大默认内部阈值 3000ms，故取 4000ms。
+const HARNESS_TIMEOUT_CAP_MS = 10000
+const TIMEOUT_MS = PERF_SCALE > 1
+  ? Math.min(Math.round(3000 * PERF_SCALE * 1.5), HARNESS_TIMEOUT_CAP_MS)
+  : 4000
 
 async function test (name, fn) {
   const start = Date.now()
@@ -3447,7 +3483,8 @@ console.log('========================================\n');
     const outputs = ['UTC', 'Asia/Shanghai', 'Pacific/Honolulu'].map(tz => cp.execFileSync(process.execPath, ['-e', script], {
       cwd: __dirname,
       env: { ...process.env, TZ: tz },
-      encoding: 'utf8'
+      encoding: 'utf8',
+      timeout: 10000
     }).trim())
     assertEqual(new Set(outputs).size, 1, `UTC 日期结果不应随宿主时区变化: ${outputs.join(' | ')}`)
     const result = JSON.parse(outputs[0])
@@ -5836,24 +5873,37 @@ console.log('========================================\n');
     assertEqual(f('[https://a](https://a)'), 'https://a', '原文链接只显示一次')
     assertEqual(f('[a](url)[b](url2)'), 'a (url)b (url2)', '多链接连续转换')
     // v3.264：大量「[text]( 后无 )」的未闭合块曾每块重扫 indexOf(')') 退化为 O(n²)
-    const bad = '[x]('.repeat(200000)
-    const tBad = Date.now()
-    assertEqual(f(bad), bad, '未闭合 ) 应原样保留')
-    assert(Date.now() - tBad < PERF_REDOS_LIMIT, `[x]( 对抗输入应 <${PERF_REDOS_LIMIT}ms，实际 ${Date.now() - tBad}ms`)
+    // 同步大输入放到子进程里跑：正则/线性扫描严重退化时由 spawnSync 硬 timeout 强杀判红，
+    // 不把本进程和整套件一起钉死（断言语义不变：输出原样保留 + 耗时 < PERF_REDOS_LIMIT）。
+    const probe = runSlimRegexProbe('mdLinksToPlain 未闭合', `
+const bad = '[x]('.repeat(200000)
+const t0 = Date.now()
+const out = slim.mdLinksToPlain(bad)
+result = { equal: out === bad, ms: Date.now() - t0 }
+`, PERF_REDOS_LIMIT)
+    assertEqual(probe.equal, true, '未闭合 ) 应原样保留')
+    assertEqual(probe.ms < PERF_REDOS_LIMIT, true, `[x]( 对抗输入应 <${PERF_REDOS_LIMIT}ms，实际 ${probe.ms}ms`)
   })
 
   await test('looksHtml/stripAngleTags 畸形输入线性等价（CodeAnt 建议回归）', () => {
     // looksHtml：大量 "<tag" 且无 ">" 的对抗输入不得回溯卡死（线性扫描）
-    const long = '<script'.repeat(20000)
-    const t0 = Date.now()
-    assertEqual(slim.looksHtml(long), false, '无 > 不应判 HTML')
-    assertEqual(Date.now() - t0 < PERF_REDOS_LIMIT, true, `对抗输入应 <${PERF_REDOS_LIMIT}ms，实际 ${Date.now() - t0}ms`)
     // v3.264：`<tag `（名字后跟空格）形态会走 includes('>') 全扫剩余串——原实现每处重扫
     // 呈 O(n²)（80 万字符 3s）；此形态旧测试的 '<script'（后跟 '<'）未覆盖
-    const long2 = '<h1 '.repeat(200000)
-    const t1 = Date.now()
-    assertEqual(slim.looksHtml(long2), false, '无 > 不应判 HTML')
-    assert(Date.now() - t1 < PERF_REDOS_LIMIT, `对抗输入 <h1 应 <${PERF_REDOS_LIMIT}ms，实际 ${Date.now() - t1}ms`)
+    // 两种对抗输入都放子进程探针（同步退化时由硬 timeout 强杀），断言语义不变。
+    const probe = runSlimRegexProbe('looksHtml 对抗输入', `
+const long = '<script'.repeat(20000)
+const t0 = Date.now()
+const h1 = slim.looksHtml(long)
+const ms1 = Date.now() - t0
+const long2 = '<h1 '.repeat(200000)
+const t1 = Date.now()
+const h2 = slim.looksHtml(long2)
+result = { h1, h2, ms1, ms2: Date.now() - t1 }
+`, PERF_REDOS_LIMIT)
+    assertEqual(probe.h1, false, '无 > 不应判 HTML')
+    assertEqual(probe.ms1 < PERF_REDOS_LIMIT, true, `对抗输入应 <${PERF_REDOS_LIMIT}ms，实际 ${probe.ms1}ms`)
+    assertEqual(probe.h2, false, '无 > 不应判 HTML')
+    assertEqual(probe.ms2 < PERF_REDOS_LIMIT, true, `对抗输入 <h1 应 <${PERF_REDOS_LIMIT}ms，实际 ${probe.ms2}ms`)
     assertEqual(slim.looksHtml('<b>hi</b>'), true, '正常 HTML 判定')
     assertEqual(slim.looksHtml('https://a.com/<b>x</b>'), true, '含 HTML 判定')
     assertEqual(slim.looksHtml('看看 <https://autolink>'), false, 'autolink 不算 HTML')
@@ -5881,11 +5931,15 @@ console.log('========================================\n');
     assertEqual(f('![a](b)(c)'), 'a(c)', '只替换首个闭合图片，剩余保留')
     assertEqual(f('![a![b]](c)'), '![a![b]](c)', '嵌套 [ 与旧正则一致：不匹配原样保留')
     assertEqual(f('![a](b)![c](d)'), 'ac', '多图片连续替换')
-    // 性能：大量未配对 ![ 不得回溯卡死（旧正则 4 万字符 ~9.5s）
-    const bad = '![a'.repeat(200000)
-    const t0 = Date.now()
-    assertEqual(f(bad), bad, '未配对 ![ 应原样保留')
-    assert(Date.now() - t0 < PERF_REDOS_LIMIT, `![ 对抗输入应 <${PERF_REDOS_LIMIT}ms，实际 ${Date.now() - t0}ms`)
+    // 性能：大量未配对 ![ 不得回溯卡死（旧正则 4 万字符 ~9.5s）— 子进程探针，硬 timeout 兜底
+    const probe = runSlimRegexProbe('mdImagesToPlain 未配对', `
+const bad = '![a'.repeat(200000)
+const t0 = Date.now()
+const out = slim.mdImagesToPlain(bad)
+result = { equal: out === bad, ms: Date.now() - t0 }
+`, PERF_REDOS_LIMIT)
+    assertEqual(probe.equal, true, '未配对 ![ 应原样保留')
+    assertEqual(probe.ms < PERF_REDOS_LIMIT, true, `![ 对抗输入应 <${PERF_REDOS_LIMIT}ms，实际 ${probe.ms}ms`)
   })
 
   // ==================== 75. 单换行配置与 0 时间戳口径 ====================
@@ -6737,11 +6791,17 @@ console.log('========================================\n');
     assertEqual(perfLimitWith(300, 3000) > 1903, true, `沙箱 tuisong 预算须覆盖实测上界 1903ms，实际 ${perfLimitWith(300, 3000)}ms`)
     assertEqual(perfLimitWith(500, 3000) > 1210, true, `沙箱 htmlToMarkdown 预算须覆盖 CI 实测上界 1210ms，实际 ${perfLimitWith(500, 3000)}ms`)
     assertEqual(perfLimitWith(500, 3000) > 966, true, `沙箱 saveBatch 预算须覆盖实测上界 966ms，实际 ${perfLimitWith(500, 3000)}ms`)
-    // ⑥ harness 超时必须严格大于最大内部阈值，否则缩放会被 harness 先掐死。
-    //    C4-007：原判据写成 `PERF_SCALE === 1 || TIMEOUT_MS > perfLimit(3000)` —— 唯一违规的
-    //    默认模式（3000 > 3000 为假）被短路恒真屏蔽。去掉短路，默认超时提到 4000ms 以满足严格大于。
-    assertEqual(TIMEOUT_MS > perfLimit(3000), true, 'harness 超时必须严格大于最大内部阈值（默认 4000 > 3000）')
-    if (PERF_SCALE === 1) assertEqual(TIMEOUT_MS, 4000, '默认 harness 超时必须为 4000ms（严格大于内部阈值 3000）')
+    // ⑥ harness 超时不随 PERF_SCALE 无限放大（PERF_MS=3000 时旧口径 54s，挂死用例会拖死套件）。
+    //    默认 4000ms、沙箱封顶 10000ms；大输入同步性能用例改走自带 timeout 的子进程探针，
+    //    不再要求 harness 超时覆盖其内部墙钟预算。
+    assertEqual(TIMEOUT_MS >= 4000 && TIMEOUT_MS <= HARNESS_TIMEOUT_CAP_MS, true,
+      `harness 超时必须落在 [4000, ${HARNESS_TIMEOUT_CAP_MS}]ms（实际 ${TIMEOUT_MS}ms）`)
+    if (PERF_SCALE === 1) {
+      assertEqual(TIMEOUT_MS, 4000, '默认 harness 超时必须为 4000ms（严格大于默认内部阈值 3000）')
+    } else {
+      assertEqual(TIMEOUT_MS <= HARNESS_TIMEOUT_CAP_MS, true,
+        `沙箱 harness 超时必须封顶（实际 ${TIMEOUT_MS}ms ≤ ${HARNESS_TIMEOUT_CAP_MS}ms）`)
+    }
   })
 
   // ==================== 90. 分支覆盖显式验证(关键if两方向) ====================
@@ -11589,7 +11649,7 @@ console.log('========================================\n');
     cleanupDirInRoot(dir) // 先清掉上次残留：走本文件唯一的递归删除入口（裸 rmSync 会被收敛点自证用例判红）
     fsmod.mkdirSync(dir, { recursive: true })
     try {
-      for (const name of ['report.state', 'filter.hash', 'channel-health.state']) cp.execFileSync(mkfifo, [path.join(dir, name)])
+      for (const name of ['report.state', 'filter.hash', 'channel-health.state']) cp.execFileSync(mkfifo, [path.join(dir, name)], { timeout: 5000 })
       const probeScript = `
 const path = require('node:path')
 const { App } = require('./xbk_function_v3.js')

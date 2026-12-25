@@ -17,7 +17,7 @@
 const assert = require('node:assert')
 const fs = require('node:fs')
 const path = require('node:path')
-const { execFile, execFileSync, spawn } = require('node:child_process')
+const { execFile, execFileSync, spawn, spawnSync } = require('node:child_process')
 
 const Batch = require('./scripts/xbk-batch.js')
 const Digest = require('./scripts/xbk-digest.js')
@@ -2902,12 +2902,33 @@ checkAsync('⑬ 状态路径被换成 FIFO：不阻塞（openNonBlocking），�
     // S4036：按名调用依赖 PATH，改为在固定目录里解析绝对路径（Linux/macOS 都在 /usr/bin 或 /bin）。
     const mkfifo = ['/usr/bin/mkfifo', '/bin/mkfifo'].find((p) => fs.existsSync(p))
     assert.ok(mkfifo, '本套件需要 mkfifo 构造 FIFO 夹具')
-    execFileSync(mkfifo, [path.join(dir, 'batch.state.json')])
-    const runtime = Batch.createRuntime({ dir, env: {}, now: () => T0900, log: () => {}, send: async () => {} })
-    const started = Date.now()
-    const st = runtime.status()
-    assert.ok(Date.now() - started < 5000, 'FIFO 不得阻塞读取')
-    assert.strictEqual(st.stateStatus, 'unsafe')
+    execFileSync(mkfifo, [path.join(dir, 'batch.state.json')], { timeout: 5000 })
+    // 裸 O_RDONLY 打开无写者的 FIFO 会永远阻塞：在进程内跑会把整套件挂死（连失败都打不出）。
+    // 放进子进程 + 硬 timeout（与 test_filter_store.js 的取数口径一致：15s 强杀、内部 10s 返回），
+    // 挂死时 exit=124 / ETIMEDOUT 且 status 非 0；正常路径断言状态仍 unsafe。
+    const probe = `
+const Batch = require('./scripts/xbk-batch.js')
+const dir = process.env.XBK_FIFO_DIR
+const runtime = Batch.createRuntime({ dir, env: {}, log: () => {}, send: async () => {} })
+const started = Date.now()
+const st = runtime.status()
+process.stdout.write('\\n' + JSON.stringify({ stateStatus: st.stateStatus, ms: Date.now() - started }) + '\\n')
+`
+    const run = spawnSync(process.execPath, ['-e', probe], {
+      cwd: __dirname,
+      encoding: 'utf8',
+      timeout: 15000,
+      killSignal: 'SIGKILL',
+      env: { ...process.env, XBK_FIFO_DIR: dir }
+    })
+    const out = `${run.stdout || ''}${run.stderr || ''}`
+    assert.strictEqual(!!(run.error && run.error.code === 'ETIMEDOUT'), false,
+      `FIFO 状态读取挂死（15s 硬杀）：${out.slice(-600)}`)
+    assert.strictEqual(run.error === undefined, true, `FIFO 探针启动失败：${run.error && run.error.message}`)
+    assert.strictEqual(run.status, 0, `FIFO 探针必须以 0 结束：status=${run.status} signal=${run.signal} ${out.slice(-600)}`)
+    const parsed = JSON.parse(String(run.stdout).trim().split('\n').pop())
+    assert.ok(parsed.ms < 5000, `FIFO 不得阻塞读取（实测 ${parsed.ms}ms）`)
+    assert.strictEqual(parsed.stateStatus, 'unsafe')
   } finally { cleanup(dir) }
 })
 
@@ -3318,7 +3339,7 @@ checkAsync('⑯-2b 进程级：另一个进程入队的条目，独立 --watch �
     const raw = JSON.stringify([mkRaw(9701)])
     const producer = execFileSync(process.execPath, ['-r', shim, '-e',
       `const B = require(${JSON.stringify(CLI)}); const rt = B.createRuntime({ dir: process.env.XBK_BATCH_DIR, env: process.env, log: () => {} }); const r = rt.enqueue(${raw}, { baseUrl: ${JSON.stringify(BASE)} }); process.stdout.write(JSON.stringify(r.result || {}))`
-    ], { env, encoding: 'utf8' })
+    ], { env, encoding: 'utf8', timeout: 10000 })
     assert.strictEqual(JSON.parse(producer).added, 1, `生产者进程必须把条目入队：${producer}`)
 
     // watcher 必须看得到（重读镜像），但这一段已处理 ⇒ 不发。这里是「不该发生」的判定，
@@ -3341,7 +3362,7 @@ checkAsync('⑯-2b 进程级：另一个进程入队的条目，独立 --watch �
     // 发送成功到状态落盘有一个毫秒级窗口，这里轮询到两个口径同时成立（最多 5s）。
     setClock(T(9, 57, 5))
     const status = await waitUntil(() => {
-      const text = execFileSync(process.execPath, ['-r', shim, CLI, '--status'], { env, encoding: 'utf8' })
+      const text = execFileSync(process.execPath, ['-r', shim, CLI, '--status'], { env, encoding: 'utf8', timeout: 10000 })
       return (/本窗口已发 1 条消息 \/ 1 条线报/.test(text) && /上次发送：2026-12-07 09:57 · 1 条/.test(text)) ? text : null
     }, 5000, '--status 对账（本窗口已发/上次发送）')
     assert.ok(/本窗口已发 1 条消息 \/ 1 条线报/.test(status), status)
