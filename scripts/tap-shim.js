@@ -289,8 +289,9 @@ process.on('exit', (code) => {
 //    ⚠️ 只杀直接 pid，**不杀后代**：tap-runner 用默认 spawn 选项（无 detached），子进程与 runner 同进程组，
 //    不能 kill(-pgid)（会连 runner 一起杀）；后代进程若存在会活到各自的收尾/超时。已登记为残余风险。
 //    ⚠️ **dry run 也走这条路径**（tap-runner.run() 逐文件串行 spawn 全部 testFiles，没有并发）：阈值因此
-//    必须覆盖「正常套件在插桩后的耗时」——test_console.js 422 用例本机 ≈77s，90s 会误杀正常文件，
-//    而一旦某文件在 dry run 被杀，33 个 TAP 段的 dry run 会一起红（所以 CI 取 240s）。
+//    必须覆盖「正常套件在插桩后的耗时」——test_console.js 422 用例本机单跑 ≈77s，旧值 90s 只有 1.17×
+//    余量，插桩 + 并发负载下正常文件会被误杀，而一旦某文件在 dry run 被杀，33 个 TAP 段的 dry run 会一起红
+//    （所以 CI 取 240s ≈3.1×，见 mutation.yml 的 XBK_TAP_FILE_TIMEOUT_MS 注释）。
 function watchdogCoveragePayload () {
   // 仅在被 tap-runner spawn 时才补写（这两个 env 由 tap-test-runner.runFile 注入）：
   // 本地直接 `node -r tap-shim.js x.js` 超时不该在 cwd 留下 stryker-output-<pid>.json 脏文件。

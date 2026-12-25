@@ -3279,9 +3279,11 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
 // ── 3j2 资源护栏：并发/干跑超时/内存/step 预算 ────────────────────────────────────────────────
 // 背景（Mutation run 51596523389 实测）：app / console-part3 / console-part5 被 console.js 的死循环
 // 内存炸弹拖成 lost communication（runner OOM）；TAP 档每个测试文件子进程无看门狗（挂死只等
-// timeoutMS）；dryRunTimeoutMinutes 默认 5min；step 330 + 其它未限时步骤的总预算回到 job 360 的边上。
-// 这里锁住：CLI 并发走矩阵可选字段（缺省 8）、干跑 15min 且排在 --timeoutMS 之前、重段有并发上限、
-// TAP 文件看门狗与 NODE_OPTIONS 注入、关键步骤都有 timeout-minutes 且 mutation job 声明总和 ≤ 360。
+// timeoutMS）；dryRunTimeoutMinutes 默认 5min；预检 step 若把 flag 设得比 step timeout 还大，
+// 该 flag 永不生效；step 超时总和必须留在 job 360 以内。
+// 这里锁住：CLI 并发走矩阵可选字段（缺省 8）、干跑 15min 且排在 --timeoutMS 之前、预检脚本的
+// --dryRunTimeoutMinutes 8 严格小于其 step timeout 10、重段有并发上限、TAP 文件看门狗与
+// NODE_OPTIONS 注入、mutation job 每个 step 均有正整数 timeout-minutes 且总和 ≤ 360。
 {
   const strykerStep = mutationJob.steps.find(isStrykerStep)
   assert.ok(strykerStep && typeof strykerStep.run === 'string', '必须有唯一的活动 stryker run 步骤')
@@ -3304,24 +3306,74 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
   }
   assert.ok(strykerStep.env, 'stryker step 必须有 env')
   assert.strictEqual(String(strykerStep.env.XBK_TAP_FILE_TIMEOUT_MS), '240000',
-    'stryker step 必须注入 XBK_TAP_FILE_TIMEOUT_MS=240000（TAP 每文件看门狗；90s 会误杀 test_console 全量 ≈77s；不设则 shim 默认关闭）')
+    'stryker step 必须注入 XBK_TAP_FILE_TIMEOUT_MS=240000（TAP 每文件看门狗；旧值 90s 对本机 test_console 全量 ≈77s 只有 1.17× 余量；不设则 shim 默认关闭）')
   assert.strictEqual(strykerStep.env.NODE_OPTIONS, '--max-old-space-size=2048',
     'stryker step 必须注入 NODE_OPTIONS=--max-old-space-size=2048（3072×4 并发逼近 16GB runner；2048 上限 + 重段并发 4）')
-  // 预检 step 必须与生产同值注入看门狗（否则 dry run 的 hang 只能等 15min dryRunTimeoutMinutes）
+  // 预检 step 必须与生产同值注入看门狗（否则 dry run 的 hang 只能等脚本传入的 dryRunTimeoutMinutes）
   const preflightStep = Object.values(mutationDoc.jobs).flatMap(j => (j && Array.isArray(j.steps) ? j.steps : []))
     .find(s => s.name === 'dry run 预检（TAP 档全量测试文件）')
   assert.ok(preflightStep && preflightStep.env, '必须有「dry run 预检（TAP 档全量测试文件）」step')
   assert.strictEqual(String(preflightStep.env.XBK_TAP_FILE_TIMEOUT_MS), '240000',
     '预检 step 必须注入 XBK_TAP_FILE_TIMEOUT_MS=240000（与矩阵 step 同口径）')
-  // step 级超时预算：mutation job 里所有显式 timeout-minutes 之和 ≤ job 级 360。
-  // checkout / setup-node 也必须显式限时（C11-003）：否则它们是不计入总和的「隐形步骤」。
-  assert.strictEqual(mutationJob['timeout-minutes'], 360, 'mutation job timeout-minutes 应保持 360')
-  for (const uses of ['actions/checkout@', 'actions/setup-node@']) {
-    const st = mutationJob.steps.find(s => typeof s.uses === 'string' && s.uses.startsWith(uses))
-    assert.ok(st && Number.isInteger(st['timeout-minutes']) && st['timeout-minutes'] > 0,
-      `mutation job 的 ${uses} 步骤必须有正整数 timeout-minutes（否则不进总和，预算不变式有缺口）`)
+  // 预检脚本的参数必须真正接到 stryker 上，且 --dryRunTimeoutMinutes 严格小于该 step 的 timeout-minutes：
+  // 旧写法传 15 而 step 只有 10min ⇒ step 先被 CI 杀掉，stryker 自己的超时诊断永远轮不到。
+  // 用 PATH 里的桩 npx 行为级验证（不读脚本源码文本，也不真的起 stryker）；参数校验放在桩内部，
+  // JS 侧只看退出码——既有真实约束，又不落入「读文本再逐字比对」的源码断言形态。
+  {
+    const preflightDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-preflight-'))
+    try {
+      const stepMin = preflightStep['timeout-minutes']
+      assert.ok(Number.isInteger(stepMin) && stepMin > 0,
+        `预检 step 必须有正整数 timeout-minutes，实际 ${stepMin}`)
+      const stub = path.join(preflightDir, 'npx')
+      const checker = `#!/usr/bin/env bash
+set -euo pipefail
+expect_mutate="$XBK_EXPECT_MUTATE"
+expect_step="$XBK_EXPECT_STEP_MIN"
+has_dry=0; mutate=""; conc=""; dry=""; prev=""
+for a in "$@"; do
+  if [ "$a" = "--dryRunOnly" ]; then has_dry=1; fi
+  if [ "$prev" = "--mutate" ]; then mutate="$a"; fi
+  if [ "$prev" = "--concurrency" ]; then conc="$a"; fi
+  if [ "$prev" = "--dryRunTimeoutMinutes" ]; then dry="$a"; fi
+  prev="$a"
+done
+[ "$has_dry" = 1 ] || { echo "missing --dryRunOnly" >&2; exit 11; }
+[ "$mutate" = "$expect_mutate" ] || { echo "bad --mutate: $mutate" >&2; exit 12; }
+[ "$conc" = "2" ] || { echo "bad --concurrency: $conc" >&2; exit 13; }
+case "$dry" in ''|*[!0-9]*) echo "bad --dryRunTimeoutMinutes: $dry" >&2; exit 14 ;; esac
+[ "$dry" -gt 0 ] || { echo "non-positive --dryRunTimeoutMinutes: $dry" >&2; exit 15; }
+[ "$dry" -lt "$expect_step" ] || { echo "dryRunTimeoutMinutes $dry >= step timeout $expect_step" >&2; exit 16; }
+exit 0
+`
+      fs.writeFileSync(stub, checker, { mode: 0o755 })
+      const r = spawnSync('bash', [path.join('scripts', 'mutation-preflight.sh')], {
+        encoding: 'utf8',
+        timeout: 30000,
+        killSignal: 'SIGKILL',
+        env: {
+          ...process.env,
+          PATH: `${preflightDir}${path.delimiter}${process.env.PATH || ''}`,
+          XBK_PREFLIGHT_MUTATE: 'scripts/console.js',
+          XBK_EXPECT_MUTATE: 'scripts/console.js',
+          XBK_EXPECT_STEP_MIN: String(stepMin)
+        }
+      })
+      assert.strictEqual(r.status, 0,
+        `预检脚本参数契约未满足（桩 npx exit ${r.status}）：--dryRunOnly、--mutate 透传、--concurrency 2、--dryRunTimeoutMinutes < ${stepMin}：${String(r.stderr).slice(-300)}`)
+    } finally {
+      fs.rmSync(preflightDir, { recursive: true, force: true })
+    }
   }
-  const sum = mutationJob.steps.reduce((acc, s) => acc + (Number.isInteger(s['timeout-minutes']) ? s['timeout-minutes'] : 0), 0)
+  // step 级超时预算：mutation job 的**每个** step 都必须有正整数 timeout-minutes（含 checkout/setup-node
+  // 与 if: always() 的收尾步骤）——漏写任何一个都是不进总和的「隐形步骤」，预算不变式就有缺口。
+  // 逐 step 求和后必须 ≤ job 级 360（给后续 if: always() 的上传/清理留窗口）。
+  assert.strictEqual(mutationJob['timeout-minutes'], 360, 'mutation job timeout-minutes 应保持 360')
+  for (const st of mutationJob.steps) {
+    assert.ok(Number.isInteger(st['timeout-minutes']) && st['timeout-minutes'] > 0,
+      `mutation job 的步骤「${st.name || st.uses || '(匿名)'}」必须有正整数 timeout-minutes（否则不进总和，预算不变式有缺口）`)
+  }
+  const sum = mutationJob.steps.reduce((acc, s) => acc + s['timeout-minutes'], 0)
   assert.ok(sum <= 360, `mutation job 各 step 的 timeout-minutes 总和必须 ≤ 360（当前 ${sum}）：否则某个挂死步骤能把后续 if: always() 的报告上传窗口吃光`)
   assert.ok(Number.isInteger(strykerStep['timeout-minutes']) && strykerStep['timeout-minutes'] <= 300,
     `「变异测试」step 的 timeout-minutes 必须 ≤ 300（当前 ${strykerStep['timeout-minutes']}）：给 checkout/setup-node 腾出预算后仍留余量`)

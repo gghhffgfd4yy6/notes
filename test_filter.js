@@ -177,20 +177,26 @@ const FIFO_RETURN_MAX_MS = 10000
 // 同步退化时同线程看门狗打不断（Promise.race 的定时器要等同步调用返回才轮到），只能把它
 // 丢进子进程并用 spawnSync 的硬 timeout + SIGKILL 强杀。
 // 预算口径：
-//   · 单次允许预算封顶 PROBE_BUDGET_CAP_MS（9s）：沙箱里 PERF_REDOS_LIMIT 会放大到 12000ms，
-//     若硬杀线还封顶 10s，「10–12s 的耗时」会先被杀再断言，永远观测不到；
-//   · 硬杀线 = 允许预算 × 实际调用次数 + node 启动/require 余量，必然 ≥ 允许预算；
+//   · 单次允许预算 = 调用方传入的预算（已按 PERF_MS 缩放；沙箱 PERF_MS=3000 ⇒ PERF_SCALE=12 时
+//     perfLimit(3000)=36000ms），**不另设封顶**——旧实现有 PROBE_BUDGET_CAP_MS=9000 把沙箱预算压到
+//     9s，只剩 ~4.7× 余量，而本文件标定 C=8 并发下可慢 8–15× ⇒ 健康但较慢的变异体会被先 SIGKILL、
+//     记成 Killed 误杀；
+//   · 硬杀线 = 允许预算 × 实际调用次数（含 warmup 与全部重试）+ node 启动/require 余量，必然 ≥ 允许预算；
 //   · 断言用同一个 probeBudget(budgetMs)，与超时口径一致。
-const PROBE_BUDGET_CAP_MS = 9000
 // node 启动 + require xbk_function_v3（本机实测 ~0.85s）在并发负载下会变慢，留 5s 余量
 const PROBE_STARTUP_ALLOWANCE_MS = 5000
+// 允许预算原样返回（保留入口以便统一调用方传入的默认预算口径；不再封顶，见上方预算口径注释）
 function probeBudget (budgetMs) {
-  return Math.min(budgetMs, PROBE_BUDGET_CAP_MS)
+  return budgetMs
+}
+// 硬杀线：允许预算 × 实际调用次数 + 启动余量（calls 必须如实用上：warmup 与每次重试都算一次）
+function probeTimeoutMs (budgetMs, calls) {
+  return probeBudget(budgetMs) * calls + PROBE_STARTUP_ALLOWANCE_MS
 }
 function runNodeProbe (label, setupCode, bodyCode, budgetMs, opts = {}) {
   const calls = Number(opts.calls) > 0 ? Number(opts.calls) : 1
   const allowedMs = probeBudget(budgetMs)
-  const timeoutMs = allowedMs * calls + PROBE_STARTUP_ALLOWANCE_MS
+  const timeoutMs = probeTimeoutMs(budgetMs, calls)
   const script = [
     "'use strict'",
     setupCode,
@@ -229,7 +235,7 @@ function runV3Probe (label, bodyCode, budgetMs, opts) {
     'const { listfilter, compileRules, sanitizeDecodedHtml, tuisong_replace, htmlToMarkdown } = v3',
     bodyCode, budgetMs, opts)
 }
-// 探针内的允许预算（封顶），断言与 spawnSync 硬杀线都按它算（见 runNodeProbe）
+// 探针内的允许预算（按 PERF_MS 缩放、不另设封顶），断言与 spawnSync 硬杀线都按它算（见 runNodeProbe）
 const PERF_REDOS_PROBE_LIMIT = probeBudget(PERF_REDOS_LIMIT)
 
 // CodeAnt R7 建议：运行前/后清理 test_ 前缀缓存残留（含 .seen.json/.seen.lock 与临时目录），
@@ -3378,7 +3384,7 @@ console.log('========================================\n');
   })
 
   await test('模板不用Html内容 → rawHtml 惰性生效（100k content_html 子进程探针预算内）', () => {
-    const perfBudget = probeBudget(perfLimit(500)) // 默认 500ms；沙箱按 PERF_MS 缩放后封顶（见 runNodeProbe）
+    const perfBudget = probeBudget(perfLimit(500)) // 默认 500ms；沙箱按 PERF_MS 缩放、不额外封顶（见 runNodeProbe）
     const probe = runV3Probe('rawHtml 惰性生效', `
 const big = 'a'.repeat(100000)
 const t0 = Date.now()
@@ -6765,12 +6771,13 @@ result = { equal: out === bad, ms: Date.now() - t0 }
   //   为什么不取「5 次一组 + 1500ms」：5 次实测空闲 733–777ms、2 hog 争用 1934–2553ms，1500ms
   //   在争用下会假红；要让它绿得取 ≥3200ms，超过既有最大默认内部阈值 3000ms（默认模式
   //   TIMEOUT_MS=4000 的不变量按 perfLimit(3000) 推导）。本用例已改走子进程探针，不再要求
-  //   harness 超时覆盖其墙钟预算；探针硬杀线 = 允许预算 + node 启动余量。
+  //   harness 超时覆盖其墙钟预算；探针硬杀线 = 允许预算 × 实际调用次数（1 次 warmup + 最多
+  //   2 轮 × 3 次计时 = 7）+ node 启动余量（见 runNodeProbe 的 calls: 7）。
   //   反向标定（实测，验证完已 checkout 还原）：把 _anyRule 的规则遍历放大 10 倍（实现退化）⇒
   //   本断言实测 5184ms > 3000ms 真红，说明这条预算真的在量这条热路径，不是装饰。
   await test('基准: listfilter 100k 内容 × 300 条 ### 规则（子进程探针预算内，审计形态）', () => {
     // 300 行 ### 真配置：无分类前缀 ⇒ 规则对任意 catename 都参与匹配（分类不敏感的分支遍历）
-    const perfBudget = probeBudget(perfLimit(3000)) // 默认 3000ms；沙箱按 PERF_MS 缩放后封顶（见 runNodeProbe）
+    const perfBudget = probeBudget(perfLimit(3000)) // 默认 3000ms；沙箱按 PERF_MS 缩放、不额外封顶（见 runNodeProbe）
     const probe = runV3Probe('3×100k×300rules listfilter', `
 const ruleLines = []
 for (let i = 0; i < 300; i++) ruleLines.push('###zzz_nomatch_' + String(i).padStart(3, '0'))
@@ -6806,7 +6813,7 @@ result = {
   allowed,
   ms
 }
-`, perfBudget)
+`, perfBudget, { calls: 7 })
     assertEqual(probe.compiled, true, '预算必须是编译后的真实规则集')
     assertEqual(probe.type, 'multi', '300 行 ### 必须编译成多行规则，不是简单正则')
     assertEqual(probe.rules, 300, '300 行 ### 必须真的产出 300 条规则（### 只限行内段数）')
@@ -6844,24 +6851,32 @@ result = {
     assertEqual(perfLimitWith(300, 3000) > 1903, true, `沙箱 tuisong 预算须覆盖实测上界 1903ms，实际 ${perfLimitWith(300, 3000)}ms`)
     assertEqual(perfLimitWith(500, 3000) > 1210, true, `沙箱 htmlToMarkdown 预算须覆盖 CI 实测上界 1210ms，实际 ${perfLimitWith(500, 3000)}ms`)
     assertEqual(perfLimitWith(500, 3000) > 966, true, `沙箱 saveBatch 预算须覆盖实测上界 966ms，实际 ${perfLimitWith(500, 3000)}ms`)
-    // ⑥ harness 超时不随 PERF_SCALE 无限放大（PERF_MS=3000 时旧口径 54s，挂死用例会拖死套件）。
-    //    默认 4000ms、沙箱封顶 10000ms；单采样大输入用例已改走自带硬 timeout 的子进程探针
-    //    （runV3Probe/runSlimRegexProbe），不再要求 harness 超时覆盖这些用例的墙钟预算。
-    //    注意「默认口径 TIMEOUT_MS 严格大于最大默认内部阈值 perfLimit(3000)」只在默认模式成立：
-    //    沙箱里 perfLimit(3000) 被放大到 36000ms，与封顶 10000ms 冲突，故不能保留旧不变量。
-    const expectTimeout = PERF_SCALE > 1
-      ? Math.min(Math.round(3000 * PERF_SCALE * 1.5), HARNESS_TIMEOUT_CAP_MS)
-      : 4000
-    assertEqual(TIMEOUT_MS, expectTimeout,
-      `harness 超时必须由当前 PERF_SCALE=${PERF_SCALE} 推出（实际 ${TIMEOUT_MS}ms，期望 ${expectTimeout}ms）`)
+    // ⑥ harness 超时必须有界、且与探针预算解耦（PERF_MS=3000 时旧口径按 3000×12×1.5=54s 放大，
+    //    一条挂死用例会拖死整套件）：默认固定 4000ms、沙箱封顶 HARNESS_TIMEOUT_CAP_MS=10000ms。
+    //    单采样大输入用例已改走自带硬 timeout 的子进程探针（runV3Probe/runSlimRegexProbe），
+    //    不再要求 harness 超时覆盖这些用例的墙钟预算。
+    //    断言只锁「有界 + 各模式的实际取值」，不再把 TIMEOUT_MS 的定义式复写一遍当期望值（那是重言式）。
+    assertEqual(TIMEOUT_MS <= HARNESS_TIMEOUT_CAP_MS, true,
+      `harness 超时必须有界（≤${HARNESS_TIMEOUT_CAP_MS}ms），实际 ${TIMEOUT_MS}ms`)
     if (PERF_SCALE === 1) {
+      assertEqual(TIMEOUT_MS, 4000, `默认 harness 超时必须固定 4000ms（实际 ${TIMEOUT_MS}ms）`)
       assertEqual(TIMEOUT_MS > perfLimit(3000), true,
         `默认 harness 超时 ${TIMEOUT_MS}ms 必须严格大于最大默认内部阈值 ${perfLimit(3000)}ms`)
     } else {
-      // 探针的单次允许预算封顶必须低于 harness 封顶：否则「harness 不再覆盖内部预算」是空话
-      assertEqual(probeBudget(perfLimit(3000)) < HARNESS_TIMEOUT_CAP_MS, true,
-        `探针允许预算上界 ${probeBudget(perfLimit(3000))}ms 必须低于 harness 封顶 ${HARNESS_TIMEOUT_CAP_MS}ms`)
+      assertEqual(TIMEOUT_MS, HARNESS_TIMEOUT_CAP_MS,
+        `沙箱 harness 超时必须封顶到 ${HARNESS_TIMEOUT_CAP_MS}ms（实际 ${TIMEOUT_MS}ms）`)
     }
+    // 探针允许预算**不再另设封顶**：原 PROBE_BUDGET_CAP_MS=9000 会把沙箱 36000ms 压到 9s，
+    // 健康但较慢的变异体被 SIGKILL 记成 Killed；这里锁住「原样传递」与硬杀线公式的两端。
+    const probeAllowance = probeBudget(perfLimit(3000))
+    assertEqual(probeAllowance, perfLimit(3000),
+      `探针允许预算必须等于当前口径 perfLimit(3000)（不得再被常量封顶），实际 ${probeAllowance}ms`)
+    assertEqual(probeBudget(9000), 9000, 'probeBudget 不得把 9000ms 以上/等于的预算压小（旧封顶回归点）')
+    assertEqual(probeBudget(36000), 36000, 'probeBudget 必须原样传递沙箱口径 36000ms（PERF_MS=3000 下 perfLimit(3000)）')
+    assertEqual(probeTimeoutMs(3000, 7), 3000 * 7 + 5000,
+      '默认口径 3000ms×7 次调用+5000ms 启动余量必须给出 26000ms 硬杀线')
+    assertEqual(probeTimeoutMs(probeAllowance, 7) > probeAllowance * 6, true,
+      `探针硬杀线必须覆盖 7 次调用（实际预算 ${probeAllowance}ms）；否则合法最差路径会被 SIGKILL 误判挂死`)
   })
 
   // ==================== 90. 分支覆盖显式验证(关键if两方向) ====================
@@ -8456,7 +8471,7 @@ result = {
 
   await test('Fuzz: 大数据量性能冒烟 10000 条 listfilter（v3.107，子进程探针）', () => {
     // 模拟 10000 条真实形态数据（含脏字段），验证过滤不崩且耗时可控
-    const perfBudget = probeBudget(perfLimit(3000)) // 默认 3000ms；沙箱按 PERF_MS 缩放后封顶（见 runNodeProbe）
+    const perfBudget = probeBudget(perfLimit(3000)) // 默认 3000ms；沙箱按 PERF_MS 缩放、不额外封顶（见 runNodeProbe）
     const probe = runV3Probe('10000 条 listfilter', `
 const items = []
 for (let i = 0; i < 10000; i++) {
@@ -10119,7 +10134,7 @@ result = { pushed, filtered, ms: Date.now() - t0 }
   })
 
   await test('sanitizeDecodedHtml 未闭合主动标签堆叠 <2s（C002，子进程探针）', () => {
-    const perfBudget = probeBudget(perfLimit(2000)) // 默认 2000ms；沙箱按 PERF_MS 缩放后封顶（见 runNodeProbe）
+    const perfBudget = probeBudget(perfLimit(2000)) // 默认 2000ms；沙箱按 PERF_MS 缩放、不额外封顶（见 runNodeProbe）
     const probe = runV3Probe('sanitizeDecodedHtml 20k 标签堆叠', `
 const input = Array(20000).fill('<script').join(' ')
 const t0 = Date.now()
@@ -10131,7 +10146,7 @@ result = { len: out.length, ms: Date.now() - t0 }
   })
 
   await test('sanitizeDecodedHtml 长 href/src 值 + 多标签不回溯（v3.260 ReDoS 回归：v3.251 未闭合引号正则曾同步卡死，子进程探针）', () => {
-    const perfBudget = probeBudget(perfLimit(500)) // 默认 500ms；沙箱按 PERF_MS 缩放后封顶（见 runNodeProbe）
+    const perfBudget = probeBudget(perfLimit(500)) // 默认 500ms；沙箱按 PERF_MS 缩放、不额外封顶（见 runNodeProbe）
     const probe = runV3Probe('sanitizeDecodedHtml 长 href', `
 const evil = '<a href="https://u.jd.com/' + 'A'.repeat(500) + '" onclick="x()"><img src="https://img.com/x.jpg">'.repeat(5)
 const t0 = Date.now()
@@ -10340,7 +10355,7 @@ result = { out, ms: Date.now() - t0 }
     // `<iframe` + 重复引号且无 `>`：字符分支含引号时与两个引号串分支歧义，逐位回溯呈指数级
     // （40 个引号实测 3.6s、47 个 >100s）。收紧字符类后应即时返回。
     // 同步大输入放子进程：退化时由 spawnSync 硬 timeout 强杀，不把整套件钉死。
-    const perfBudget = probeBudget(perfLimit(500)) // 默认 500ms；沙箱按 PERF_MS 缩放后封顶（见 runNodeProbe）
+    const perfBudget = probeBudget(perfLimit(500)) // 默认 500ms；沙箱按 PERF_MS 缩放、不额外封顶（见 runNodeProbe）
     const probe = runV3Probe('sanitizeDecodedHtml 未闭合引号 40', `
 const input = '<iframe' + '"'.repeat(40)
 const t0 = Date.now()

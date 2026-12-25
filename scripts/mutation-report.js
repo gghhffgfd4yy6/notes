@@ -1287,7 +1287,7 @@ function _renderTimeoutScopeNote (results) {
  *   * 对照组：删掉 inc.json 后用同一 `--mutate "src.js:1-3"` 全量跑 ⇒ 报告恰好 6 个。
  * 该场景在本仓可达（两条机制叠加，**都不要求「源文件完全没变」**）：① `mutation.yml`「恢复增量缓存」
  * step 的 `key:` / `restore-keys:`（该文件是唯一权威，此处不复述）——缓存 key 是
- * `stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js)>-deps-<hashFiles(package-lock.json)>-src-<hashFiles(matrix.src)>`
+ * `stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js)>-deps-<steps.deps-fingerprint.outputs.hash>-src-<hashFiles(matrix.src)>`
  * （**不含 mutate 范围**；`matrix.src` 的 hash 是源文件指纹），而 `restore-keys` 是带**同一段名 + 同一档位名 +
  * 同一配置指纹 + 同一依赖指纹**、但不含 `src` 指纹的兜底前缀：
  * `stryker-<同一段>-cfg-<同一档位>-<同一配置指纹>-deps-<同一依赖指纹>-`

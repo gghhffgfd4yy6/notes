@@ -164,6 +164,8 @@ jobs:
       # 不新增 prepare-re2 的消费者，也就不会改动 test_ci_skip_suites 的结构断言。
       # --dryRunOnly：只做初始测试运行、不产生变异体 ⇒ 分钟级；--mutate 只是给 stryker 一个合法目标
       # （dry run 跑的是 tap.testFiles 的**全部**文件，与矩阵里实际变异的文件无关）。
+      # --dryRunTimeoutMinutes 8 由 scripts/mutation-preflight.sh 传入，**严格小于**本 step 的
+      # timeout-minutes: 10：否则 step 先被 CI 杀掉，stryker 自己的超时诊断永远轮不到。
       # 并行度取 2：该步只跑一遍、不需要吞吐；8 路并发下多个 watchdog 敏感的套件会互相拖慢。
       - name: dry run 预检（TAP 档全量测试文件）
         timeout-minutes: 10
@@ -175,7 +177,7 @@ jobs:
           XBK_MUTATION_CHILD: '1'
           XBK_TAP_LOG_DIR: ${{ runner.temp }}/tap-logs
           # 与矩阵「变异测试」step 同值（C11-004）：预检也走 TAP 档 dry run，没有这个变量时看门狗关闭
-          # ⇒ hang 只能等 --dryRunTimeoutMinutes 15 才被发现；注入后与生产口径一致（240s 兜底）。
+          # ⇒ hang 只能等 --dryRunTimeoutMinutes 8 才被发现；注入后与生产口径一致（240s 兜底）。
           XBK_TAP_FILE_TIMEOUT_MS: '240000'
 
       - name: 预检失败时打印逐文件 ❌ 行
@@ -370,7 +372,7 @@ jobs:
             mutate: "qinglong/xbk_push.js:317-658"
             config: "stryker.config.js"
           # 392 行 / 650 变异体：单段 C=8 下 ≈270min（实测 327min，撞 step 300min）。按顶层函数边界拆 2 段
-          # （1-225 / 226-392，instrumenter 复算 433 / 217 = 650，无遗漏），单段最坏 ≈180min。
+          # （1-225 / 226-392，instrumenter 复算 432 / 218 = 650，无遗漏），单段最坏 ≈180min。
           # 两段同属 command 档（根因同 ②：子进程执行 + 文本断言不产生覆盖，perTest 归因不到）。
           - name: check-deps-part1
             src: "scripts/check-deps.js"
@@ -555,7 +557,7 @@ jobs:
         with:
           # 增量缓存 key（PR #156 的「测试指纹强制全量」改动已于 2026-09-19 回退，用户拍板）：
           #   当前形态 = **四段身份：配置 / 依赖 / 范围 / 源**（档位名 `matrix.config` 在配置段内）：
-          #   key:    stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js)>-deps-<hashFiles(package-lock.json)>-rng-<matrix.mutate>-src-<hashFiles(matrix.src)>
+          #   key:    stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js)>-deps-<steps.deps-fingerprint.outputs.hash>-rng-<matrix.mutate>-src-<hashFiles(matrix.src)>
           #   兜底:   stryker-<段>-cfg-<同一 matrix.config 档位>-<同一配置指纹>-deps-<同一依赖指纹>-rng-<同一 mutate 范围>-
           # 为什么范围必须进身份（Sourcery #304）：拆段只改 mutate 范围、不改源码，src 指纹逐字节不变 ⇒
           #   旧 part6（3251-4099）的 inc 会被恢复进新 part6（3251-3675），sticky 分支把旧范围里的变异体
@@ -786,11 +788,12 @@ jobs:
           XBK_TAP_LOG_DIR: ${{ runner.temp }}/tap-logs
           # 每文件看门狗：tap-shim 对每个 TAP 测试文件子进程设 240s 上限；同步死循环（内存炸弹变异体）
           # 也会被 Worker 线程按时写 `not ok` 并 SIGKILL ⇒ tap-runner 记该文件失败，不再干等 timeoutMS。
-          # 为什么是 240s（C11-004）：旧值 90s 低于本机正常耗时（test_console.js 全量 422 用例 ≈77s，
-          # 插桩 + C=8 并发下会更高）⇒ 正常套件也会被误杀；而 dry run **逐文件串行**跑完全部
-          # testFiles（tap-runner.run() 的 for-await，无并发），一旦某文件被看门狗杀掉，33 个 TAP 段
-          # 的 dry run 会一起红。240s ≈ 3.9× 本机全量耗时，对串行 dry run 与 C=8 变异跑都留足余量；
-          # 同时远小于 --timeoutMS 300s（正常超时仍由 stryker 结算，看门狗只兜「进程不再响应」）。
+          # 为什么是 240s（C11-004）：旧值 90s 对 test_console.js 全量 422 用例的本机单跑耗时 ≈77s 只有
+          # 1.17× 余量（240/77 ≈ 3.1×），插桩 + C=8 并发下正常耗时会超过它 ⇒ 正常套件也会被误杀；而 dry run
+          # **逐文件串行**跑完全部 testFiles（tap-runner.run() 的 for-await，无并发），一旦某文件被看门狗杀掉，
+          # 33 个 TAP 段的 dry run 会一起红。240s ≈ 3.1× 本机全量实测，对串行 dry run 与 C=8 变异跑都留出余量；
+          # 240s 低于缺省 --timeoutMS 300s，但高于 console 段（timeoutMS=60000）的单变异体有效上限
+          # ≈1.5×77+60≈176s ⇒ 变异跑里的正常超时仍由 stryker 结算，看门狗只兜「进程不再响应」。
           # command 档段不加载 tap-shim，该变量对其无影响；本地未设时 shim 不启用看门狗。
           XBK_TAP_FILE_TIMEOUT_MS: '240000'
           # 降低单进程堆上限：console 段的内存炸弹变异体会让 worker 堆膨胀到 runner OOM
