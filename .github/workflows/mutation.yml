@@ -121,15 +121,20 @@ jobs:
     needs: decide-run
     if: needs.decide-run.outputs.should_run == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15   # 实测 0.2-0.3min；re2 回退源码构建也在数分钟内
+    # step 预算（与 mutation job 同口径）：checkout 5 + setup-node 5 + npm ci 5 + re2 8 + 上传 2 +
+    # 预检 10 + 失败打印 2 = 37 ≤ job 40。此前 job 15 但 step 之和 27（且 checkout/setup-node 无
+    # timeout，属不计账的隐形步骤）⇒ 不可自洽；抬到 40 并给两者补正 timeout。
+    timeout-minutes: 40   # 实测 0.2-0.3min（fast path）/ 数分钟（re2 源码构建）；见上方 step 预算注释
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        timeout-minutes: 5
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7.1.0
+        timeout-minutes: 5
         with:
           node-version: 24
           cache: npm
@@ -570,7 +575,7 @@ jobs:
         with:
           # 增量缓存 key（PR #156 的「测试指纹强制全量」改动已于 2026-09-19 回退，用户拍板）：
           #   当前形态 = **四段身份：配置 / 依赖 / 范围 / 源**（档位名 `matrix.config` 在配置段内）：
-          #   key:    stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js)>-deps-<steps.deps-fingerprint.outputs.hash>-rng-<matrix.mutate>-src-<hashFiles(matrix.src)>
+          #   key:    stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js, scripts/tap-shim-cov.js, scripts/tap-child-coverage-bridge.js)>-deps-<steps.deps-fingerprint.outputs.hash>-rng-<matrix.mutate>-src-<hashFiles(matrix.src)>
           #   兜底:   stryker-<段>-cfg-<同一 matrix.config 档位>-<同一配置指纹>-deps-<同一依赖指纹>-rng-<同一 mutate 范围>-
           # 为什么范围必须进身份（Sourcery #304）：拆段只改 mutate 范围、不改源码，src 指纹逐字节不变 ⇒
           #   旧 part6（3251-4099）的 inc 会被恢复进新 part6（3251-3675），sticky 分支把旧范围里的变异体
@@ -683,9 +688,9 @@ jobs:
           # 去增量与重新标定 thresholds.break 都留到后续 PR（TAP 迁移已在本 PR 落地，break 仍 null）；
           #   在那之前，本条与分数门禁无关。
           path: reports
-          key: stryker-${{ matrix.name }}-cfg-${{ matrix.config }}-${{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js') }}-deps-${{ steps.deps-fingerprint.outputs.hash }}-rng-${{ matrix.mutate }}-src-${{ hashFiles(matrix.src) }}
+          key: stryker-${{ matrix.name }}-cfg-${{ matrix.config }}-${{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js', 'scripts/tap-shim-cov.js', 'scripts/tap-child-coverage-bridge.js') }}-deps-${{ steps.deps-fingerprint.outputs.hash }}-rng-${{ matrix.mutate }}-src-${{ hashFiles(matrix.src) }}
           restore-keys: |
-            stryker-${{ matrix.name }}-cfg-${{ matrix.config }}-${{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js') }}-deps-${{ steps.deps-fingerprint.outputs.hash }}-rng-${{ matrix.mutate }}-
+            stryker-${{ matrix.name }}-cfg-${{ matrix.config }}-${{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js', 'scripts/tap-shim-cov.js', 'scripts/tap-child-coverage-bridge.js') }}-deps-${{ steps.deps-fingerprint.outputs.hash }}-rng-${{ matrix.mutate }}-
 
       # F1：缓存（path: reports）会把上一次运行的 reports/mutation/mutation.json 一并恢复，而 stryker 的
       # json 报告不含任何时间戳（内容上无法与本次产出区分）。若本段 stryker 崩溃/被 6h 取消，这个陈旧报告
@@ -801,19 +806,22 @@ jobs:
           XBK_TAP_LOG_DIR: ${{ runner.temp }}/tap-logs
           # 每文件看门狗：tap-shim 对每个 TAP 测试文件子进程设上限（按段注入）；同步死循环（内存炸弹变异体）
           # 也会被 Worker 线程按时写 `not ok` 并 SIGKILL ⇒ tap-runner 记该文件失败，不再干等 timeoutMS。
-          # 为什么上调并按段区分（C11-004 + must_fix 重算）：CI dry run 日志实测「Ran 48 tests … net 218.7s」
-          # 是**串行 48 个文件的总耗时**（单文件必然 <218.7s，但 218.7s 不是单文件上界）；test_console.js
-          # 422 用例本机实测 84–86s。旧值 90s 对 84–86s 只有 ~1.05× 余量 ⇒ 正常套件会被误杀（dry run 一旦
-          # 杀一个文件，33 个 TAP 段的 dry run 会一起红）；240s 只比串行总耗时高 1.1×、比单文件实测 ~2.8×，
-          # C=8 下多个文件并发争抢时余量偏薄 ⇒ 本版按段取：
-          #   * console-part*（timeoutMS=60000，有效上限 ≈1.5×86+60≈189s）：看门狗 300s ⇒ 高于 Stryker 的
-          #     有效上限（超时先由 stryker 结算为 Timeout），也是单文件实测的 ~3.5×。
-          #   * 其余 TAP 段（timeoutMS=300000，有效上限 >300s、通常 ≈450s+）：看门狗 600s ⇒ **必须大于**
-          #     Stryker 的有效上限；否则看门狗先触发会把 hang 记成 Killed 而非 Timeout，`timeout-stats.json`
-          #     的真挂死统计就丢了。（旧注释「240s < --timeoutMS 300s ⇒ 超时仍由 stryker 结算」是错的比较：
-          #     单变异体有效上限 = netTimeMs×1.5 + timeoutMS + overhead，不是 300s。）
-          # 残余风险：C=8 争抢若把 netTimeMs 抬到有效上限 >600s，看门狗仍会先触发；此时守卫的
-          # timeout-stats 会把 statusReason 命中 `TAP file timeout after` 的 Killed 计入「真挂死」兜底。
+          # 依据（must_fix 重算，只陈述实测事实）：CI dry run 日志实测「Ran 48 tests … net 218.7s」是
+          # **串行 48 个文件的总耗时**（单文件必然 <218.7s，但 218.7s 不是单文件上界）；test_console.js
+          # 422 用例本机实测 84–86s，C=8 下多文件并发争抢会再抬高单文件耗时。旧值 90s 对 84–86s
+          # 只有 ~1.05× 余量 ⇒ 正常套件会被误杀；240s 只比串行总耗时高 1.1×、比单文件实测 ~2.8×，
+          # 余量偏薄 ⇒ 本版按段取 300s（console）/ 600s（其余 TAP 段）：
+          #   * console-part*（timeoutMS=60000）：300s ≈ 单文件实测 84–86s 的 3.5×，用于控内存炸弹/挂死。
+          #   * 其余 TAP 段（timeoutMS=300000）：600s。**不声称**它大于 Stryker 的有效上限——
+          #     TAP perTest 下 netTimeMs 是**覆盖集各测试文件耗时之和**，而有效上限 ≈ netTimeMs×1.5 +
+          #     timeoutMS：console 覆盖集 ≈86+40+3.5=129.6s ⇒ ≈254s（<300s）；utils 23 文件 ≈248s ⇒
+          #     ≈672s（>600s）⇒ 多文件聚合时看门狗**可能先于** Stryker 有效超时触发。
+          #     此时该变异体被记为 Killed（看门狗写 `not ok` + SIGKILL），守卫的 timeout-stats 按
+          #     `TAP file timeout after` 前缀把它归入「真挂死」；fail-closed 与分数口径不变
+          #     （Timeout 仍计入 detected，Killed 也计入 detected）。阈值仍保留 300/600：均远高于单文件
+          #     耗时（84–86s）、能及时截住内存炸弹/真挂死，不为凑「大于有效上限」而抬高（抬到 700s+ 会
+          #     让每个挂死文件多空等 10 分钟）。
+          # 残余风险：C=8 争抢可能进一步抬高单文件/覆盖集耗时，使看门狗更早触发（仍按「真挂死」分类）。
           # command 档段不加载 tap-shim，该变量对其无影响；本地未设时 shim 不启用看门狗。
           XBK_TAP_FILE_TIMEOUT_MS: ${{ matrix.timeout_ms && '300000' || '600000' }}
           # 降低单进程堆上限：console 段的内存炸弹变异体会让 worker 堆膨胀到 runner OOM
@@ -827,10 +835,12 @@ jobs:
       # --timeoutMS（逐段覆盖单次等待上限）：取矩阵的 `timeout_ms`，缺省 300000（= stryker.config.js 的值）。
       #   为什么走 CLI 而不是改配置文件：stryker core 的 config-reader 是 deepMerge(options, cliOptions)
       #   ⇒ CLI 覆盖配置文件；而「恢复增量缓存」的 key 只 hash 配置文件（stryker.config.js /
-      #   stryker.tap.config.js / scripts/tap-shim.js）⇒ 走 CLI**不进缓存身份**、不需要一次性全量重跑。
+      #   stryker.tap.config.js / scripts/tap-shim.js / scripts/tap-shim-cov.js /
+      #   scripts/tap-child-coverage-bridge.js）⇒ 走 CLI**不进缓存身份**、不需要一次性全量重跑。
       #   目前只有 console-part1..13 设了 `timeout_ms: 60000`：单个变异体的等待上限 =
       #   netTimeMs × timeoutFactor + timeoutMS + overhead ⇒ 实测 test_console.js 全量 84–86s（422 用例，本机 2026-12），
-      #   60s 给出的上限 ≈ 1.5×86 + 60 ≈ 189s（原 300000ms 时 ≈429s，313 个超时累计吃掉了 235min）。
+      #   60s 给出的上限（按单文件 test_console 计）≈ 1.5×86 + 60 ≈ 189s（原 300000ms 时 ≈429s，313 个超时累计吃掉了 235min）；
+      #   注意 TAP perTest 的 netTimeMs 是覆盖集各测试文件耗时之和，多文件聚合时上限相应更高（见看门狗注释）。
       #   判据不变：Timeout 仍计入 detected（日报口径 (killed+timeout)/total 一字不改），
       #   故「上限调低 ⇒ 慢而通过的变异体可能被记成 Timeout ⇒ 分数虚高」这条风险由日报的
       #   `真挂死` / `上限触发` 两列 + `超时上限` 列盯住（取证见守卫 step 的 timeout-stats.json）。

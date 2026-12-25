@@ -304,7 +304,7 @@ assert.deepStrictEqual(staleExemptions, [],
   assert.ok(fs.existsSync(TAP_HOOK), '需要真实 @stryker-mutator/tap-runner 的 hook.cjs（与生产 -r 预加载同源）')
   const BRIDGE = path.join(ROOT, 'scripts', 'tap-child-coverage-bridge.js')
   assert.ok(fs.existsSync(BRIDGE), 'scripts/tap-child-coverage-bridge.js 必须存在')
-  const BRIDGE_REGISTRY = "module.exports = { SUITES: [{ name: '覆盖桥', file: 'test_stub_plain.js', desc: '子进程覆盖桥探针' }] }\n"
+  const BRIDGE_REGISTRY = "module.exports = { SUITES: [{ name: '覆盖桥', file: 'test_stub_plain.js', desc: '子进程覆盖桥探针' }, { name: '嵌套 shim', file: 'nested.js', desc: '嵌套 shim 探针' }] }\n"
 
   const PARENT = `'use strict'
 const cp = require('node:child_process')
@@ -331,6 +331,15 @@ if (scenario === 'merge') {
   const done = (err) => { if (err) failed = true; if (--pending === 0) process.exitCode = failed ? 1 : 0 }
   cp.execFile(process.execPath, [path.join(__dirname, 'c1.js')], done)
   cp.execFile(process.execPath, [path.join(__dirname, 'c2.js')], done)
+} else if (scenario === 'worker') {
+  const { Worker } = require('node:worker_threads')
+  // execArgv: [] —— 主进程的 execArgv 含 -r hook.cjs / -r tap-shim.js，worker 默认继承会在无 argv[1]
+  // 时又被 shim 判「argv 缺失」直接退出；本场景只关心 NODE_OPTIONS 里的 bridge（会应用到 worker）。
+  const w = new Worker(path.join(__dirname, 'worker_child.js'), { execArgv: [] })
+  w.on('error', () => { process.exitCode = 1 })
+} else if (scenario === 'nested') {
+  const r = cp.spawnSync(process.execPath, ['-r', path.join(__dirname, 'scripts', 'tap-shim.js'), path.join(__dirname, 'nested.js')], { encoding: 'utf8' })
+  if (r.status !== 0) process.exitCode = 1
 }
 `
   const CHILD1 = `'use strict'
@@ -358,6 +367,39 @@ const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
 c.static.shared = ${shared}
 c.static.${only} = ${shared / 10}
 `
+  // worker_threads 场景：与主线程**同 pid**、threadId=1。桥必须把它写到 <pid>-1.json，
+  // 否则与主线程的 <pid>-0.json 同名互覆盖（旧形态只按 pid）。
+  const WORKER_CHILD = `'use strict'
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = globalThis[ns] = globalThis[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.worker = 6
+`
+  // 嵌套 shim 场景：外层测试进程 spawn 一个 `-r tap-shim.js` 的 node 子进程（继承
+  // XBK_TAP_CHILD_COV_DIR + NODE_OPTIONS bridge）；它自己再 spawn 孙进程。嵌套 shim 不得
+  // 新建第二个 xbk-tap-cov-* 目录（否则孙进程覆盖写新目录、随清理丢失）。
+  const NESTED = `'use strict'
+const cp = require('node:child_process')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = globalThis[ns] = globalThis[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.nested = 7
+fs.writeFileSync(path.join(__dirname, 'nested-dirs.json'), JSON.stringify({
+  count: fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('xbk-tap-cov-')).length
+}))
+const r = cp.spawnSync(process.execPath, [path.join(__dirname, 'grandNested.js')], { encoding: 'utf8' })
+if (r.status !== 0) process.exitCode = 1
+`
+  const GRAND_NESTED = `'use strict'
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = globalThis[ns] = globalThis[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.grandNested = 9
+`
+  let lastNestedDirCount = null
 
   const runBridgeScenario = (scenario) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-bridge-'))
@@ -374,6 +416,9 @@ c.static.${only} = ${shared / 10}
       fs.writeFileSync(path.join(dir, 'grand.js'), GRAND)
       fs.writeFileSync(path.join(dir, 'c1.js'), cChild(10, 'one'))
       fs.writeFileSync(path.join(dir, 'c2.js'), cChild(20, 'two'))
+      fs.writeFileSync(path.join(dir, 'worker_child.js'), WORKER_CHILD)
+      fs.writeFileSync(path.join(dir, 'nested.js'), NESTED)
+      fs.writeFileSync(path.join(dir, 'grandNested.js'), GRAND_NESTED)
       const env = { ...process.env }
       for (const k of ['NODE_OPTIONS', 'SKIP_SUITES', 'STRYKER_DRY_RUN', 'STRYKER_NAMESPACE', 'XBK_TAP_CHILD_COV_DIR', 'XBK_TAP_POINTS_LOG', 'XBK_PROBE_DIR_OUT', 'XBK_PROBE_SCENARIO']) delete env[k]
       Object.assign(env, {
@@ -389,6 +434,9 @@ c.static.${only} = ${shared / 10}
       assert.ok(!r.error && !r.signal,
         `覆盖桥探针未正常收场（error=${r.error && r.error.code} signal=${r.signal}）：挂死/被强杀必须明确失败`)
       assert.strictEqual(r.status, 0, `${scenario}：覆盖桥探针必须 exit 0（stderr：${r.stderr}）`)
+      if (scenario === 'nested') {
+        lastNestedDirCount = JSON.parse(fs.readFileSync(path.join(dir, 'nested-dirs.json'), 'utf8')).count
+      }
       const out = JSON.parse(fs.readFileSync(path.join(dir, `stryker-output-${r.pid}.json`), 'utf8'))
       assert.strictEqual(out.tapPoints, 1, `${scenario}：正常路径必须投出 1 个 TAP 点`)
       const covDir = JSON.parse(fs.readFileSync(dirOut, 'utf8')).dir
@@ -431,7 +479,23 @@ c.static.${only} = ${shared / 10}
   assert.strictEqual(concurrent.static.one, 1, '并发子进程 1 的覆盖必须保留')
   assert.strictEqual(concurrent.static.two, 2, '并发子进程 2 的覆盖必须保留')
 
-  console.log('✅ 子进程覆盖桥：子/孙进程覆盖合并与累加（static/perTest 分桶）、没桥即丢、并发/不同 pid 安全、临时目录清理均已锁定')
+  // ④ worker_threads 同 pid：主线程 + worker 两份覆盖都必须合并（文件名 <pid>-<tid>.json，主线程 tid=0）
+  const worked = runBridgeScenario('worker')
+  assert.strictEqual(worked.static.parent, 1, 'worker 场景下父进程自身覆盖不得丢')
+  assert.strictEqual(worked.static.worker, 6,
+    'worker 线程（与主线程同 pid、threadId=1）的覆盖必须被合并：只按 pid 命名会与主线程互覆盖丢一份')
+  assert.strictEqual(worked.static.shared, 1, 'worker 场景下父进程 shared 仍需保留')
+
+  // ⑤ 嵌套 shim：已继承目录+bridge 的子进程再加载 shim ⇒ 复用外层目录（不建 D2、不属主清理），
+  //    孙进程覆盖必须进外层合并结果。
+  const nested = runBridgeScenario('nested')
+  assert.strictEqual(lastNestedDirCount, 1,
+    `嵌套 shim 不得新建第二个 xbk-tap-cov-* 目录（实测 ${lastNestedDirCount} 个）：新建会让孙进程覆盖落进 D2 并随清理丢失`)
+  assert.strictEqual(nested.static.nested, 7, '嵌套 shim 进程自身覆盖必须进外层合并')
+  assert.strictEqual(nested.static.grandNested, 9,
+    '嵌套 shim 的孙进程覆盖必须写进外层目录并被外层合并（复用现有目录、不接管清理）')
+
+  console.log('✅ 子进程覆盖桥：子/孙进程覆盖合并与累加（static/perTest 分桶）、没桥即丢、并发/不同 pid 安全、worker_threads 同 pid 双份覆盖、嵌套 shim 复用外层目录、临时目录清理均已锁定')
 }
 
 console.log(`✅ 根目录 ${diskTestFiles.length} 个 test_*.js 与 SUITES ${registeredFiles.length} 条注册双向一致（白名单 ${REGISTRY_EXEMPTIONS.length} 个：${REGISTRY_EXEMPTIONS.join(', ')}）`)

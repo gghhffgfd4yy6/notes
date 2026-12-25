@@ -13,11 +13,14 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 // 递归按键名排序的确定性序列化：lockfile 排版/键序变化不影响指纹，只有内容变化才变。
+// 排序用 UTF-16 码元序（`<`/`>` 比较）而不是 localeCompare：localeCompare 依赖 ICU 的
+// 区域/版本，Node/ICU 升级可能改变同一份 lockfile 的键序 ⇒ 缓存身份无故漂移、全段全量重算。
+// 本文件已按 .codacy.yml 整文件排除，不需要为扫描器改回 localeCompare。
 function canonicalize (value) {
   if (Array.isArray(value)) return value.map(canonicalize)
   if (value && typeof value === 'object') {
     return Object.fromEntries(
-      Object.entries(value).sort(([a], [b]) => a.localeCompare(b, 'en'))
+      Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([key, entry]) => [key, canonicalize(entry)])
     )
   }
@@ -57,7 +60,9 @@ if (require.main === module) {
   try {
     // 只读取仓库根 package-lock.json：不接受 CLI 路径参数（避免把任意路径当依赖身份输入）。
     const lockPath = path.join(__dirname, '..', 'package-lock.json')
-    const hash = fingerprint(fs.readFileSync(lockPath, 'utf8')) // nosemgrep（lockPath 只由 __dirname + 固定文件名组成，无外部输入）
+    // 本文件按 .codacy.yml 整文件排除（non-literal fs / object-injection 属误报；行内 nosemgrep
+    // 对这两类无效，勿再加——见 .codacy.yml 的 P1/S2 段实测口径）。
+    const hash = fingerprint(fs.readFileSync(lockPath, 'utf8'))
     process.stdout.write(hash + '\n')
   } catch (err) {
     process.stderr.write(`dependency-fingerprint: ${err.message}\n`)

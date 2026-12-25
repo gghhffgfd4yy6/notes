@@ -1,9 +1,12 @@
 'use strict'
 // TAP 档 dry run 的子进程覆盖合并辅助层（从 tap-shim.js 拆出）：
-// 只做「读 mkdtemp 私有目录里的 <pid>.json 并累加进父进程 coverage」这一件事；
+// 只做「读 mkdtemp 私有目录里的 <pid>-<tid>.json 并累加进父进程 coverage」这一件事；
 // 路径来源 = tap-shim 建的临时目录 + 该目录 readdir 枚举，无外部输入。
 // Codacy 的 non-literal fs / object-injection 静态告警在该形态上是误报，按
 // scripts/tap-shim-diag.js 的拆模块口径单独登记排除（见 .codacy.yml）。
+// 注意：行内 nosemgrep 注释实测只抑制「dynamic path construction」类，对本文件命中的
+// 「non-literal fs argument」/「object injection」类**无效**（见 .codacy.yml P1/S2 段），
+// 故本文件不写行内降噪，整文件排除是唯一登记手段。
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -12,7 +15,7 @@ function mergeCoverageCounts (dst, src) {
   for (const [mutantId, count] of Object.entries(src)) {
     const n = Number(count)
     if (!Number.isFinite(n) || n <= 0) continue
-    dst[mutantId] = (dst[mutantId] || 0) + n // nosemgrep（mutantId 来自 Stryker 插桩生成的当前 coverage 对象，不是外部键）
+    dst[mutantId] = (dst[mutantId] || 0) + n
   }
 }
 
@@ -24,14 +27,14 @@ function mergeCoverageCounts (dst, src) {
 function mergeChildCoverage (parsed, childCovDir) {
   if (!childCovDir) return
   try {
-    const names = fs.readdirSync(childCovDir) // nosemgrep（childCovDir = mkdtemp 私有目录，无外部输入）
+    const names = fs.readdirSync(childCovDir)
     let cov = parsed.mutantCoverage
     for (const name of names) {
-      // 以点开头的是桥的临时文件；只读完成的 .json（<pid>.json 形态）
+      // 以点开头的是桥的临时文件；只读完成的 .json（<pid>-<tid>.json 形态）
       if (!name.endsWith('.json') || name.startsWith('.')) continue
       let child
       try {
-        child = JSON.parse(fs.readFileSync(path.join(childCovDir, name), 'utf8')) // nosemgrep（childCovDir = mkdtemp 私有目录，name 来自其 readdir 枚举）
+        child = JSON.parse(fs.readFileSync(path.join(childCovDir, name), 'utf8'))
       } catch {
         // 单个坏文件（写了一半被读、或子进程是旧版本写的）跳过，不影响其它文件与最终 JSON。
         continue
@@ -46,8 +49,8 @@ function mergeChildCoverage (parsed, childCovDir) {
       mergeCoverageCounts(cov.static, child.static)
       if (child.perTest && typeof child.perTest === 'object' && !Array.isArray(child.perTest)) {
         for (const [testId, perTestCoverage] of Object.entries(child.perTest)) {
-          if (!cov.perTest[testId] || typeof cov.perTest[testId] !== 'object') cov.perTest[testId] = {} // nosemgrep（testId 来自 Stryker 当前 coverage 对象，不是外部键）
-          mergeCoverageCounts(cov.perTest[testId], perTestCoverage) // nosemgrep（同上：testId 来自 Stryker 当前 coverage 对象）
+          if (!cov.perTest[testId] || typeof cov.perTest[testId] !== 'object') cov.perTest[testId] = {}
+          mergeCoverageCounts(cov.perTest[testId], perTestCoverage)
         }
       }
     }

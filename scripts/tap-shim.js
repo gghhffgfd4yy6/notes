@@ -207,7 +207,7 @@ const coverageJsonName = `stryker-output-${process.pid}.json`
 //   spawn 的 node 子进程（如 `execFileSync(node, ['-e', probe])`）里 require 的插桩模块把覆盖
 //   写在自己的 `global.__stryker__.mutantCoverage`，父进程看不到 ⇒ perTest 归因缺失 ⇒ TAP 档判
 //   NoCoverage 且不跑任何测试。这里给子进程挂 `--require <bridge>`（`NODE_OPTIONS` 被 spawn 继承，
-//   孙进程同样挂上），子进程退出时把覆盖写到私有目录；父进程退出时按 mutation id 累加合并进
+//   孙进程同样挂上），子进程退出时把覆盖写到私有目录的 `<pid>-<tid>.json`；父进程退出时按 mutation id 累加合并进
 //   自己那份 stryker-output-<pid>.json 的 `mutantCoverage`（由 annotateCoverageJson 在 hook 落盘后做）。
 // 只对 dry run 生效：变异体跑不需要覆盖（hook 在非 dry run 会删掉 mutantCoverage），且避免给
 //   每个变异体 × 测试文件 × 子进程加 --require 开销。任何失败都只降级（不改变退出码/输出），
@@ -224,6 +224,20 @@ function installChildCoverageBridge () {
     // （包括看门狗 Worker）启动都会因找不到 --require 模块直接失败 ⇒ 退化为旧行为（fail-soft），
     // 不放一个必然炸的预加载选项出去。
     if (!fs.existsSync(bridgeFile)) return null // nosemgrep（bridgeFile = path.resolve(__dirname, 固定文件名)，无外部输入）
+    // **嵌套 shim**（测试文件自己又 spawn 一个 `-r tap-shim.js` 的 node 子进程，如
+    // test_ci_skip_suites 的 shim 探针）：该子进程已继承外层 XBK_TAP_CHILD_COV_DIR 与
+    // NODE_OPTIONS 里的 bridge ⇒ 它自己（及其孙进程）直接写外层目录即可。若在这里再建一个
+    // 新目录并覆盖 env，孙进程的覆盖会落进新目录，而嵌套 shim 没有 stryker-output-<pid>.json
+    // （没预加载 hook）可合并 ⇒ 那份覆盖既进不了它的输出、又随新目录被清掉（外层永远看不到）；
+    // 且看门狗若超时 rmSync 新目录/或误删外层目录都会破坏属主。故：直接复用外层目录，但
+    // **不接管**合并与清理（childCovDir 保持 null ⇒ annotate/cleanup/watchdog.cleanupDir 都不碰它）。
+    // 现有 tap-runner 不会在同一进程重复 require shim：tap.nodeArgs 只给每个测试子进程一次
+    // `-r`，看门狗 Worker 显式 execArgv: [] 且清掉 NODE_OPTIONS（见 startFileWatchdog）。
+    const inheritedCovDir = process.env.XBK_TAP_CHILD_COV_DIR
+    const inheritedOptions = process.env.NODE_OPTIONS || ''
+    if (inheritedCovDir && inheritedOptions.includes(bridgeFile)) {
+      return inheritedCovDir
+    }
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-cov-'))
     // NODE_OPTIONS 是空格分词：路径含空白时加双引号（Node 的 NODE_OPTIONS 解析支持引号，实测）。
     const requireOpt = `--require=${/\s/.test(bridgeFile) ? `"${bridgeFile}"` : bridgeFile}`
@@ -355,6 +369,10 @@ process.on('exit', (code) => {
 //    422 用例）；240s 只比串行总耗时高 1.1×、比单文件实测高 ~2.8×，C=8 变异跑下多个文件并发争抢时
 //    余量偏薄 ⇒ 本版按段取 300s（console 段）/ 600s（其余 TAP 段），数值由 mutation.yml 的
 //    `XBK_TAP_FILE_TIMEOUT_MS` 表达式按段注入（见 mutation.yml 的看门狗注释）。
+//    ⚠️ **不声称** 300/600 大于 Stryker 的有效超时：TAP perTest 下 netTimeMs 是覆盖集各测试文件耗时之和
+//    （有效上限 ≈ netTimeMs×1.5+timeoutMS；console ≈254s，utils ≈672s）⇒ 多文件聚合时看门狗可能先于
+//    Stryker 有效超时触发，此时该变异体记 Killed、守卫按 `TAP file timeout after` 归入「真挂死」；
+//    fail-closed 与分数口径不变。阈值按**单文件耗时**（84–86s）设，保留 300/600 是为及时截住内存炸弹。
 function watchdogCoveragePayload () {
   // 仅在被 tap-runner spawn 时才补写（这两个 env 由 tap-test-runner.runFile 注入）：
   // 本地直接 `node -r tap-shim.js x.js` 超时不该在 cwd 留下 stryker-output-<pid>.json 脏文件。

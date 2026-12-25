@@ -50,11 +50,11 @@ const assertCacheStep = (ymlText) => {
   const keyLine = cacheLines.find(l => /^\s*key:\s/.test(l))
   assert.ok(keyLine, '「恢复增量缓存」必须声明 key')
   // key 必须逐字等于**档位名 + 配置指纹 + 依赖指纹 + 源指纹**形态：
-  //   stryker-<段>-cfg-<matrix.config 档位>-<两份 stryker 配置 + scripts/tap-shim.js 指纹>-deps-<package-lock.json 指纹>-rng-<mutate 范围>-src-<hashFiles(matrix.src)>。
+  //   stryker-<段>-cfg-<matrix.config 档位>-<两份 stryker 配置 + 覆盖归因三模块指纹>-deps-<package-lock.json 指纹>-rng-<mutate 范围>-src-<hashFiles(matrix.src)>。
   // 范围段（rng）是 v3.350 加的：拆段只改范围不改源码时，旧范围的 inc 不能被新范围复用（否则报告总数虚高）。
   // matrix.src 是实际源文件路径；mutate 的范围字面量如 "xbk_function_v3.js:1-442" 不能作 hashFiles 参数，
   // 会得到空指纹、使 range 段缓存永不过期。run_mutation.js 仅为本地运行器，不属于 CI 执行链。
-  // 配置指纹（stryker.config.js + stryker.tap.config.js + scripts/tap-shim.js）与**档位名 `matrix.config`** 都必须同时出现在
+  // 配置指纹（stryker.config.js + stryker.tap.config.js + scripts/tap-shim.js + scripts/tap-shim-cov.js + scripts/tap-child-coverage-bridge.js）与**档位名 `matrix.config`** 都必须同时出现在
   // key 与兜底前缀里：主 key 未命中时 core 会对恢复进来的 inc **零校验**，兜底前缀若不含配置指纹就会把
   // 另一档 runner 的旧 inc 当本轮结果复用（qodo High / sourcery 评审发现，实测 http 段 6/133 复用、
   // NC 13→7）；而**两份配置的 hashFiles 对 19 段是同一个常量**（档位只体现在各段的 `config:` 字段上），
@@ -69,8 +69,8 @@ const assertCacheStep = (ymlText) => {
   // no-template-curly-in-string 判红。名字取 EXPR_OPEN——它是一段语法，不是开关/句柄（C4-031）。
   const EXPR_OPEN = '${'
   assert.strictEqual(keyLine.trim(),
-    'key: stryker-' + EXPR_OPEN + '{ matrix.name }}-cfg-' + EXPR_OPEN + '{ matrix.config }}-' + EXPR_OPEN + '{ hashFiles(\'stryker.config.js\', \'stryker.tap.config.js\', \'scripts/tap-shim.js\') }}-deps-' + EXPR_OPEN + '{ steps.deps-fingerprint.outputs.hash }}-rng-' + EXPR_OPEN + '{ matrix.mutate }}-src-' + EXPR_OPEN + '{ hashFiles(matrix.src) }}',
-    '缓存 key 必须逐字等于 stryker-<段>-cfg-<档位 matrix.config>-<配置指纹 = 两份 stryker 配置 + scripts/tap-shim.js>' +
+    'key: stryker-' + EXPR_OPEN + '{ matrix.name }}-cfg-' + EXPR_OPEN + '{ matrix.config }}-' + EXPR_OPEN + "{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js', 'scripts/tap-shim-cov.js', 'scripts/tap-child-coverage-bridge.js') }}-deps-" + EXPR_OPEN + '{ steps.deps-fingerprint.outputs.hash }}-rng-' + EXPR_OPEN + '{ matrix.mutate }}-src-' + EXPR_OPEN + '{ hashFiles(matrix.src) }}',
+    '缓存 key 必须逐字等于 stryker-<段>-cfg-<档位 matrix.config>-<配置指纹 = 两份 stryker 配置 + 覆盖归因三模块 tap-shim.js/tap-shim-cov.js/tap-child-coverage-bridge.js>' +
     '-deps-<依赖指纹 = package-lock.json>-src-<源指纹 = matrix.src>（不含 -tests- 或本地 run_mutation.js 指纹）' +
     '：PR #156 的「测试指纹强制全量」已回退——它拦不住真根因（假 Killed 来自共享缓存的并发' +
     '串扰，基线全程是绿的）、跑不完（app/utils/message-store 真全量在 --concurrency 8 下仍需 ~7h/~6.5h/' +
@@ -87,8 +87,8 @@ const assertCacheStep = (ymlText) => {
     if (cacheLines[i].trim() === '' || indentOf(cacheLines[i]) <= restoreIndent) break
     restoreKeys.push(cacheLines[i].trim().replace(/^-\s*/, ''))
   }
-  assert.deepStrictEqual(restoreKeys, ['stryker-' + '${' + '{ matrix.name }}-cfg-' + '${' + '{ matrix.config }}-' + '${' + "{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js') }}-deps-" + '${' + '{ steps.deps-fingerprint.outputs.hash }}' + '-rng-' + '${' + '{ matrix.mutate }}-'],
-    'restore-keys 必须是**带档位名 + 配置指纹 + 依赖指纹**（含 scripts/tap-shim.js 与 package-lock.json）的兜底前缀 `stryker-' + '${' + '{ matrix.name }}-cfg-<matrix.config 档位>-<配置指纹>-deps-<package-lock.json 指纹>-`：' +
+  assert.deepStrictEqual(restoreKeys, ['stryker-' + '${' + '{ matrix.name }}-cfg-' + '${' + '{ matrix.config }}-' + '${' + "{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js', 'scripts/tap-shim-cov.js', 'scripts/tap-child-coverage-bridge.js') }}-deps-" + '${' + '{ steps.deps-fingerprint.outputs.hash }}' + '-rng-' + '${' + '{ matrix.mutate }}-'],
+    'restore-keys 必须是**带档位名 + 配置指纹 + 依赖指纹**（含 scripts/tap-shim.js / scripts/tap-shim-cov.js / scripts/tap-child-coverage-bridge.js 与 package-lock.json）的兜底前缀 `stryker-' + '${' + '{ matrix.name }}-cfg-<matrix.config 档位>-<配置指纹>-deps-<package-lock.json 指纹>-`：' +
     '同档配置内可跨 src 变更兜底复用；跨档（runner / tap.testFiles / coverageAnalysis 变化，或只改某段的 ' +
     'config:）不再互相继承——档位名与配置指纹都在前缀里，任一变化前缀即变；不含测试指纹（PR #156 那版已回退）。' +
     '**依赖指纹必须在兜底前缀里**（本轮新不变式：兜底前缀 = 缓存身份里除源指纹以外的**全部**段 ⇒ 兜底只允许' +
@@ -124,10 +124,12 @@ const assertCacheConfigIdentity = (ymlText) => {
     '缓存 key 的档位段必须是 `-cfg-$' + '{' + '{ matrix.config }}-$' + '{' + '{ hashFiles(…`：配置指纹对 19 段' +
     '是同一个常量，档位只由 matrix.config 体现；缺了它，只改某段的 config: 而**不动任何配置文件**时 key ' +
     '逐字节不变 ⇒ 该段仍命中旧档 inc，跨档继承从主 key 路径复活（A1·D2）')
-  assert.match(keyLine, /hashFiles\('stryker\.config\.js', 'stryker\.tap\.config\.js', 'scripts\/tap-shim\.js'\)/,
-    '缓存 key 的配置指纹必须含 `scripts/tap-shim.js`（A6）：TAP 档的**覆盖归因结果**由 tap-shim 决定' +
-    '（stryker.tap.config.js 的 `tap.nodeArgs` 预加载它），只改 shim 而不动配置文件时旧 inc（按旧归因算出的' +
-    'killed/survived）会被当成新结果复用 ⇒ shim 必须与两份 stryker 配置在同一段 hashFiles 里')
+  assert.match(keyLine, /hashFiles\('stryker\.config\.js', 'stryker\.tap\.config\.js', 'scripts\/tap-shim\.js', 'scripts\/tap-shim-cov\.js', 'scripts\/tap-child-coverage-bridge\.js'\)/,
+    '缓存 key 的配置指纹必须含覆盖归因的全部模块（scripts/tap-shim.js + scripts/tap-shim-cov.js + ' +
+    'scripts/tap-child-coverage-bridge.js，且顺序逐字固定）：TAP 档的**覆盖归因结果**由这三者共同决定' +
+    '（stryker.tap.config.js 的 `tap.nodeArgs` 预加载 shim；shim 拆出的 tap-shim-cov.js 负责读子进程覆盖并累加；' +
+    'tap-child-coverage-bridge.js 负责子进程退出写覆盖），只改其中任一文件而不动配置文件时旧 inc（按旧归因' +
+    '算出的 killed/survived）会被当成新结果复用 ⇒ 三者必须与两份 stryker 配置在同一段 hashFiles 里')
   assert.match(keyLine, /-deps-\$\{\{\s*steps\.deps-fingerprint\.outputs\.hash\s*\}\}-/,
     '缓存 key 必须含 `-deps-$' + '{' + '{ steps.deps-fingerprint.outputs.hash }}-` 依赖指纹段：dependabot 升 ' +
     'fast-check 4.10.0→4.10.1 后依 package-lock.json 变化必须换掉缓存身份，否则主 key 未命中也会被兜底复原' +
@@ -144,9 +146,10 @@ const assertCacheConfigIdentity = (ymlText) => {
     '兜底前缀的档位段必须是 `-cfg-$' + '{' + '{ matrix.config }}-$' + '{' + '{ hashFiles(…`：主 key 未命中时' +
     '由兜底恢复 inc，只把档位名加进 key 不够——缺了它，只改 config: 时兜底前缀也逐字节不变 ⇒ 跨档继承从' +
     '兜底路径复活（A1·D2）')
-  assert.match(restoreKeys[0], /hashFiles\('stryker\.config\.js', 'stryker\.tap\.config\.js', 'scripts\/tap-shim\.js'\)/,
-    '兜底前缀的配置指纹必须含 `scripts/tap-shim.js`（A6）：主 key 未命中时由兜底恢复 inc，只把 shim 加进 key' +
-    '不够——缺了它，shim 变更后兜底仍会把按旧归因算出的 inc 恢复进来复用')
+  assert.match(restoreKeys[0], /hashFiles\('stryker\.config\.js', 'stryker\.tap\.config\.js', 'scripts\/tap-shim\.js', 'scripts\/tap-shim-cov\.js', 'scripts\/tap-child-coverage-bridge\.js'\)/,
+    '兜底前缀的配置指纹必须含覆盖归因的全部模块（scripts/tap-shim.js + scripts/tap-shim-cov.js + ' +
+    'scripts/tap-child-coverage-bridge.js，且顺序逐字固定）：主 key 未命中时由兜底恢复 inc，只把 shim 加进 key' +
+    '不够——缺任一模块，覆盖归因变更后兜底仍会把按旧归因算出的 inc 恢复进来复用')
   assert.match(restoreKeys[0], /-deps-\$\{\{\s*steps\.deps-fingerprint\.outputs\.hash\s*\}\}-/,
     '兜底前缀必须含与 key **同一个** `-deps-$' + '{' + '{ steps.deps-fingerprint.outputs.hash }}-` 依赖指纹段' +
     '（本轮新不变式：兜底前缀 = 缓存身份里除源指纹以外的全部段 ⇒ 兜底只允许跨源文件变化）：旧形态只把 ' +
@@ -155,7 +158,8 @@ const assertCacheConfigIdentity = (ymlText) => {
   assert.ok(!restoreKeys[0].includes('-src-'),
     '兜底前缀不得含 `-src-` 源指纹段：兜底存在的意义是**只**跨源文件变化复用（incremental-differ 按文件内容 diff），' +
     '带上 src 段就等于永不兜底（主 key miss 时无可恢复）或按旧形态跨源继承；配置（matrix.config 档位 / ' +
-    'stryker.config.js / stryker.tap.config.js / scripts/tap-shim.js）与依赖（package-lock.json）的任何变化 ' +
+    'stryker.config.js / stryker.tap.config.js / scripts/tap-shim.js / scripts/tap-shim-cov.js / ' +
+    'scripts/tap-child-coverage-bridge.js）与依赖（package-lock.json）的任何变化 ' +
     '都必须同时换掉主 key 与兜底身份，即缓存身份里**除源指纹以外的全部段**都必须出现在兜底前缀里。' +
     '`run_mutation.js` 是**本地**运行器：CI 的变异任务走 stryker（`scripts/mutation-child.js` → ' +
     '`run_unit_tests.js`），**不经 run_mutation.js**（见 run_unit_tests.js 顶部说明），故它不进入 CI 缓存身份；' +
@@ -170,6 +174,28 @@ assertCacheConfigIdentity(mutationYml)
   const { fingerprint } = require('./scripts/dependency-fingerprint.js')
   const lockText = fs.readFileSync('package-lock.json', 'utf8')
   const base = fingerprint(lockText)
+  // 键序无关性（行为测试）：递归反转每一层对象的键顺序后，指纹必须逐字不变 —— 锁 canonicalize 的
+  // 排序是确定性的（UTF-16 码元序），且不依赖 JSON 文本里的键序/排版。少一次规范化就会随机漂移
+  // ⇒ 每次 lockfile 重排都换缓存身份、全段全量重算。
+  const reverseKeysDeep = (value) => {
+    if (Array.isArray(value)) return value.map(reverseKeysDeep)
+    if (value && typeof value === 'object') {
+      return Object.fromEntries(Object.keys(value).reverse().map(k => [k, reverseKeysDeep(value[k])]))
+    }
+    return value
+  }
+  {
+    const original = JSON.parse(lockText)
+    const shuffled = reverseKeysDeep(original)
+    assert.notDeepStrictEqual(Object.keys(shuffled), Object.keys(original),
+      '夹具必须真的把顶层键序反转（否则这条键序测试形同虚设）')
+    const someTopKey = Object.keys(original).find(k => original[k] && typeof original[k] === 'object' && !Array.isArray(original[k]))
+    assert.ok(someTopKey, 'package-lock.json 必须含嵌套对象（夹具前提）')
+    assert.notDeepStrictEqual(Object.keys(shuffled[someTopKey]), Object.keys(original[someTopKey]),
+      '夹具必须递归打乱嵌套对象键序（只反转顶层不能证明 canonicalize 递归排序）')
+    assert.strictEqual(fingerprint(JSON.stringify(shuffled)), base,
+      '递归打乱 lockfile 键序后依赖指纹必须不变（canonicalize 必须是确定性、递归、与键序无关的）')
+  }
   const bumped = JSON.parse(lockText)
   bumped.version = '9.9.9'
   if (bumped.packages && bumped.packages['']) bumped.packages[''].version = '9.9.9'
@@ -462,7 +488,7 @@ function collectExplicitFiles (workflowText) {
   }
   return files
 }
-const byName = (a, b) => a.localeCompare(b) // 显式比较函数：默认 sort 的字符串序不保证稳定可预期（Sonar S2871）
+const byName = (a, b) => (a < b ? -1 : a > b ? 1 : 0) // 显式确定性比较函数（UTF-16 码元序，不吃 ICU 版本；默认 sort 的字符串序不可预期，Sonar S2871）
 function assertSkipSuitesMatchExplicitSteps (workflowText) {
   const explicitFiles = collectExplicitFiles(workflowText)
   assert.ok(explicitFiles.size > 0, '应从 test.yml 解析出显式测试步骤')
@@ -2402,7 +2428,7 @@ const mutationStepAt = (pred) => mutationJob.steps.findIndex(pred)
 {
   // 注：indentOf / yamlOnly 与 assertCacheStep / assertCacheConfigIdentity 的**定义与正向调用**已前移到本文件
   //     顶部（见 `const mutationYml` 之后的「缓存身份门禁」段）——原因见那段注释：本机那条环境失败是致命的，
-  //     纯字符串门禁留在本块内永远跑不到。下方 7 个反例仍调用外层作用域里的同一个函数（断言语义一字未改）。
+  //     纯字符串门禁留在本块内永远跑不到。下方靶向反例仍调用外层作用域里的同一个函数（断言语义一字未改）。
   // 从一个 step 的文本里取出 `run: |` 之后的 shell 正文（缩进深于 run: 的行），注释一律不算证据。
   // 注释行必须在这里剔除：只按缩进截断的话，把活动命令整行改成 `# node scripts/…` 后正文里仍带着
   // 命令原文，`includes('node scripts/mutation-report.js --strip')` 会被注释满足——CI 实际不再剥离、
@@ -2425,6 +2451,16 @@ const mutationStepAt = (pred) => mutationJob.steps.findIndex(pred)
     return next > 0 ? next : text.length
   }
   const stepEndAfter = (at, nameLen) => stepEndIn(mutationYml, at, nameLen)
+  // 新增反例夹具用的布尔断言助手：只返回「是否按预期文案抛错」，避免新增「源码文本 vs 字面量」断言
+  // （check:assert-style 基线只减不增）。
+  const ymlRejectedWith = (ymlText, re) => {
+    try {
+      assertCacheConfigIdentity(ymlText)
+      return false
+    } catch (err) {
+      return re.test(err.message)
+    }
+  }
 
   // (1b 反例·正交多变体) 分别把 key / 兜底里的档位段、deps 段去掉，或把 src 段塞回兜底
   //     ⇒ assertCacheConfigIdentity 必须红。每个变体各自只动一行，且带「夹具真的改到了目标行」的前置断言；
@@ -2489,6 +2525,37 @@ const mutationStepAt = (pred) => mutationJob.steps.findIndex(pred)
       assert.ok(ymlF.includes('scripts/tap-shim.js'), '变体 F 只动兜底行，key 指纹仍应保留 shim（保证正交）')
       assert.throws(() => assertCacheConfigIdentity(ymlF), /兜底前缀的配置指纹必须含/,
         '只把 scripts/tap-shim.js 从兜底指纹里删掉后必须红：主 key 未命中时兜底仍会恢复按旧归因算出的 inc')
+    }
+    // 变体 J：只去掉 key 指纹里的 `scripts/tap-shim-cov.js` ⇒ 「缓存 key 的配置指纹必须含…」必须红
+    {
+      const ymlJ = mutationYml.replace(/^([ \t]*key: .*?), 'scripts\/tap-shim-cov\.js'/m, '$1')
+      assert.ok(ymlRejectedWith(ymlJ, /缓存 key 的配置指纹必须含/),
+        '只把 scripts/tap-shim-cov.js 从 key 指纹里删掉后必须红（删不掉则同样判红）：' +
+        '覆盖合并逻辑变更却复用按旧归并算出的 inc 是静默错误')
+    }
+    // 变体 K：只去掉兜底指纹里的 `scripts/tap-child-coverage-bridge.js` ⇒ 「兜底前缀的配置指纹必须含…」必须红
+    {
+      const ymlK = mutationYml.replace(/^([ \t]*stryker-\$\{\{ matrix\.name \}\}-cfg-.*?), 'scripts\/tap-child-coverage-bridge\.js'/m, '$1')
+      assert.ok(ymlRejectedWith(ymlK, /兜底前缀的配置指纹必须含/),
+        '只把 scripts/tap-child-coverage-bridge.js 从兜底指纹里删掉后必须红（删不掉则同样判红）：' +
+        'bridge 变更后兜底仍会恢复按旧归因算出的 inc')
+    }
+    // 变体 L：只去掉 key 指纹里的 `scripts/tap-child-coverage-bridge.js` ⇒ 「缓存 key 的配置指纹必须含…」必须红
+    {
+      const ymlL = mutationYml.replace(/^([ \t]*key: .*?), 'scripts\/tap-child-coverage-bridge\.js'/m, '$1')
+      assert.ok(ymlRejectedWith(ymlL, /缓存 key 的配置指纹必须含/),
+        '只把 scripts/tap-child-coverage-bridge.js 从 key 指纹里删掉后必须红（删不掉则同样判红）：' +
+        'bridge 变更不会让缓存失效、旧覆盖归因被复用')
+    }
+    // 变体 M：只调换 key 指纹里两个覆盖模块的先后顺序 ⇒ 「缓存 key 的配置指纹必须含…」必须红（顺序是逐字身份的一部分）
+    {
+      const ymlM = mutationYml.replace(
+        /^([ \t]*key: .*?)'scripts\/tap-shim-cov\.js', 'scripts\/tap-child-coverage-bridge\.js'/m,
+        "$1'scripts/tap-child-coverage-bridge.js', 'scripts/tap-shim-cov.js'"
+      )
+      assert.ok(ymlRejectedWith(ymlM, /缓存 key 的配置指纹必须含/),
+        '只调换两个覆盖模块在 key 指纹里的先后顺序后必须红（未调换则同样判红）：' +
+        '顺序不稳定会让同一内容算出不同缓存身份')
     }
     // 变体 G：只从 key 去掉 deps 段 ⇒ 「缓存 key 必须含 -deps-…」必须红（兜底保持原样，保证正交）
     {
@@ -3375,7 +3442,7 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
   // 重段并发：只允许这几段带 concurrency，值必须是 1..8 的整数（不做无评估的扩散）
   const entries = parseMatrixInclude(mutationYml, { name: 'name', concurrency: 'concurrency' }, '逐段并发')
   const withConc = entries.filter(e => e.concurrency !== null)
-  assert.deepStrictEqual(withConc.map(e => e.name).sort((a, b) => a.localeCompare(b, 'en')),
+  assert.deepStrictEqual(withConc.map(e => e.name).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
     ['app', 'console-part3', 'console-part5'],
     '只给 app / console-part3 / console-part5 声明 concurrency（内存炸弹重段）；其它段加字段等于未经评估改资源判据')
   for (const e of withConc) {
@@ -3383,13 +3450,28 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
     assert.ok(Number(e.concurrency) < 8, `段 ${e.name} 的 concurrency 必须低于缺省 8（降并发才有意义）`)
   }
   assert.ok(strykerStep.env, 'stryker step 必须有 env')
-  // 看门狗阈值按段注入（must_fix 重算）：console 段 timeoutMS=60000（有效上限 ≈1.5×86+60≈189s）取 300s；
-  // 其余 TAP 段 timeoutMS=300000（有效上限 >300s）取 600s——必须**大于** Stryker 的有效上限，否则看门狗
-  // 先触发会把 hang 记成 Killed 而非 Timeout，timeout-stats 的真挂死统计丢失。
+  // 看门狗阈值按段注入：console 段 timeoutMS=60000 取 300s，其余 TAP 段 timeoutMS=300000 取 600s。
+  // 真实依据（**不再**声称「阈值必须大于 Stryker 有效上限」——该说法在 TAP perTest 下不成立）：
+  //   netTimeMs 是**覆盖集各测试文件耗时之和**，有效上限 ≈ netTimeMs×1.5+timeoutMS；
+  //   console 覆盖集 ≈86+40+3.5=129.6s ⇒ ≈254s（<300s），utils 23 文件 ≈248s ⇒ ≈672s（>600s）。
+  //   多文件聚合时看门狗可能先于 Stryker 有效超时触发 ⇒ 该变异体记 Killed，守卫的 timeout-stats 按
+  //   `TAP file timeout after` 把它归入「真挂死」；fail-closed 与分数口径不变（Killed/Timeout 都计入 detected）。
+  // 保留 300/600 的真实不变量：均远高于单文件实测（test_console.js 84–86s）、能及时截住内存炸弹/真挂死，
+  // 且非 console ≥ console（不会反向更小）。
   assert.strictEqual(String(strykerStep.env.XBK_TAP_FILE_TIMEOUT_MS),
     '$' + '{{ matrix.timeout_ms && \'300000\' || \'600000\' }}',
-    'stryker step 必须按段注入看门狗：console 段 300s / 其余 TAP 段 600s（旧固定 240s 既低于非 console 段的有效超时、' +
-    '又只比 CI dry run 串行总耗时 218.7s 高 1.1×；不设则 shim 默认关闭）')
+    'stryker step 必须按段注入看门狗：console 段 300s / 其余 TAP 段 600s（不设则 shim 默认关闭；' +
+    '阈值按单文件耗时截住内存炸弹/真挂死，不声称大于多文件聚合下的 Stryker 有效上限）')
+  {
+    const wdNums = [...String(strykerStep.env.XBK_TAP_FILE_TIMEOUT_MS).matchAll(/'(\d+)'/g)].map(m => Number(m[1]))
+    assert.deepStrictEqual(wdNums, [300000, 600000],
+      '看门狗表达式里的阈值必须恰为 console 300000 / 其余 600000（顺序：console 分支在前）')
+    const SINGLE_FILE_TEST_CONSOLE_MEASURED_MS = 86000 // CI 实测单文件 test_console.js 84–86s
+    assert.ok(wdNums[0] > SINGLE_FILE_TEST_CONSOLE_MEASURED_MS,
+      'console 看门狗阈值必须严格大于单文件 test_console.js 实测上限（≈86s）：否则正常套件会被误杀')
+    assert.ok(wdNums[1] >= wdNums[0],
+      '非 console TAP 段看门狗阈值必须 ≥ console 阈值（其 timeoutMS 300s 更大，阈值不得反向更小）')
+  }
   assert.strictEqual(strykerStep.env.NODE_OPTIONS, '--max-old-space-size=2048',
     'stryker step 必须注入 NODE_OPTIONS=--max-old-space-size=2048（3072×4 并发逼近 16GB runner；2048 上限 + 重段并发 4）')
   // 预检 step 必须与 console 段同口径注入看门狗（否则 dry run 的 hang 只能等脚本传入的 dryRunTimeoutMinutes）
@@ -3460,6 +3542,18 @@ exit 0
   assert.ok(sum <= 360, `mutation job 各 step 的 timeout-minutes 总和必须 ≤ 360（当前 ${sum}）：否则某个挂死步骤能把后续 if: always() 的报告上传窗口吃光`)
   assert.ok(Number.isInteger(strykerStep['timeout-minutes']) && strykerStep['timeout-minutes'] <= 300,
     `「变异测试」step 的 timeout-minutes 必须 ≤ 300（当前 ${strykerStep['timeout-minutes']}）：给 checkout/setup-node 腾出预算后仍留余量`)
+  // prepare-re2 job 的预算也必须自洽（此前 job 15 但内部 step 之和 27、checkout/setup-node 无 timeout）。
+  const re2Job = mutationDoc.jobs['prepare-re2']
+  assert.ok(re2Job && Array.isArray(re2Job.steps), 'mutation.yml 必须保留 prepare-re2 job')
+  assert.ok(Number.isInteger(re2Job['timeout-minutes']) && re2Job['timeout-minutes'] >= 35,
+    `prepare-re2 job 的 timeout-minutes 必须 ≥ 35（当前 ${re2Job['timeout-minutes']}）：job 15 与内部 step 之和 27 自相矛盾`)
+  for (const st of re2Job.steps) {
+    assert.ok(Number.isInteger(st['timeout-minutes']) && st['timeout-minutes'] > 0,
+      `prepare-re2 的步骤「${st.name || st.uses || '(匿名)'}」必须有正整数 timeout-minutes（checkout/setup-node 不得漏）`)
+  }
+  const re2Sum = re2Job.steps.reduce((acc, s) => acc + s['timeout-minutes'], 0)
+  assert.ok(re2Sum <= re2Job['timeout-minutes'],
+    `prepare-re2 各 step 的 timeout-minutes 总和必须 ≤ job 级（当前 步骤和 ${re2Sum} / job ${re2Job['timeout-minutes']}）`)
   const guardStepName = '变异报告 fail-closed 守卫（$' + '{{ matrix.name }}）'
   const critical = ['安装依赖', '下载 re2 原生模块', '验证 re2 原生模块', guardStepName, '上传变异报告']
   for (const name of critical) {
