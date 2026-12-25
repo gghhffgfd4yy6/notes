@@ -28,6 +28,21 @@ function fingerprint (lockText) {
   if (!lock || typeof lock !== 'object' || Array.isArray(lock)) {
     throw new Error('package-lock.json 顶层不是对象')
   }
+  // 结构校验（C11-006，fail-closed）：`{}`、缺 lockfileVersion、缺 packages（v2/v3）或 dependencies（v1）
+  // 的 JSON 以前也能算出「合法」sha256 ⇒ 任何形态退化的 lockfile 都会得到一个稳定但**无意义**的身份，
+  // 从而把依赖变化静默折叠成同一个缓存 key。宁可响亮失败（step 判红 ⇒ 不写 output），也不发空身份。
+  const version = lock.lockfileVersion
+  if (!Number.isInteger(version) || version < 1) {
+    throw new Error(`package-lock.json 缺合法 lockfileVersion（实得 ${JSON.stringify(version)}）`)
+  }
+  if (version >= 2) {
+    if (!lock.packages || typeof lock.packages !== 'object' || Array.isArray(lock.packages) ||
+        Object.keys(lock.packages).length === 0) {
+      throw new Error('lockfileVersion ≥2 的 package-lock.json 必须含非空 packages 对象')
+    }
+  } else if (!lock.dependencies || typeof lock.dependencies !== 'object' || Array.isArray(lock.dependencies)) {
+    throw new Error('lockfileVersion 1 的 package-lock.json 必须含 dependencies 对象')
+  }
   // 根版本号不参与缓存身份：只删 version 字段，其余（名称、依赖声明、lockfileVersion）照旧。
   delete lock.version
   if (lock.packages && typeof lock.packages === 'object' && lock.packages[''] &&

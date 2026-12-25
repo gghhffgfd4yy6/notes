@@ -273,10 +273,40 @@ process.on('exit', (code) => {
 // 4) 每个 TAP 测试文件子进程的看门狗（XBK_TAP_FILE_TIMEOUT_MS，未设/≤0 关闭 ⇒ 本地默认行为不变）。
 //    为什么不能用主线程的 setTimeout：变异体可以把被测文件变成同步死循环（如 `i++` → `i--`），
 //    主线程事件循环永远回不来，回调没有机会执行。Worker 线程有自己的事件循环，仍能按时触发；
-//    它直接往继承到的 fd 1 写合法的失败 TAP 点，再 SIGKILL 整个进程：
+//    它直接往继承到的 fd 1 写合法的失败 TAP 点、补写 hook 本应落盘的 stryker-output-<pid>.json，
+//    再 SIGKILL 整个进程：
 //      - tap-runner 解析到 `not ok` ⇒ 该文件记为测试失败（变异体被 Killed），而不是干等 timeoutMS；
 //      - 先写 TAP 再杀，避免「非零退出且无失败测试 ⇒ RuntimeError」的语义损失；
 //      - worker.unref()：正常退出不被看门狗拖住；进程退出时 worker 一并消失。
+//    ⚠️ 为什么必须补写 stryker-output-<pid>.json（C11-001，实测坐实）：tap-runner 的 runFile() 在
+//    `captureTapResult` **之后无条件** `await fs.readFile(tempTapOutputFileName(pid))`
+//    （tap-test-runner.js:113-116，随后 fs.rm）。这份文件只由 hook.cjs 的 `process.on('exit')` 写，
+//    而 SIGKILL **不触发 exit 钩子** ⇒ 文件不存在 ⇒ ENOENT 抛进 run() 的 catch ⇒ DryRunStatus.Error
+//    ⇒ 整段记 RuntimeError（不是「该变异体被测失败」）。所以 worker 在杀进程前按 hook 的真实 schema
+//    （cwd 下写 `{}`；dry run 带 `mutantCoverage:{}`；设了 hitLimit 时带 `hitCount:0`）落一份最小等价文件
+//    ——空 mutantCoverage 是诚实的（超时的文件确实没报出覆盖率），而 `hitCount:0` 不会触发
+//    determineHitLimitReached（要求 hitCount > hitLimit），该变异体按「测试失败」结算。
+//    ⚠️ 只杀直接 pid，**不杀后代**：tap-runner 用默认 spawn 选项（无 detached），子进程与 runner 同进程组，
+//    不能 kill(-pgid)（会连 runner 一起杀）；后代进程若存在会活到各自的收尾/超时。已登记为残余风险。
+//    ⚠️ **dry run 也走这条路径**（tap-runner.run() 逐文件串行 spawn 全部 testFiles，没有并发）：阈值因此
+//    必须覆盖「正常套件在插桩后的耗时」——test_console.js 422 用例本机 ≈77s，90s 会误杀正常文件，
+//    而一旦某文件在 dry run 被杀，33 个 TAP 段的 dry run 会一起红（所以 CI 取 240s）。
+function watchdogCoveragePayload () {
+  // 仅在被 tap-runner spawn 时才补写（这两个 env 由 tap-test-runner.runFile 注入）：
+  // 本地直接 `node -r tap-shim.js x.js` 超时不该在 cwd 留下 stryker-output-<pid>.json 脏文件。
+  const dryRun = process.env.STRYKER_DRY_RUN
+  const activeMutant = process.env.__STRYKER_ACTIVE_MUTANT__
+  if (dryRun === undefined && activeMutant === undefined) return null
+  const payload = {}
+  const hitLimit = process.env.STRYKER_HIT_LIMIT
+  if (hitLimit) {
+    payload.hitLimit = Number(hitLimit)
+    payload.hitCount = 0
+  }
+  if (dryRun === 'true') payload.mutantCoverage = {}
+  return JSON.stringify(payload)
+}
+
 function startFileWatchdog (ms) {
   if (!Number.isFinite(ms) || ms <= 0) return null
   let Worker
@@ -296,12 +326,28 @@ function startFileWatchdog (ms) {
       "'use strict'\n" +
       "const { workerData } = require('node:worker_threads')\n" +
       'setTimeout(() => {\n' +
+      // 先把 hook 本应落盘的 coverage JSON 写出来（SIGKILL 不触发 exit 钩子 ⇒ 否则 runFile 读它时 ENOENT）
+      '  if (workerData.output) {\n' +
+      '    try { require(\'node:fs\').writeFileSync(workerData.output.file, workerData.output.payload) } catch {}\n' +
+      '  }\n' +
       '  try { require(\'node:fs\').writeSync(1, workerData.lines) } catch {}\n' +
       '  try { process.kill(workerData.pid, \'SIGKILL\') } catch {}\n' +
       '}, workerData.ms)\n',
       // execArgv: [] 必须显式清空：Worker 默认继承 process.execArgv（含 `-r tap-shim.js`），
       // 否则 shim 会在 worker 里被再次预加载（argv[1] 为空）并抢先产出一个错误的 TAP 点。
-      { eval: true, execArgv: [], workerData: { ms, pid: process.pid, lines } }
+      {
+        eval: true,
+        execArgv: [],
+        workerData: {
+          ms,
+          pid: process.pid,
+          lines,
+          output: (() => {
+            const payload = watchdogCoveragePayload()
+            return payload === null ? null : { file: coverageJsonName, payload }
+          })()
+        }
+      }
     )
     worker.unref()
     worker.on('error', () => { /* 看门狗自身故障不影响被测文件判定 */ })

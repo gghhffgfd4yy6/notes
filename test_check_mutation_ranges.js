@@ -757,6 +757,57 @@ function run (ymlText) {
     console.log('✅ 真实矩阵 qinglong 拆段审计通过（1-316 / 317-658；边界与 SPLIT_BOUNDARY_RANGES 对账，6 条靶向反例均红）')
   }
 
+  // ===== 新拆段 filter-store / check-deps 的 instrumenter 等价性审计（C11-007）=====
+  // 为什么补：行段连续性/末段覆盖看不出「切点落在 AST 节点内部 ⇒ Stryker 静默漏选变异体」；console 与
+  // qinglong 已有 Σparts = full 的 instrumenter 复算，后来新拆的 filter-store（3 段）与 check-deps（2 段）
+  // 却只有行段审计 ⇒ 拆段漂移会静默丢检出。这里用同一口径复算：Σparts 必须逐位等于整文件，
+  // 且各行段边界必须与 SPLIT_BOUNDARY_RANGES 夹具一致（矩阵/夹具任一侧漂移都红）。
+  {
+    const { pathToFileURL } = require('url')
+    const { matrixEntries } = require('./scripts/check-mutation-ranges.js')
+    const { Instrumenter } = await import(pathToFileURL(path.join(ROOT, 'node_modules', '@stryker-mutator', 'instrumenter', 'dist', 'src', 'index.js')).href)
+    const logger2 = { debug () {}, info () {}, warn () {}, error () {}, isDebugEnabled () { return false } }
+    const instrumenter = new Instrumenter(logger2)
+    const audits = [
+      { label: 'filter-store', file: 'xbk_filter_store.js', prefix: 'filter-store-part' },
+      { label: 'check-deps', file: 'scripts/check-deps.js', prefix: 'check-deps-part' }
+    ]
+    for (const audit of audits) {
+      const rs = matrixEntries
+        .filter(e => e.name && e.name.startsWith(audit.prefix))
+        .map(e => {
+          const m = String(e.mutate || '')
+          const colon = m.indexOf(':')
+          const dash = m.indexOf('-', colon + 1)
+          return { name: e.name, start: Number(m.slice(colon + 1, dash)), end: Number(m.slice(dash + 1)) }
+        })
+      assert.ok(rs.length >= 2, `${audit.label} 必须仍按行段拆成 ≥2 段（拆段的收益：单段撞 step 上限），实际 ${rs.length} 段`)
+      const srcText = fs.readFileSync(path.join(ROOT, audit.file), 'utf8')
+      const lines = srcText.split('\n').length - 1
+      assert.strictEqual(rs[0].start, 1, `${audit.label} 首段必须从第 1 行开始，实际 ${rs[0].start}`)
+      assert.strictEqual(rs[rs.length - 1].end, lines,
+        `${audit.label} 末段必须止于文件最后一行 ${lines}，实际 ${rs[rs.length - 1].end}`)
+      for (let i = 1; i < rs.length; i++) {
+        assert.strictEqual(rs[i].start, rs[i - 1].end + 1,
+          `${audit.label} ${rs[i].name} 必须紧接上一段（不得留缝/重叠），实际 ${rs[i].start} vs ${rs[i - 1].end + 1}`)
+      }
+      assert.deepStrictEqual(rs.slice(0, -1).map(r => r.end), SPLIT_BOUNDARY_RANGES[audit.file],
+        `${audit.label} 的行段边界必须与 SPLIT_BOUNDARY_RANGES 夹具一致（矩阵/夹具任一侧漂移都红）`)
+      const countMutants = async (startLine, endLine) => (await instrumenter.instrument([{
+        name: audit.file,
+        mutate: [{ start: { line: startLine - 1, column: 0 }, end: { line: endLine - 1, column: Number.MAX_SAFE_INTEGER } }],
+        content: srcText
+      }], { excludedMutations: [], ignorers: [] })).mutants.length
+      const full = await countMutants(1, lines)
+      const parts = []
+      for (const r of rs) parts.push(await countMutants(r.start, r.end))
+      assert.strictEqual(parts.reduce((a, b) => a + b, 0), full,
+        `${audit.label} 拆段变异体总数必须等于整文件（切点跨 AST 节点会静默漏选）：parts ${parts.join('+')} vs full ${full}`)
+      assert.ok(full > 0, `${audit.label} 整文件变异体计数必须 > 0`)
+      console.log(`✅ ${audit.label} 拆段变异体无跨边界丢失：${parts.join('+')}=${full}`)
+    }
+  }
+
   // ===== C10-009 运行链候选集 ↔ mutate 清单双向核对（靶向反例）=====
   // 背景：productionFiles 是手写清单、与 mutate 只做单向比对，运行链上被顶层 require 的模块（本次实测
   // 3 个：filter-rules-paths / owner-only-mode / message-signature）既不在清单也不在 mutate 目标 ⇒

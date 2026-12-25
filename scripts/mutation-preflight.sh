@@ -11,6 +11,8 @@
 # 预检不是矩阵消费点，因此不能占用那一行。
 #
 # --dryRunOnly：只做初始测试运行、不产生变异体（分钟级）。
+# --dryRunTimeoutMinutes 15：与矩阵「变异测试」step 同口径——旧写法没传，落到默认 5min；重段 dry run
+#   被 5min 杀掉时会伪装成「套件红」，与真实断言失败混在一起。
 # --mutate：只给 stryker 一个合法目标；dry run 跑的是 tap.testFiles 的**全部**文件。
 # --concurrency 2：该步只跑一遍，不追吞吐；8 路并发下 watchdog 敏感的套件会互相拖慢。
 set -euo pipefail
@@ -22,4 +24,4 @@ cd "$(dirname "$0")/.."
 # 单独验证某一段的 dry run，不必跑整张矩阵。
 TARGET="${XBK_PREFLIGHT_MUTATE:-xbk_state_schema.js}"
 echo "preflight mutate target: $TARGET"
-exec npx stryker run stryker.tap.config.js --mutate "$TARGET" --dryRunOnly --concurrency 2
+exec npx stryker run stryker.tap.config.js --mutate "$TARGET" --dryRunOnly --concurrency 2 --dryRunTimeoutMinutes 15
