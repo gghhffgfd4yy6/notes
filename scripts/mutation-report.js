@@ -720,9 +720,15 @@ function readTimeoutStats (dir, expectedTimeout) {
     if (!Number.isInteger(obj[k]) || obj[k] < 0) return null
   }
   if (obj.hang + obj.hitLimit + obj.other !== obj.total) return null
+  // watchdog（可选，旧文件没有）：Killed 但 statusReason 命中 `TAP file timeout after` 的变异体数。
+  // 它不计入 total（total 必须与报告里的 Timeout 数交叉校验），日报在「真挂死」列把它与 hang 合并。
+  const watchdog = obj.watchdog === undefined ? 0 : obj.watchdog
+  if (!Number.isInteger(watchdog) || watchdog < 0) return null
   // 与报告交叉校验：取证是另一个进程的另一份文件，对不上就说明它不属于这份报告（或已过期）
   if (Number.isInteger(expectedTimeout) && expectedTimeout !== obj.total) return null
-  return { total: obj.total, hang: obj.hang, hitLimit: obj.hitLimit, other: obj.other }
+  const stats = { total: obj.total, hang: obj.hang, hitLimit: obj.hitLimit, other: obj.other }
+  if (watchdog > 0) stats.watchdog = watchdog
+  return stats
 }
 
 /**
@@ -1083,6 +1089,8 @@ function formatCovered (r) {
 
 /**
  * `真挂死` / `上限触发` 单元格（Timeout 按 statusReason 分类，取证来自 timeout-stats.json）。
+ * `真挂死` 另外合并 `watchdog`（Killed 但 statusReason 命中 `TAP file timeout after`：看门狗先于
+ * Stryker 的 Timeout 结算）；其余两类仍只来自 Timeout。
  *
  * 三态，刻意不合并：
  *   * 该段 `超时` = 0 ⇒ `0`（报告本身就证明没有 Timeout，不需要取证文件）；
@@ -1095,8 +1103,13 @@ function formatCovered (r) {
  * @returns {string} 单元格文本
  */
 function timeoutKindCell (r, key) {
-  if (!(r.timeout > 0)) return '0'
+  if (!(r.timeout > 0) && !(key === 'hang' && r.timeoutStats && r.timeoutStats.watchdog > 0)) return '0'
   if (!r.timeoutStats) return NO_COVERAGE_PLACEHOLDER
+  // `真挂死` 合并两类：Timeout 无 reason（Stryker 结算）+ Killed 但 statusReason 命中看门狗
+  // （per-file 看门狗先触发，tap-runner 记文件失败）。后者不在 `超时` 列里，故该列可能大于 `超时`。
+  if (key === 'hang' && Number.isInteger(r.timeoutStats.watchdog)) {
+    return String(r.timeoutStats[key] + r.timeoutStats.watchdog)
+  }
   return String(r.timeoutStats[key])
 }
 
@@ -1187,7 +1200,7 @@ function _renderSegmentTable (results) {
     // 有 Timeout 却没有取证 ⇒ 该段两列显示 `—`，并计入合计的「无取证段数」（绝不静默当 0）
     if (r.timeout > 0 && !r.timeoutStats) noStatsSegs++
     if (r.timeoutStats) {
-      tHang += r.timeoutStats.hang
+      tHang += r.timeoutStats.hang + (r.timeoutStats.watchdog || 0)
       tHitLimit += r.timeoutStats.hitLimit
       tOther += r.timeoutStats.other
     }
@@ -1257,9 +1270,11 @@ function _renderTimeoutScopeNote (results) {
     : '本机读不到 mutation.yml 矩阵 ⇒ 该列显示 `—`（不猜取值）。'
   return [
     '',
-    '> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）；' +
+    '> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）**或** ' +
+    'Killed 且 statusReason 命中 `TAP file timeout after`（per-file 看门狗先触发，tap-runner 记该文件失败）；' +
     '`上限触发` = Timeout 且 statusReason 以 `Hit limit reached` 开头（tap-runner 的命中上限 `(n/m)`）；' +
     '其余非空 reason 归第三类 `其他超时`（不在两列里，只在 `超时` 格括号内注明）。' +
+    '⚠️ 看门狗计入的变异体 status 是 Killed、**不在 `超时` 列** ⇒ `真挂死` 可能大于 `超时`，差额就是看门狗先触发的数。' +
     '取证 = 段 job 的 fail-closed 守卫在**剥离 statusReason 之前**落盘的 `timeout-stats.json`（随 artifact 到汇总 job）；' +
     '`—` = 该段**有 Timeout 但没有可用取证**（文件缺失/非法/与报告计数不符），**不得读作 0**。' +
     (missing.length > 0 ? `本次缺取证：${missing.join('、')}。` : '') +

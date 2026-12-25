@@ -109,7 +109,7 @@ const NOTE_COMMON = '> **两种口径**：`分数` = (被杀 + 超时) / **全�
 // 但这句话本身不得省略——「runner 看不见覆盖」必须在表下显式声明，否则新列会被读成「不存在未覆盖」。
 '> ⚠️ **command 档段（`coverageAnalysis:\'off\'`）的 `无覆盖` 恒为 0 是 runner 语义，不代表已全部覆盖**：这类段的 `covered 口径` 必然等于 `分数`，与 TAP 档段**不同口径**，**跨段比较必须排除**。\n' +
 '\n' +
-'> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）；`上限触发` = Timeout 且 statusReason 以 `Hit limit reached` 开头（tap-runner 的命中上限 `(n/m)`）；其余非空 reason 归第三类 `其他超时`（不在两列里，只在 `超时` 格括号内注明）。取证 = 段 job 的 fail-closed 守卫在**剥离 statusReason 之前**落盘的 `timeout-stats.json`（随 artifact 到汇总 job）；`—` = 该段**有 Timeout 但没有可用取证**（文件缺失/非法/与报告计数不符），**不得读作 0**。\n'
+'> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）**或** Killed 且 statusReason 命中 `TAP file timeout after`（per-file 看门狗先触发，tap-runner 记该文件失败）；`上限触发` = Timeout 且 statusReason 以 `Hit limit reached` 开头（tap-runner 的命中上限 `(n/m)`）；其余非空 reason 归第三类 `其他超时`（不在两列里，只在 `超时` 格括号内注明）。⚠️ 看门狗计入的变异体 status 是 Killed、**不在 `超时` 列** ⇒ `真挂死` 可能大于 `超时`，差额就是看门狗先触发的数。取证 = 段 job 的 fail-closed 守卫在**剥离 statusReason 之前**落盘的 `timeout-stats.json`（随 artifact 到汇总 job）；`—` = 该段**有 Timeout 但没有可用取证**（文件缺失/非法/与报告计数不符），**不得读作 0**。\n'
 
 // 「本次矩阵取值」是本段唯一随夹具变化的一行（A 夹具 300s+60s、B 夹具只有 300s），单独参数化；
 // 其余 5 行共用 NOTE_COMMON。
@@ -2449,6 +2449,10 @@ check('render 大数量截断：Top10 文件 + Top15 变异类型 + 30+ 存活�
     assert.strictEqual(timeoutKindCell({ timeout: 0 }, 'hang'), '0', 'timeout=0 ⇒ 0（报告本身即可证明，不需要取证）')
     assert.strictEqual(timeoutKindCell({ timeout: 3 }, 'hang'), NO_COVERAGE_PLACEHOLDER, '有 Timeout 无取证 ⇒ —（不得读成 0 个真挂死）')
     assert.strictEqual(timeoutKindCell({ timeout: 3, timeoutStats: { total: 3, hang: 1, hitLimit: 2, other: 0 } }, 'hitLimit'), '2', '有取证 ⇒ 实数')
+    assert.strictEqual(timeoutKindCell({ timeout: 0, timeoutStats: { total: 0, hang: 0, hitLimit: 0, other: 0, watchdog: 2 } }, 'hang'), '2',
+      '只有看门狗 Killed 时真挂死仍显示 2（不得因 timeout=0 归零）')
+    assert.strictEqual(timeoutKindCell({ timeout: 1, timeoutStats: { total: 1, hang: 0, hitLimit: 0, other: 1, watchdog: 2 } }, 'hang'), '2',
+      '真挂死 = Timeout 的 hang + 看门狗 Killed 的 watchdog')
     // `超时` 格：默认纯数字（既有文本一字不改），只有第三类 other > 0 时才追加注明
     assert.strictEqual(formatTimeoutCell({ timeout: 6, timeoutStats: { total: 6, hang: 2, hitLimit: 4, other: 0 } }), '6',
       'other = 0 ⇒ 纯数字（现有日报格文本不得漂移）')
@@ -2476,6 +2480,14 @@ check('render 大数量截断：Top10 文件 + Top15 变异类型 + 30+ 存活�
       assert.strictEqual(readTimeoutStats(dir, 2), null, '负数计数 ⇒ null')
       fs.writeFileSync(statsPath, JSON.stringify([]))
       assert.strictEqual(readTimeoutStats(dir, 2), null, '顶层数组 ⇒ null')
+      // watchdog（must_fix 语义盲点）：旧文件没有该字段 ⇒ 忽略；有则必须是非负整数。
+      fs.writeFileSync(statsPath, JSON.stringify({ segment: 'x', total: 1, hang: 0, hitLimit: 1, other: 0, watchdog: 3 }))
+      assert.deepStrictEqual(readTimeoutStats(dir, 1), { total: 1, hang: 0, hitLimit: 1, other: 0, watchdog: 3 },
+        'watchdog 合法时读出（不计入 total，total 仍与报告 Timeout 数交叉校验）')
+      fs.writeFileSync(statsPath, JSON.stringify({ segment: 'x', total: 1, hang: 0, hitLimit: 1, other: 0, watchdog: -1 }))
+      assert.strictEqual(readTimeoutStats(dir, 1), null, 'watchdog 负数 ⇒ null')
+      fs.writeFileSync(statsPath, JSON.stringify({ segment: 'x', total: 1, hang: 0, hitLimit: 1, other: 0, watchdog: '2' }))
+      assert.strictEqual(readTimeoutStats(dir, 1), null, 'watchdog 非整数 ⇒ null')
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
@@ -2619,6 +2631,30 @@ check('render 大数量截断：Top10 文件 + Top15 变异类型 + 30+ 存活�
       'other = 0 的段 `超时` 格必须是纯数字（既有快照的语义不能漂移）')
     assert.ok(!plain.includes('本次另有'),
       'other = 0 时不得出现「本次另有 N 个 Timeout 属第三类」的备注（否则注明与备注都成了噪声）')
+  })
+
+  check('render：看门狗先触发的 Killed 计入 `真挂死` 列（timeout-stats.watchdog），且不改 `超时` 列', () => {
+    const out = render([{
+      seg: 'utils',
+      total: 10,
+      killed: 7,
+      survived: 3,
+      noCoverage: 0,
+      timeout: 1,
+      score: 80,
+      timeoutMs: 300000,
+      timeoutStats: { total: 1, hang: 0, hitLimit: 1, other: 0, watchdog: 2 },
+      survivedMutants: [],
+      reuse: { mode: REUSE_MODE_FULL }
+    }])
+    const cells = cellsOf(out, '| utils |')
+    assert.strictEqual(cells[3], '1', '`超时` 列仍只报 Timeout 数（看门狗 Killed 不并入）')
+    assert.deepStrictEqual([cells[9], cells[10], cells[11]], ['2', '1', '300s'],
+      '真挂死 = hang(0) + watchdog(2)；上限触发仍 1；上限 300s')
+    const total = cellsOf(out, '| **合计** |')
+    assert.strictEqual(numOf(total[9]), 2, '合计的真挂死同样包含 watchdog Killed')
+    assert.ok(out.includes('看门狗计入的变异体 status 是 Killed'),
+      '表下必须说明看门狗计入项不在 `超时` 列，否则读者按列对账会误判')
   })
 
   check('render：Timeout 计入 detected 的说明必须留在表下（本改只降上限、不改判据）', () => {

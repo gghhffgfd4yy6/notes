@@ -79,7 +79,12 @@ const HIT_LIMIT_PREFIX = 'Hit limit reached'
 const TIMEOUT_STATS_FILENAME = 'timeout-stats.json'
 // statusReason 只保留前 N 个字符：够判别 `Hit limit reached (n/m)` 前缀，又不会让 command 档
 // （整段测试输出写进 reason）的报告在内存里翻倍。
-const STATUS_REASON_KEEP_CHARS = 64
+// 保留 statusReason 的前 N 字节供守卫分类（先分类、后剥离）。为什么是 160 而不是 64：
+// Killed 的 statusReason 来自 tap-runner 的 failureMessage（`<fullname>: <name>`），看门狗失败文案是
+// `<file> # TAP file timeout after Nms`；长文件名（如 test_message_store_journal.js）下
+// `<file>: <file> # TAP file timeout after …` 超过 64 字节，64 会在标记出现前截断 ⇒ 看门狗 Killed
+// 被静默丢出「真挂死」统计（must_fix）。160 仍远小于 command 档整段输出（内存边界不变）。
+const STATUS_REASON_KEEP_CHARS = 160
 // other 类的样本条数上限（只做诊断，不改变计数）
 const OTHER_REASON_SAMPLES = 3
 
@@ -163,25 +168,37 @@ function classifyTimeoutReason (reason) {
   return reason.trimStart().startsWith(HIT_LIMIT_PREFIX) ? 'hitLimit' : 'other'
 }
 
+// per-file 看门狗先触发时，tap-runner 把 `not ok 1 - <file> # TAP file timeout after Nms` 记进
+// statusReason、status 是 **Killed**（文件级失败）而不是 Timeout。此时该变异体同样属于「真挂死」
+// （测试文件不再响应、被看门狗强杀），只是没等到 Stryker 的 TimeoutDecorator 结算 ⇒ 单独计数并在
+// 日报「真挂死」列合并，否则这个统计口径会静默少算。
+const TAP_WATCHDOG_REASON = /TAP file timeout after/
+function isTapWatchdogKilled (m) {
+  return Boolean(m) && m.status === 'Killed' && typeof m.statusReason === 'string' &&
+    TAP_WATCHDOG_REASON.test(m.statusReason)
+}
+
 /**
  * 统计一份报告里的 Timeout 分类（纯函数，结构非法时退化为 0，**不抛**——它是可观测性，不是门禁）。
  *
- * 字段：segment（段名）/ total（Timeout 总数）/ hang / hitLimit / other / otherReasons（other 的样本）
- * / mutants（报告里的变异体总数，便于与 counts.total 交叉核对）。报告不带单次耗时，
- * 故**没有**「最长单次」这类字段（不编造）。
+ * 字段：segment（段名）/ total（Timeout 总数）/ hang / hitLimit / other / watchdog（Killed 但 statusReason
+ * 命中 `TAP file timeout after` 的变异体数——per-file 看门狗先于 Stryker Timeout 触发时的记账口径）
+ * / otherReasons（other 的样本）/ mutants（报告里的变异体总数，便于与 counts.total 交叉核对）。报告不带
+ * 单次耗时，故**没有**「最长单次」这类字段（不编造）。
  *
  * @param {object} report readReportJson 的产物（statusReason 已保留前缀）
  * @param {string} label 段名
- * @returns {{segment: string, total: number, hang: number, hitLimit: number, other: number, otherReasons: string[], mutants: number}}
+ * @returns {{segment: string, total: number, hang: number, hitLimit: number, other: number, watchdog: number, otherReasons: string[], mutants: number}}
  */
 function collectTimeoutStats (report, label) {
-  const stats = { segment: label, total: 0, hang: 0, hitLimit: 0, other: 0, otherReasons: [], mutants: 0 }
+  const stats = { segment: label, total: 0, hang: 0, hitLimit: 0, other: 0, watchdog: 0, otherReasons: [], mutants: 0 }
   const files = report && typeof report === 'object' ? report.files : undefined
   if (!files || typeof files !== 'object' || Array.isArray(files)) return stats
   for (const file of Object.values(files)) {
     const mutants = file && typeof file === 'object' && Array.isArray(file.mutants) ? file.mutants : []
     for (const m of mutants) {
       stats.mutants++
+      if (isTapWatchdogKilled(m)) stats.watchdog++
       if (!m || typeof m !== 'object' || m.status !== 'Timeout') continue
       stats.total++
       const kind = classifyTimeoutReason(m.statusReason)
@@ -386,7 +403,7 @@ function evaluateReports (reportPaths, options = {}) {
     let report
     try {
       // 复用 scripts/mutation-json.js 的读取护栏（非普通文件拒绝 / 预读上限 / statusReason 剥离后再解析）。
-      // statusReasonPrefix：只保留前 64 字符供 Timeout 取证分类（见 collectTimeoutStats）；同时保持
+      // statusReasonPrefix：只保留前 160 字符供 Timeout/看门狗取证分类（见 collectTimeoutStats）；同时保持
       //   command 档超大 reason 的内存边界（整段保留会让报告内存翻倍）。
       report = readReportJson(reportPath, { maxFileBytes, statusReasonPrefix: STATUS_REASON_KEEP_CHARS })
     } catch (err) {
@@ -575,6 +592,7 @@ module.exports = {
   run,
   MUTANT_STATUSES,
   classifyTimeoutReason,
+  isTapWatchdogKilled,
   collectTimeoutStats,
   writeTimeoutStats,
   readKilledBaseline,

@@ -399,7 +399,7 @@ try {
 // （这是可观测性，不是门禁——写失败只告警）。
 {
   const {
-    classifyTimeoutReason, collectTimeoutStats, evaluateReports, run, TIMEOUT_STATS_FILENAME
+    classifyTimeoutReason, isTapWatchdogKilled, collectTimeoutStats, evaluateReports, run, TIMEOUT_STATS_FILENAME
   } = require('./scripts/mutation-guard.js')
   const loc = { start: { line: 1, column: 1 }, end: { line: 1, column: 2 } }
   const mutant = (id, status, reason) => {
@@ -423,9 +423,33 @@ try {
 
   // ② 结构异常不 throw（取证不是门禁：一份坏报告不该让守卫多一条失败路径）
   assert.deepStrictEqual(collectTimeoutStats(null, 'x'),
-    { segment: 'x', total: 0, hang: 0, hitLimit: 0, other: 0, otherReasons: [], mutants: 0 },
+    { segment: 'x', total: 0, hang: 0, hitLimit: 0, other: 0, watchdog: 0, otherReasons: [], mutants: 0 },
     'null 报告必须退化为全 0 且不抛')
   assert.strictEqual(collectTimeoutStats({ files: { 'a.js': null } }, 'x').mutants, 0, 'files 条目非法只跳过，不抛')
+  // ③' 看门狗记账（must_fix 语义盲点）：看门狗先触发时 tap-runner 记 Killed + statusReason
+  //    `TAP file timeout after Nms` ⇒ 这个变异体也是「真挂死」，但不在 Timeout 统计里，必须单独计数。
+  assert.strictEqual(isTapWatchdogKilled(mutant('a', 'Killed', 'test_stub_tap_probe.js # TAP file timeout after 300000ms')), true,
+    'Killed + statusReason 命中看门狗文案必须识别为看门狗挂死')
+  assert.strictEqual(isTapWatchdogKilled(mutant('b', 'Killed', 'other reason')), false, '普通 Killed 不得计入看门狗挂死')
+  assert.strictEqual(isTapWatchdogKilled(mutant('c', 'Timeout')), false, 'Timeout 走 hang/hitLimit/other，不重复计看门狗')
+  assert.strictEqual(isTapWatchdogKilled(mutant('d', 'Killed')), false, '没有 statusReason 的 Killed 不算看门狗挂死')
+  {
+    const wdReport = {
+      files: {
+        'a.js': {
+          mutants: [
+            mutant('1', 'Killed', 'test_stub_tap_probe.js # TAP file timeout after 300000ms'),
+            mutant('2', 'Killed', 'other'),
+            mutant('3', 'Timeout')
+          ]
+        }
+      }
+    }
+    const wdStats = collectTimeoutStats(wdReport, 'utils')
+    assert.strictEqual(wdStats.watchdog, 1, '看门狗 Killed 必须单独计入 watchdog')
+    assert.strictEqual(wdStats.total, 1, 'watchdog 不得混入 Timeout 总数（total 仍与报告 Timeout 数交叉校验）')
+    assert.strictEqual(wdStats.hang, 1, 'Timeout 无 reason 仍按 hang 计')
+  }
 
   // ③ 端到端：evaluateReports 读到的是**带前缀的 statusReason**（readReportJson 的 statusReasonPrefix），
   //    故 hang / hitLimit 能分开；同时覆盖「缺 statusReason 键」的兼容与「转义/多字节不破坏 JSON」。
@@ -445,7 +469,10 @@ try {
             mutant('4', 'Timeout', ''),
             mutant('5', 'Timeout', 'TimeoutDecorator: test run took 120000ms'),
             mutant('6', 'Timeout', '引号" 与 \\u00e9 与 😀 tail'), // 转义 + 多字节 ⇒ other，截断后仍是合法 JSON
-            mutant('7', 'Survived')
+            mutant('7', 'Survived'),
+            // 长文件名的看门狗失败：`<file>: <file> # TAP file timeout after …` 超过 64 字节；
+            // 守卫必须保留足够前缀（160）才能把它计入 watchdog（must_fix 语义盲点）。
+            mutant('8', 'Killed', 'test_message_store_journal.js: test_message_store_journal.js # TAP file timeout after 300000ms')
           ]
         }
       }
@@ -455,9 +482,9 @@ try {
     assert.strictEqual(evaluated.ok, true, '正常报告仍应通过（取证不得引入新失败）')
     const stats = evaluated.reports[0].timeoutStats
     assert.deepStrictEqual(
-      { total: stats.total, hang: stats.hang, hitLimit: stats.hitLimit, other: stats.other, mutants: stats.mutants, segment: stats.segment },
-      { total: 5, hang: 2, hitLimit: 1, other: 2, mutants: 7, segment: 'console-part1' },
-      '五个 Timeout 必须按 statusReason 分成 2 hang / 1 hitLimit / 2 other，且 mutants 计全部变异体'
+      { total: stats.total, hang: stats.hang, hitLimit: stats.hitLimit, other: stats.other, watchdog: stats.watchdog, mutants: stats.mutants, segment: stats.segment },
+      { total: 5, hang: 2, hitLimit: 1, other: 2, watchdog: 1, mutants: 8, segment: 'console-part1' },
+      '五个 Timeout 按 statusReason 分成 2 hang / 1 hitLimit / 2 other；看门狗 Killed 另计 watchdog=1；mutants 计全部变异体'
     )
     assert.ok(stats.otherReasons.some(r => r.startsWith('TimeoutDecorator')), 'other 必须留诊断样本')
     assert.ok(stats.otherReasons.every(r => r.length <= 120), 'other 样本必须截断，避免把整段测试输出塞进取证文件')
@@ -473,6 +500,7 @@ try {
     assert.strictEqual(saved.segment, 'console-part1', '取证必须带段名')
     assert.strictEqual(saved.hang, 2, '落盘的 hang 必须与内存统计一致')
     assert.strictEqual(saved.hitLimit, 1, '落盘的 hitLimit 必须与内存统计一致')
+    assert.strictEqual(saved.watchdog, 1, '落盘的 watchdog 必须与内存统计一致（长文件名前缀不得截断标记）')
     assert.ok(out.join('').includes('Timeout 取证'), 'stdout 必须给出取证摘要（CI 日志可读）')
     assert.strictEqual(errw.join(''), '', '绿报告不得有 stderr 输出（取证不是失败）')
 

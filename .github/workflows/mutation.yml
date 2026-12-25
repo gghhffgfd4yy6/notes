@@ -176,9 +176,10 @@ jobs:
           SKIP_SUITES: ''
           XBK_MUTATION_CHILD: '1'
           XBK_TAP_LOG_DIR: ${{ runner.temp }}/tap-logs
-          # 与矩阵「变异测试」step 同值（C11-004）：预检也走 TAP 档 dry run，没有这个变量时看门狗关闭
-          # ⇒ hang 只能等 --dryRunTimeoutMinutes 8 才被发现；注入后与生产口径一致（240s 兜底）。
-          XBK_TAP_FILE_TIMEOUT_MS: '240000'
+          # 与矩阵 console 段同口径：预检 dry run **串行**跑全部 TAP 文件（CI 实测 48 个文件 net 218.7s），
+          # 没有这个变量时看门狗关闭 ⇒ hang 只能等 --dryRunTimeoutMinutes 8 才被发现；注入 300s 后
+          # 单个 hang 文件在 300s 内被看门狗记成失败（仍留 1.37× 于串行总耗时，不会误杀正常文件）。
+          XBK_TAP_FILE_TIMEOUT_MS: '300000'
 
       - name: 预检失败时打印逐文件 ❌ 行
         timeout-minutes: 2
@@ -206,8 +207,9 @@ jobs:
     # 下方 if: always() 的步骤仍有窗口（见该 step 的 timeout-minutes: 300）。
     # 依据（gh api …/jobs 实测单段 started→completed 的最大值，非排队时间；**现矩阵 39 段**，run 40515518642）：
     #   拆分前全矩阵最慢是 command 档单段 qinglong-push 的「变异测试」单步 **150.9min**（该段现已按行段拆为
-    #   part1/part2：用 @stryker-mutator/instrumenter 复算 467 / 342 个变异体，按 215s/变异体、C=8 估 ≈209 / 153min）；原 check-deps 单段 102.9min 现拆 2 段（拆后单段 max ≈180min 估）、
-    #   v3-entry 82.6min、storage 78.1min ⇒ step 级 300 对最慢段（估算 ≈209min）仍有 1.4x 余量，不会新增误杀；
+    #   part1/part2：用 @stryker-mutator/instrumenter 复算 467 / 342 个变异体，按 215s/变异体、C=8 估 ≈209 / 153min）；check-deps 拆 2 段
+    #   （1-225 / 226-392，instrumenter 复算 432 / 218 个变异体，C=8 估 ≈217 / 110min）、
+    #   v3-entry 82.6min、storage 78.1min ⇒ step 级 300 对最慢段（估算 ≈217min）仍有 1.4x 余量，不会新增误杀；
     #   而某步真挂死时，job 级 360（平台硬上限）仍是唯一的上界。
     # ⚠️ 别把「某次实测数字」当预算的唯一依据：拆分前同一段 qinglong-push 在 **1.7–150.9min** 间摆动（增量复用
     #   几乎全命中时同日 run 40504645205 只跑 1.7min）⇒ 预算按**最坏一次**定，单点实测只能证「不会误杀」，
@@ -372,7 +374,8 @@ jobs:
             mutate: "qinglong/xbk_push.js:317-658"
             config: "stryker.config.js"
           # 392 行 / 650 变异体：单段 C=8 下 ≈270min（实测 327min，撞 step 300min）。按顶层函数边界拆 2 段
-          # （1-225 / 226-392，instrumenter 复算 432 / 218 = 650，无遗漏），单段最坏 ≈180min。
+          # （1-225 / 226-392，instrumenter 复算 432 / 218 = 650，无遗漏），单段最坏 ≈217 / 110min
+          # （按 C=8 下 ≈241s/变异体估；part1 217min 仍低于 step 300min 上限）。
           # 两段同属 command 档（根因同 ②：子进程执行 + 文本断言不产生覆盖，perTest 归因不到）。
           - name: check-deps-part1
             src: "scripts/check-deps.js"
@@ -437,8 +440,8 @@ jobs:
           # ≈100-200min（700 行 × 1.12 体/行 × 13.3s 估 ≈174min，仍低于 300min；v3.374 合 SSE + 信任设备后按 700 行硬上限新开 part12）。
           # 行段连续不重叠全覆盖（check-mutation-ranges 校验）；段名与 mutation-report EXPECTED_SEGMENTS 双向对账。
           # `timeout_ms: 60000`（仅这 13 段）：单次变异体运行的等待上限从配置文件的 300000ms 降到 60000ms。
-          #   60s 的依据：test_console.js 全量 ≈77s（422 用例，本机 2026-12 实测；v3.532 时 49.8s、再早 21s，
-          #   两次增长见下方证据）⇒ 上限 ≈1.5×77+60 = 176s（原 300000ms 时 ≈416s），而 313 个 Timeout
+          #   60s 的依据：test_console.js 全量 84–86s（422 用例，本机 2026-12 实测范围；v3.532 时 49.8s、再早 21s，
+          #   两次增长见下方证据）⇒ 上限 ≈1.5×86+60 = 189s（原 300000ms 时 ≈429s），而 313 个 Timeout
           #   累计 235min 正是「挂死等满 300s 偏移」造成的。它只经 CLI `--timeoutMS` 生效（见「变异测试」
           #   step 的注释：不进缓存身份、不改判据），其余段不设此字段 ⇒ 表达式回落 300000。
           #   ⚠️ v3.532 实测：本机 test_console.js 全量 39.3 → 49.8 s（资产去注释 + br(q11) 预压让每个
@@ -540,12 +543,17 @@ jobs:
         # fail-closed（C11-002）：旧写法 `echo "hash=$(node …)" >> $GITHUB_OUTPUT` 会**吞掉脚本失败**——
         # 命令替换失败后 echo 仍成功、step 仍 0 ⇒ 空 hash 写进 output ⇒ 所有依赖状态共用同一个
         # `-deps--` 缓存身份（一次依赖变更，全部段静默复用旧 inc）。故：先赋值（set -e 下命令替换失败
-        # 即退出），再断言非空且是 64 位小写十六进制，最后才写出。
+        # 即退出），再断言**恰好** 64 位小写十六进制，最后才写出。
+        # 为什么不能 `printf '%s' "$hash" | grep -Eq '^[0-9a-f]{64}$'`：grep 是**逐行**匹配，脚本若
+        # 输出 `\n<hex>` 或 `warning\n<hex>` 仍有一行命中 ⇒ exit 0、output 变成 `hash=`+空/脏值。
+        # 这里用 `${#hash}`（含换行/空格/多行字符）+ 全串锚定的 `[[ =~ ]]`：任何多余字符（换行、
+        # 前后空白、两行注入）都让长度不再是 64 或整串不匹配 ⇒ 非零退出，且不写 GITHUB_OUTPUT。
+        # 错误行不回显原始 hash：脏输出可能含换行/控制字符，回显会把注入内容原样写进 job 日志。
         run: |
           set -euo pipefail
           hash="$(node scripts/dependency-fingerprint.js)"
-          if ! printf '%s' "$hash" | grep -Eq '^[0-9a-f]{64}$'; then
-            echo "::error::dependency-fingerprint 未产出 64 位十六进制指纹（实得 '$hash'）；拒绝写出空/非法缓存身份" >&2
+          if [ "${#hash}" -ne 64 ] || [[ ! "$hash" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::dependency-fingerprint 未产出合法的 64 位小写十六进制指纹（长度 ${#hash}，拒绝换行/空白/多行注入）；拒绝写出空/非法缓存身份" >&2
             exit 1
           fi
           echo "hash=$hash" >> "$GITHUB_OUTPUT"
@@ -736,8 +744,8 @@ jobs:
       # 下方 if: always() 的「守卫 / 剥离 / 上传 / 清理」仍有窗口。300 高于**现矩阵**各段的最大估算耗时
       # （拆分前 command 档单段 qinglong-push 的「变异测试」单步 **150.9min**，run 40515518642，2026-10-27；
       # 该段现已按行段拆为 part1/part2（467 / 342 个变异体，按 215s/变异体、C=8 估 ≈209 / 153min）；原
-      # check-deps 102.9min 现拆 2 段（拆后单段 max ≈180min 估）、v3-entry 82.6min、storage 78.1min）
-      # ⇒ 对最坏估算 ≈209min 仍有 1.4x 余量，正常段落不会被误杀；
+      # check-deps 拆 2 段（432 / 218 个变异体，C=8 估 ≈217 / 110min）、v3-entry 82.6min、storage 78.1min）
+      # ⇒ 对最坏估算 ≈217min 仍有 1.4x 余量，正常段落不会被误杀；
       # 该段耗时随增量复用命中率在 **1.7–150.9min** 间摆动（同日 run 40504645205 仅 1.7min），故 300 按
       # 最坏一次留余量、不随单点实测定。旧注释引用的 90.1min（19 段口径 run 35827096127）与 215.2min
       # （C=2 口径）都不代表现矩阵，已不再作依据。
@@ -758,7 +766,7 @@ jobs:
         # 变异 300 + 诊断 2 + 基线 4 + 守卫 3 + 复用 2 + 摘要 3 + 剥离 2 + 上传 5 + 清报告 1 = 348 < 360。
         # 为什么把 checkout/setup-node 也计账（C11-003）：两者此前**无 timeout-minutes**，实际是
         # 「不计入总和」的隐形步骤 ⇒ 353 ≤ 360 的不变式有缺口；补上 5+5 后把变异步降到 300，总和 348。
-        # 300 仍高于最慢段的估算（qinglong-push-part1 ≈209min @C=8、check-deps-part1 ≈180min、
+        # 300 仍高于最慢段的估算（qinglong-push-part1 ≈209min @C=8、check-deps-part1 ≈217min、
         # filter-store-part1 ≈191min；详见下方 comment）⇒ 余量 ≥1.4x，正常段不会被误杀。
         timeout-minutes: 300
         run: npx stryker run ${{ matrix.config }} --mutate "${{ matrix.mutate }}" --incremental --incrementalFile reports/inc-${{ matrix.name }}.json --concurrency ${{ matrix.concurrency || 8 }} --fileLogLevel info --dryRunTimeoutMinutes 15 --timeoutMS ${{ matrix.timeout_ms || 300000 }}
@@ -786,16 +794,23 @@ jobs:
           # 诊断（2026-11-15）：tap-shim 在该目录逐文件落 stdout/stderr，失败时由诊断步摘 ❌ 行。
           # 不注入 ⇒ shim 不落文件、行为与旧版逐字节相同。
           XBK_TAP_LOG_DIR: ${{ runner.temp }}/tap-logs
-          # 每文件看门狗：tap-shim 对每个 TAP 测试文件子进程设 240s 上限；同步死循环（内存炸弹变异体）
+          # 每文件看门狗：tap-shim 对每个 TAP 测试文件子进程设上限（按段注入）；同步死循环（内存炸弹变异体）
           # 也会被 Worker 线程按时写 `not ok` 并 SIGKILL ⇒ tap-runner 记该文件失败，不再干等 timeoutMS。
-          # 为什么是 240s（C11-004）：旧值 90s 对 test_console.js 全量 422 用例的本机单跑耗时 ≈77s 只有
-          # 1.17× 余量（240/77 ≈ 3.1×），插桩 + C=8 并发下正常耗时会超过它 ⇒ 正常套件也会被误杀；而 dry run
-          # **逐文件串行**跑完全部 testFiles（tap-runner.run() 的 for-await，无并发），一旦某文件被看门狗杀掉，
-          # 33 个 TAP 段的 dry run 会一起红。240s ≈ 3.1× 本机全量实测，对串行 dry run 与 C=8 变异跑都留出余量；
-          # 240s 低于缺省 --timeoutMS 300s，但高于 console 段（timeoutMS=60000）的单变异体有效上限
-          # ≈1.5×77+60≈176s ⇒ 变异跑里的正常超时仍由 stryker 结算，看门狗只兜「进程不再响应」。
+          # 为什么上调并按段区分（C11-004 + must_fix 重算）：CI dry run 日志实测「Ran 48 tests … net 218.7s」
+          # 是**串行 48 个文件的总耗时**（单文件必然 <218.7s，但 218.7s 不是单文件上界）；test_console.js
+          # 422 用例本机实测 84–86s。旧值 90s 对 84–86s 只有 ~1.05× 余量 ⇒ 正常套件会被误杀（dry run 一旦
+          # 杀一个文件，33 个 TAP 段的 dry run 会一起红）；240s 只比串行总耗时高 1.1×、比单文件实测 ~2.8×，
+          # C=8 下多个文件并发争抢时余量偏薄 ⇒ 本版按段取：
+          #   * console-part*（timeoutMS=60000，有效上限 ≈1.5×86+60≈189s）：看门狗 300s ⇒ 高于 Stryker 的
+          #     有效上限（超时先由 stryker 结算为 Timeout），也是单文件实测的 ~3.5×。
+          #   * 其余 TAP 段（timeoutMS=300000，有效上限 >300s、通常 ≈450s+）：看门狗 600s ⇒ **必须大于**
+          #     Stryker 的有效上限；否则看门狗先触发会把 hang 记成 Killed 而非 Timeout，`timeout-stats.json`
+          #     的真挂死统计就丢了。（旧注释「240s < --timeoutMS 300s ⇒ 超时仍由 stryker 结算」是错的比较：
+          #     单变异体有效上限 = netTimeMs×1.5 + timeoutMS + overhead，不是 300s。）
+          # 残余风险：C=8 争抢若把 netTimeMs 抬到有效上限 >600s，看门狗仍会先触发；此时守卫的
+          # timeout-stats 会把 statusReason 命中 `TAP file timeout after` 的 Killed 计入「真挂死」兜底。
           # command 档段不加载 tap-shim，该变量对其无影响；本地未设时 shim 不启用看门狗。
-          XBK_TAP_FILE_TIMEOUT_MS: '240000'
+          XBK_TAP_FILE_TIMEOUT_MS: ${{ matrix.timeout_ms && '300000' || '600000' }}
           # 降低单进程堆上限：console 段的内存炸弹变异体会让 worker 堆膨胀到 runner OOM
           # （run 51596523389 的 app/console-part3/console-part5 因此 lost communication）。
           # 为什么 2048 而不是 3072（C11-005）：3072MB × C=4（重段）已逼近 16GB runner，C=8 时更甚；
@@ -809,8 +824,8 @@ jobs:
       #   ⇒ CLI 覆盖配置文件；而「恢复增量缓存」的 key 只 hash 配置文件（stryker.config.js /
       #   stryker.tap.config.js / scripts/tap-shim.js）⇒ 走 CLI**不进缓存身份**、不需要一次性全量重跑。
       #   目前只有 console-part1..13 设了 `timeout_ms: 60000`：单个变异体的等待上限 =
-      #   netTimeMs × timeoutFactor + timeoutMS + overhead ⇒ 实测 test_console.js 全量 ≈77s（422 用例，本机 2026-12），
-      #   60s 给出的上限 ≈ 1.5×77 + 60 = 176s（原 300000ms 时 ≈416s，313 个超时累计吃掉了 235min）。
+      #   netTimeMs × timeoutFactor + timeoutMS + overhead ⇒ 实测 test_console.js 全量 84–86s（422 用例，本机 2026-12），
+      #   60s 给出的上限 ≈ 1.5×86 + 60 ≈ 189s（原 300000ms 时 ≈429s，313 个超时累计吃掉了 235min）。
       #   判据不变：Timeout 仍计入 detected（日报口径 (killed+timeout)/total 一字不改），
       #   故「上限调低 ⇒ 慢而通过的变异体可能被记成 Timeout ⇒ 分数虚高」这条风险由日报的
       #   `真挂死` / `上限触发` 两列 + `超时上限` 列盯住（取证见守卫 step 的 timeout-stats.json）。

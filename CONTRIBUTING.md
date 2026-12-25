@@ -60,7 +60,7 @@ npm 不会自动注册仓库钩子，克隆后**必须显式装一次**；装完
 
 ## 改动必须同步的地方
 
-- 改动带行段的文件（`xbk_function_v3.js`、`xbk_sendNotify_slim.js`、`qinglong/xbk_push.js`）：同步重拆 `.github/workflows/mutation.yml` 行段并跑 `node scripts/check-mutation-ranges.js`。
+- 改动带行段的文件（`xbk_function_v3.js`、`xbk_sendNotify_slim.js`、`qinglong/xbk_push.js`、`xbk_filter_store.js`、`scripts/check-deps.js`）：同步重拆 `.github/workflows/mutation.yml` 行段并跑 `node scripts/check-mutation-ranges.js`。
 - 增删 `test_*.js` 或改 `test.yml` 显式步骤：同步 `test_suites.js` 与 `SKIP_SUITES`（由 `test_suite_registry.js`、`test_ci_skip_suites.js` 对账）。
 - 高风险改动（判重、缓存、推送、配置、网络、正则、文件存储）：补针对性回归测试，并在 PR 说明影响与回滚方式。
 - 行为、配置或契约变化：同步 `README.md`、`SYSTEM_CONTRACT.md`、`CHANGELOG.md`。**注意现状**——只有 `CHANGELOG.md` 被间接覆盖（`check-version.js` 只校验其最新版本标题与另外三方一致，**不校验内容是否描述了本次改动**）；`README.md` / `SYSTEM_CONTRACT.md` 的同步没有任何门禁，靠约定与评审兜。所以 PR 说明必须点明「动了哪些文档 / 为什么不需要动」，评审逐条核对。

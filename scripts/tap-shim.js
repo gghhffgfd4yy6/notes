@@ -288,10 +288,18 @@ process.on('exit', (code) => {
 //    determineHitLimitReached（要求 hitCount > hitLimit），该变异体按「测试失败」结算。
 //    ⚠️ 只杀直接 pid，**不杀后代**：tap-runner 用默认 spawn 选项（无 detached），子进程与 runner 同进程组，
 //    不能 kill(-pgid)（会连 runner 一起杀）；后代进程若存在会活到各自的收尾/超时。已登记为残余风险。
+//    ⚠️ **退出边界 race（must_fix）**：看门狗到点是「主线程已跑完/正在退出」时，强杀或覆盖 coverage JSON
+//    会把一次正常退出变成空 mutantCoverage（dry run 静默 NoCoverage）或 SIGKILL 假 RuntimeError。两道闸：
+//      ① 主线程 'exit' 事件一开始（prependListener，先于 hook 的 finalCleanup 注册）就把共享
+//         SharedArrayBuffer 标志置 1；worker 到点先 Atomics.load，已置位即 return（不写、不强杀）；
+//      ② worker 写前先读 stryker-output-<pid>.json，能 JSON.parse 成对象（hook 已落盘）也直接 return。
+//    两层合起来覆盖「已写完 coverage JSON 正在退出」与「exit 事件已开始、hook 还没写完」两个窗口。
 //    ⚠️ **dry run 也走这条路径**（tap-runner.run() 逐文件串行 spawn 全部 testFiles，没有并发）：阈值因此
-//    必须覆盖「正常套件在插桩后的耗时」——test_console.js 422 用例本机单跑 ≈77s，旧值 90s 只有 1.17×
-//    余量，插桩 + 并发负载下正常文件会被误杀，而一旦某文件在 dry run 被杀，33 个 TAP 段的 dry run 会一起红
-//    （所以 CI 取 240s ≈3.1×，见 mutation.yml 的 XBK_TAP_FILE_TIMEOUT_MS 注释）。
+//    必须覆盖「正常套件在插桩后的耗时」。CI dry run 日志实测「Ran 48 tests … net 218.7s」是**串行 48 个
+//    文件的总耗时**（单文件必然 <218.7s，但 218.7s 不是单文件上界）。单文件本机实测 84–86s（test_console.js
+//    422 用例）；240s 只比串行总耗时高 1.1×、比单文件实测高 ~2.8×，C=8 变异跑下多个文件并发争抢时
+//    余量偏薄 ⇒ 本版按段取 300s（console 段）/ 600s（其余 TAP 段），数值由 mutation.yml 的
+//    `XBK_TAP_FILE_TIMEOUT_MS` 表达式按段注入（见 mutation.yml 的看门狗注释）。
 function watchdogCoveragePayload () {
   // 仅在被 tap-runner spawn 时才补写（这两个 env 由 tap-test-runner.runFile 注入）：
   // 本地直接 `node -r tap-shim.js x.js` 超时不该在 cwd 留下 stryker-output-<pid>.json 脏文件。
@@ -321,17 +329,32 @@ function startFileWatchdog (ms) {
     `not ok 1 - ${testFileName || 'unknown'} # TAP file timeout after ${ms}ms`,
     '1..1'
   ].join('\n') + '\n'
+  // 退出边界闸①：exit 事件一开始就置位（prependListener 抢在 hook 的 finalCleanup 之前）；
+  // worker 到点时若已置位 = 主线程已在退出流程中，直接 return（不覆盖 coverage JSON、不强杀）。
+  const exitFlag = new SharedArrayBuffer(4)
+  const exitView = new Int32Array(exitFlag)
+  process.prependListener('exit', () => { Atomics.store(exitView, 0, 1) })
   let worker
   try {
     worker = new Worker(
       "'use strict'\n" +
       "const { workerData } = require('node:worker_threads')\n" +
       'setTimeout(() => {\n' +
+      '  const fs = require(\'node:fs\')\n' +
+      // 闸①：主线程已在 exit 流程（见 startFileWatchdog 的 prependListener）
+      '  if (workerData.exitFlag && Atomics.load(new Int32Array(workerData.exitFlag), 0) !== 0) return\n' +
+      // 闸②：hook 已落盘（能 parse 成对象）⇒ 不写、不强杀；否则可能覆盖成空（dry run 静默 NoCoverage）
+      '  if (workerData.output) {\n' +
+      '    try {\n' +
+      '      const parsed = JSON.parse(fs.readFileSync(workerData.output.file, \'utf8\'))\n' +
+      '      if (parsed && typeof parsed === \'object\' && !Array.isArray(parsed)) return\n' +
+      '    } catch {}\n' +
+      '  }\n' +
       // 先把 hook 本应落盘的 coverage JSON 写出来（SIGKILL 不触发 exit 钩子 ⇒ 否则 runFile 读它时 ENOENT）
       '  if (workerData.output) {\n' +
-      '    try { require(\'node:fs\').writeFileSync(workerData.output.file, workerData.output.payload) } catch {}\n' +
+      '    try { fs.writeFileSync(workerData.output.file, workerData.output.payload) } catch {}\n' +
       '  }\n' +
-      '  try { require(\'node:fs\').writeSync(1, workerData.lines) } catch {}\n' +
+      '  try { fs.writeSync(1, workerData.lines) } catch {}\n' +
       '  try { process.kill(workerData.pid, \'SIGKILL\') } catch {}\n' +
       '}, workerData.ms)\n',
       // execArgv: [] 必须显式清空：Worker 默认继承 process.execArgv（含 `-r tap-shim.js`），
@@ -343,6 +366,7 @@ function startFileWatchdog (ms) {
           ms,
           pid: process.pid,
           lines,
+          exitFlag,
           output: (() => {
             const payload = watchdogCoveragePayload()
             return payload === null ? null : { file: coverageJsonName, payload }

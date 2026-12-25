@@ -129,7 +129,7 @@ const assertCacheConfigIdentity = (ymlText) => {
     '（stryker.tap.config.js 的 `tap.nodeArgs` 预加载它），只改 shim 而不动配置文件时旧 inc（按旧归因算出的' +
     'killed/survived）会被当成新结果复用 ⇒ shim 必须与两份 stryker 配置在同一段 hashFiles 里')
   assert.match(keyLine, /-deps-\$\{\{\s*steps\.deps-fingerprint\.outputs\.hash\s*\}\}-/,
-    '缓存 key 必须含 `-deps-$' + '{' + '{ hashFiles(\'package-lock.json\') }}-` 依赖指纹段：dependabot 升 ' +
+    '缓存 key 必须含 `-deps-$' + '{' + '{ steps.deps-fingerprint.outputs.hash }}-` 依赖指纹段：dependabot 升 ' +
     'fast-check 4.10.0→4.10.1 后依 package-lock.json 变化必须换掉缓存身份，否则主 key 未命中也会被兜底复原' +
     '（实测 run 35775812104 / issue #167：19/19 段 100% 复用、依赖升级从未重算）')
   const restoreIndent = indentOf(cacheLines[restoreIdx])
@@ -148,7 +148,7 @@ const assertCacheConfigIdentity = (ymlText) => {
     '兜底前缀的配置指纹必须含 `scripts/tap-shim.js`（A6）：主 key 未命中时由兜底恢复 inc，只把 shim 加进 key' +
     '不够——缺了它，shim 变更后兜底仍会把按旧归因算出的 inc 恢复进来复用')
   assert.match(restoreKeys[0], /-deps-\$\{\{\s*steps\.deps-fingerprint\.outputs\.hash\s*\}\}-/,
-    '兜底前缀必须含与 key **同一个** `-deps-$' + '{' + '{ hashFiles(\'package-lock.json\') }}-` 依赖指纹段' +
+    '兜底前缀必须含与 key **同一个** `-deps-$' + '{' + '{ steps.deps-fingerprint.outputs.hash }}-` 依赖指纹段' +
     '（本轮新不变式：兜底前缀 = 缓存身份里除源指纹以外的全部段 ⇒ 兜底只允许跨源文件变化）：旧形态只把 ' +
     'package-lock.json 放进主 key，dependabot 升 fast-check 4.10.0→4.10.1 后主 key miss、兜底把旧 inc 复原，' +
     '而 incremental-differ 只按文件内容 diff、不认识依赖版本 ⇒ 19/19 段 100% 复用（实测 run 35775812104 / issue #167）')
@@ -230,18 +230,23 @@ assertCacheConfigIdentity(mutationYml)
       fs.copyFileSync(path.join(__dirname, 'scripts', 'dependency-fingerprint.js'),
         path.join(replayDir, 'scripts', 'dependency-fingerprint.js'))
       const outFile = path.join(replayDir, 'github-output.txt')
-      const replay = (lockBody) => {
+      const realScript = fs.readFileSync(path.join(replayDir, 'scripts', 'dependency-fingerprint.js'), 'utf8')
+      const replay = (lockBody, scriptBody) => {
         fs.rmSync(path.join(replayDir, 'package-lock.json'), { force: true })
         fs.rmSync(outFile, { force: true })
+        fs.writeFileSync(path.join(replayDir, 'scripts', 'dependency-fingerprint.js'),
+          scriptBody === undefined ? realScript : scriptBody)
         if (lockBody) fs.writeFileSync(path.join(replayDir, 'package-lock.json'), lockBody)
         const r = spawnSync('bash', ['-c', fpStep.run], {
           cwd: replayDir, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: outFile }
         })
         return { code: r.status, outFile, stderr: r.stderr }
       }
-      // 只断言退出码 + 用 bash 校验 output 文件（不把文件内容读进 JS 当源码文本比字面量：
-      // 那会被 check-source-text-asserts 记成新增源码文本断言）。
-      const grepOut = (pattern) => spawnSync('bash', ['-c', `grep -Eq '${pattern}' "$GITHUB_OUTPUT"`], {
+      // 只用 bash 校验 output 文件（不把文件内容读进 JS 当源码文本比字面量：那会被
+      // check-source-text-asserts 记成新增源码文本断言）。行数也必须恰为 1——只看 grep 单行命中
+      // 抓不住多行注入（这正是原 grep 校验被绕过的原因）。
+      const exactOneHashLine = () => spawnSync('bash', ['-c',
+        '[ "$(wc -l < "$GITHUB_OUTPUT")" -eq 1 ] && grep -Eq \'^hash=[0-9a-f]{64}$\' "$GITHUB_OUTPUT"'], {
         cwd: replayDir, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: outFile }
       }).status
       const emptyOut = () => spawnSync('bash', ['-c', '[ ! -s "$GITHUB_OUTPUT" ]'], {
@@ -249,11 +254,30 @@ assertCacheConfigIdentity(mutationYml)
       }).status
       const good = replay(lockText)
       assert.strictEqual(good.code, 0, `合法 lockfile 的重放必须以 0 退出：${good.stderr}`)
-      assert.strictEqual(grepOut('^hash=[0-9a-f]{64}$'), 0, '成功时 GITHUB_OUTPUT 必须恰有一行 64 位 hash')
+      assert.strictEqual(exactOneHashLine(), 0, '成功时 GITHUB_OUTPUT 必须恰有一行 64 位 hash（多行/空白都不得通过）')
       for (const [label, body] of [['缺 lockfile', null], ['坏 JSON', '{not json'], ['退化结构 {}', '{}']]) {
         const bad = replay(body)
         assert.notStrictEqual(bad.code, 0, `${label}：重放必须以非 0 退出（否则空 hash 流进缓存身份）`)
         assert.strictEqual(emptyOut(), 0, `${label}：失败时不得往 GITHUB_OUTPUT 写任何 hash`)
+      }
+      // 回归（must_fix）：脚本输出被污染时，旧 `printf | grep -Eq` 逐行匹配会放行——
+      // `\n<hex>`、`warning\n<hex>`、前后空格、两行注入都能让某一行命中 `^[0-9a-f]{64}$`。
+      // 现在必须整串恰好 64 位十六进制：所有这些形态一律非零退出、不写 GITHUB_OUTPUT，且错误行不回显原值。
+      const hex = 'a'.repeat(64)
+      const polluted = [
+        ['前导换行', '\n' + hex],
+        ['前置警告行', 'warning\n' + hex],
+        ['前后空格', ' ' + hex + ' '],
+        ['多行两个输出', hex + '\nhash=' + hex],
+        ['尾随文本', hex + ' trailing']
+      ]
+      for (const [label, emitted] of polluted) {
+        const script = `process.stdout.write(${JSON.stringify(emitted)})\n`
+        const bad = replay(lockText, script)
+        assert.notStrictEqual(bad.code, 0,
+          `${label}：污染输出必须被整串校验拒绝（旧 grep 逐行匹配会放行）`)
+        assert.strictEqual(emptyOut(), 0, `${label}：失败时不得往 GITHUB_OUTPUT 写任何 hash`)
+        assert.ok(!bad.stderr.includes(hex), `${label}：错误行不得回显原始 hash（脏输出原样回显会放大日志注入）`)
       }
     } finally {
       fs.rmSync(replayDir, { recursive: true, force: true })
@@ -1646,7 +1670,10 @@ try {
   // 不触发 ⇒ 必须由 Worker 线程写 `not ok` 再 SIGKILL。判据：进程被信号杀死、stdout 有可解析的失败
   // TAP 点与 plan（tap-runner 记该文件失败/Killed，而不是空等到 timeoutMS 后 RuntimeError）。
   {
-    const shimTimedOut = runShimProbe('while (true) {}\n', { XBK_TAP_FILE_TIMEOUT_MS: '400' })
+    const timedOutBody = "const fs = require('node:fs')\n" +
+      "fs.writeFileSync('child.pid', String(process.pid))\n" +
+      'while (true) {}\n'
+    const shimTimedOut = runShimProbe(timedOutBody, { XBK_TAP_FILE_TIMEOUT_MS: '400' })
     assert.strictEqual(shimTimedOut.signal, 'SIGKILL',
       `看门狗必须在超时后 SIGKILL 整个进程（signal=${shimTimedOut.signal}，status=${shimTimedOut.status}，` +
       `stderr=${JSON.stringify(shimTimedOut.stderr)}）：否则同步死循环会挂满 timeoutMS`)
@@ -1654,6 +1681,54 @@ try {
     assert.match(shimTimedOut.stdout, /^not ok 1 - test_stub_tap_probe\.js # TAP file timeout after 400ms$/m,
       '超时必须投递 not ok 点（tap-runner 才会把该文件记成失败/Killed，而非空流假绿或 RuntimeError）')
     assert.match(shimTimedOut.stdout, /^1\.\.1$/m, '超时 TAP 流必须带 plan(1..1)')
+    // dry run payload 必须与 hook 的真实 schema 耦合：`mutantCoverage: {}`（否则 tap-runner 读到空/错形
+    // 会判 DryRunStatus.Error ⇒ 整段 RuntimeError）；dry run 不写 hitCount。
+    {
+      const timedPid = fs.readFileSync(path.join(shimProbeDir, 'child.pid'), 'utf8').trim()
+      const coverage = JSON.parse(fs.readFileSync(path.join(shimProbeDir, 'stryker-output-' + timedPid + '.json'), 'utf8'))
+      assert.deepStrictEqual(coverage.mutantCoverage, {},
+        '看门狗补写的 dry run coverage JSON 必须带 `mutantCoverage: {}`（hook schema；空 mutantCoverage 是诚实的）')
+      assert.strictEqual('hitCount' in coverage, false, 'dry run 且未设 STRIKER_HIT_LIMIT 时不得凭空写 hitCount')
+      fs.rmSync(path.join(shimProbeDir, 'stryker-output-' + timedPid + '.json'), { force: true })
+    }
+    // hitLimit 形态：设了 STRYKER_HIT_LIMIT 时必须写 `hitCount: 0`（不触发 determineHitLimitReached，
+    // 该变异体按「测试失败」结算）且 hitLimit 数值与 env 一致。
+    {
+      const hitLimitProbe = runShimProbe(timedOutBody, { XBK_TAP_FILE_TIMEOUT_MS: '400', STRYKER_HIT_LIMIT: '3' })
+      assert.strictEqual(hitLimitProbe.signal, 'SIGKILL', 'hitLimit 探针同样必须被看门狗杀死')
+      const pid = fs.readFileSync(path.join(shimProbeDir, 'child.pid'), 'utf8').trim()
+      const coverage = JSON.parse(fs.readFileSync(path.join(shimProbeDir, 'stryker-output-' + pid + '.json'), 'utf8'))
+      assert.strictEqual(coverage.hitLimit, 3, '看门狗补写必须带 hitLimit（数值来自 STRYKER_HIT_LIMIT）')
+      assert.strictEqual(coverage.hitCount, 0, '看门狗补写必须带 hitCount:0（0 ≤ hitLimit，不得误判为命中上限）')
+      assert.deepStrictEqual(coverage.mutantCoverage, {}, 'hitLimit + dry run 时仍带 mutantCoverage 对象')
+      fs.rmSync(path.join(shimProbeDir, 'stryker-output-' + pid + '.json'), { force: true })
+    }
+    // 看门狗开启 + 正常快文件：worker.unref() 必须不拖住事件循环（不能等满看门狗 ms 才退出）。
+    {
+      const t0 = Date.now()
+      const shimFast = runShimProbe('setTimeout(() => process.exit(0), 50)\n', { XBK_TAP_FILE_TIMEOUT_MS: '60000' })
+      const elapsed = Date.now() - t0
+      assert.strictEqual(shimFast.status, 0, `看门狗开启时正常快文件仍必须 exit 0：${shimFast.stderr}`)
+      assert.ok(elapsed < 10000, `worker.unref() 必须生效：正常文件不得被 60s 看门狗拖住（实测 ${elapsed}ms）`)
+    }
+    // 退出边界 race（must_fix）：hook 已写完 coverage JSON、主线程正在退出时看门狗到点——worker 必须
+    // 看到可解析的 coverage JSON 后直接 return（不覆盖成空 mutantCoverage、不 SIGKILL）。
+    {
+      const raceBody = "const fs = require('node:fs')\n" +
+        "fs.writeFileSync('child.pid', String(process.pid))\n" +
+        "fs.writeFileSync('stryker-output-' + process.pid + '.json', JSON.stringify({ mutantCoverage: { keep: { 'a.js': { '1': 1 } } }, marker: 'hook' }))\n" +
+        'setTimeout(() => process.exit(0), 1200)\n'
+      const race = runShimProbe(raceBody, { XBK_TAP_FILE_TIMEOUT_MS: '400' })
+      assert.strictEqual(race.signal, null,
+        `看门狗到点时已有可解析 coverage JSON ⇒ 不得强杀（signal=${race.signal}）：否则正常退出变成假 RuntimeError`)
+      assert.strictEqual(race.status, 0, `退出边界不得改写退出码：${race.stderr}`)
+      const pid = fs.readFileSync(path.join(shimProbeDir, 'child.pid'), 'utf8').trim()
+      const coverage = JSON.parse(fs.readFileSync(path.join(shimProbeDir, 'stryker-output-' + pid + '.json'), 'utf8'))
+      assert.strictEqual(coverage.marker, 'hook', 'hook 已写的 coverage JSON 不得被看门狗覆盖')
+      assert.deepStrictEqual(coverage.mutantCoverage, { keep: { 'a.js': { 1: 1 } } },
+        '看门狗不得把已有 mutantCoverage 覆盖成 {}（否则 dry run 静默 NoCoverage）')
+      fs.rmSync(path.join(shimProbeDir, 'stryker-output-' + pid + '.json'), { force: true })
+    }
     // 默认关闭：不设 env 时正常退出（对照 1 已证明正常路径；这里再确认 env=0 不会误杀）
     const shimDisabled = runShimProbe('setTimeout(() => process.exit(0), 80)\n', { XBK_TAP_FILE_TIMEOUT_MS: '0' })
     assert.strictEqual(shimDisabled.status, 0, 'XBK_TAP_FILE_TIMEOUT_MS=0 必须关闭看门狗（本地默认）')
@@ -2984,7 +3059,7 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
     //     为什么锁分布而不是「至少有一段」：留下的每一段都有实测根因（见 mutation.yml 的 matrix 注释
     //     ①②③ 与 AGENTS.md）——① storage：TAP 档下「变异体导致被测进程崩溃」被记成 RuntimeError 而非
     //     Killed（`fd = -1` 哨兵被 UnaryOperator 改成 `+1` ⇒ closeSync(1) 关掉 stdout）；② qinglong-push-part1 /
-    //     qinglong-push-part2 / check-deps：变异目标只在子进程里执行、文本断言不产生覆盖 ⇒ perTest 归因不到 ⇒ NoCoverage 且不跑
+    //     qinglong-push-part2 / check-deps-part1 / check-deps-part2：变异目标只在子进程里执行、文本断言不产生覆盖 ⇒ perTest 归因不到 ⇒ NoCoverage 且不跑
     //     任何测试（`qinglong/xbk_push.js` 按行段拆两段，两段同一根因，都保留 command 档）；③ v3-entry：
     //     `test_utils_pure.js:449` 的 `execFileSync(node, ['-e', probe])` 同手法，
     //     A5 逐变异体 replay 量化其 TAP 档丢 **19** 个击杀（旧 command 全量里全是 Killed）。把任一段挪回
@@ -2995,7 +3070,7 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
       '必须**恰有** v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps-part1 / check-deps-part2 这 6 段（按矩阵顺序）用 command 档 ' +
       COMMAND_CONFIG + '：① v3-entry：`test_utils_pure.js` 的 `-e` 子进程 probe 使 perTest 归因不到 ⇒ TAP 档' +
       '静默丢 19 个击杀（A5 replay 量化）；② storage：TAP 档下变异体导致的进程崩溃被记成 RuntimeError 而非' +
-      'Killed；③ qinglong-push-part1 / qinglong-push-part2 / check-deps：变异目标只在子进程里被执行，perTest 覆盖图看不见 ⇒ TAP 档判' +
+      'Killed；③ qinglong-push-part1 / qinglong-push-part2 / check-deps-part1 / check-deps-part2：变异目标只在子进程里被执行，perTest 覆盖图看不见 ⇒ TAP 档判' +
       'NoCoverage 且不运行任何测试，静默丢失检出能力（qinglong 两段由同一文件按行段拆出，根因相同）。见 mutation.yml matrix 注释与 AGENTS.md；其余段必须' +
       '走 TAP 档，否则回到「真全量跑不完 ⇒ 靠复用」的老问题')
     const unknown = [...new Set(entries.map(e => e.config))].filter(c => c !== TAP_CONFIG && c !== COMMAND_CONFIG)
@@ -3009,7 +3084,7 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
   //     见 mutation.yml 该 step 上方注释）。只锁声明不锁消费 ⇒ 把这一行写死成 stryker.tap.config.js 时，
   //     6 段 command 档全部静默走 TAP（正是本 PR 明令禁止的形态：v3-entry 的 `-e` 子进程 probe、storage 的
   //     `fd = -1` 哨兵被改成 `+1` 后 closeSync(1) 关掉 stdout ⇒ 进程崩溃被 tap-runner 记 RuntimeError ⇒
-  //     该段被 fail-closed 守卫判常红；qinglong-push-part1 / qinglong-push-part2 / check-deps 的变异目标只在子进程里执行、perTest 覆盖
+  //     该段被 fail-closed 守卫判常红；qinglong-push-part1 / qinglong-push-part2 / check-deps-part1 / check-deps-part2 的变异目标只在子进程里执行、perTest 覆盖
   //     图看不见 ⇒ NoCoverage 且**不运行任何测试**、静默丢检出），而当时整套门禁（含 3i 的矩阵声明断言）
   //     **全绿**。故在门禁里逐字锁定消费点，并配「写死配置 ⇒ 红」的靶向反例。
   const assertStrykerRunConsumption = (ymlText) => {
@@ -3022,8 +3097,8 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
     assert.match(rest, /^\$\{\{\s*matrix\.config\s*\}\}([ \t]|$)/,
       '变异测试 step 的 run 行必须逐字使用 matrix.config 作为 configFile 位置参数' +
       '（`npx stryker run $' + '{' + '{ matrix.config }} …`）：matrix 的 config: 字段只是**声明**，真正决定' +
-      '跑哪一档的是这一行；把它写死（如 stryker.tap.config.js）会让 v3-entry/storage/qinglong-push-part1/qinglong-push-part2/check-deps 的逐段' +
-      'runner 静默失效——v3-entry/storage 被 fail-closed 守卫判常红、另三段 NoCoverage 且不跑任何测试（静默丢检出）')
+      '跑哪一档的是这一行；把它写死（如 stryker.tap.config.js）会让 v3-entry/storage/qinglong-push-part1/qinglong-push-part2/check-deps-part1/check-deps-part2 的逐段' +
+      'runner 静默失效——v3-entry/storage 被 fail-closed 守卫判常红、另四段 NoCoverage 且不跑任何测试（静默丢检出）')
   }
   assertStrykerRunConsumption(mutationYml)
 
@@ -3227,7 +3302,7 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
     const withTimeout = entries.filter(e => e.timeoutMs !== null)
     assert.deepStrictEqual(withTimeout.map(e => e.name), CONSOLE_SEGS,
       '必须**恰有** console-part1..13（按矩阵顺序）声明 timeout_ms：console 段每个变异体的等待上限从 300s 降到 60s' +
-      '（test_console.js 全量 ≈77s ⇒ 上限 ≈176s）；别的段加了这个字段就等于在没人评估的情况下改它的判据')
+      '（test_console.js 全量 84–86s ⇒ 上限 ≈189s）；别的段加了这个字段就等于在没人评估的情况下改它的判据')
     assert.deepStrictEqual([...new Set(withTimeout.map(e => e.timeoutMs))], ['60000'],
       'console 段的 timeout_ms 必须是 60000（裸整数）；写成 "60" / 0 / 300000 都会让上限与评估依据脱节')
     // (3) 缓存身份不得出现 timeout 维度：key / restore-keys 一行都不许带（否则合并后又要全量一次）。
@@ -3305,16 +3380,21 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
     assert.ok(Number(e.concurrency) < 8, `段 ${e.name} 的 concurrency 必须低于缺省 8（降并发才有意义）`)
   }
   assert.ok(strykerStep.env, 'stryker step 必须有 env')
-  assert.strictEqual(String(strykerStep.env.XBK_TAP_FILE_TIMEOUT_MS), '240000',
-    'stryker step 必须注入 XBK_TAP_FILE_TIMEOUT_MS=240000（TAP 每文件看门狗；旧值 90s 对本机 test_console 全量 ≈77s 只有 1.17× 余量；不设则 shim 默认关闭）')
+  // 看门狗阈值按段注入（must_fix 重算）：console 段 timeoutMS=60000（有效上限 ≈1.5×86+60≈189s）取 300s；
+  // 其余 TAP 段 timeoutMS=300000（有效上限 >300s）取 600s——必须**大于** Stryker 的有效上限，否则看门狗
+  // 先触发会把 hang 记成 Killed 而非 Timeout，timeout-stats 的真挂死统计丢失。
+  assert.strictEqual(String(strykerStep.env.XBK_TAP_FILE_TIMEOUT_MS),
+    '$' + '{{ matrix.timeout_ms && \'300000\' || \'600000\' }}',
+    'stryker step 必须按段注入看门狗：console 段 300s / 其余 TAP 段 600s（旧固定 240s 既低于非 console 段的有效超时、' +
+    '又只比 CI dry run 串行总耗时 218.7s 高 1.1×；不设则 shim 默认关闭）')
   assert.strictEqual(strykerStep.env.NODE_OPTIONS, '--max-old-space-size=2048',
     'stryker step 必须注入 NODE_OPTIONS=--max-old-space-size=2048（3072×4 并发逼近 16GB runner；2048 上限 + 重段并发 4）')
-  // 预检 step 必须与生产同值注入看门狗（否则 dry run 的 hang 只能等脚本传入的 dryRunTimeoutMinutes）
+  // 预检 step 必须与 console 段同口径注入看门狗（否则 dry run 的 hang 只能等脚本传入的 dryRunTimeoutMinutes）
   const preflightStep = Object.values(mutationDoc.jobs).flatMap(j => (j && Array.isArray(j.steps) ? j.steps : []))
     .find(s => s.name === 'dry run 预检（TAP 档全量测试文件）')
   assert.ok(preflightStep && preflightStep.env, '必须有「dry run 预检（TAP 档全量测试文件）」step')
-  assert.strictEqual(String(preflightStep.env.XBK_TAP_FILE_TIMEOUT_MS), '240000',
-    '预检 step 必须注入 XBK_TAP_FILE_TIMEOUT_MS=240000（与矩阵 step 同口径）')
+  assert.strictEqual(String(preflightStep.env.XBK_TAP_FILE_TIMEOUT_MS), '300000',
+    '预检 step 必须注入 XBK_TAP_FILE_TIMEOUT_MS=300000（串行 48 文件实测 net 218.7s，300s 留 1.37× 余量）')
   // 预检脚本的参数必须真正接到 stryker 上，且 --dryRunTimeoutMinutes 严格小于该 step 的 timeout-minutes：
   // 旧写法传 15 而 step 只有 10min ⇒ step 先被 CI 杀掉，stryker 自己的超时诊断永远轮不到。
   // 用 PATH 里的桩 npx 行为级验证（不读脚本源码文本，也不真的起 stryker）；参数校验放在桩内部，
@@ -3392,7 +3472,7 @@ exit 0
     assert.ok(st && Number.isInteger(st['timeout-minutes']) && st['timeout-minutes'] > 0,
       `report job 步骤「${name}」必须有 timeout-minutes`)
   }
-  console.log(`✅ 资源护栏：--concurrency 走矩阵字段（缺省 8，重段 app/console-part3/console-part5 降为 4）、--dryRunTimeoutMinutes 15 在 --timeoutMS 前、看门狗 240s + 堆上限 2048MB、step 超时总和 ${sum} ≤ 360（含 checkout/setup-node）`)
+  console.log(`✅ 资源护栏：--concurrency 走矩阵字段（缺省 8，重段 app/console-part3/console-part5 降为 4）、--dryRunTimeoutMinutes 15 在 --timeoutMS 前、看门狗按段 300s/600s + 堆上限 2048MB、step 超时总和 ${sum} ≤ 360（含 checkout/setup-node）`)
 }
 
 // ── 4. test_app.js 的 `--only` 过滤契约（EXEC-D T10）──────────
