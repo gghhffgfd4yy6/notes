@@ -371,8 +371,9 @@ process.on('exit', (code) => {
 //    `XBK_TAP_FILE_TIMEOUT_MS` 表达式按段注入（见 mutation.yml 的看门狗注释）。
 //    ⚠️ **不声称** 300/600 大于 Stryker 的有效超时：TAP perTest 下 netTimeMs 是覆盖集各测试文件耗时之和
 //    （有效上限 ≈ netTimeMs×1.5+timeoutMS；console ≈254s，utils ≈672s）⇒ 多文件聚合时看门狗可能先于
-//    Stryker 有效超时触发，此时该变异体记 Killed、守卫按 `TAP file timeout after` 归入「真挂死」；
-//    fail-closed 与分数口径不变。阈值按**单文件耗时**（84–86s）设，保留 300/600 是为及时截住内存炸弹。
+//    Stryker 有效超时触发，此时该变异体记 Killed、守卫按 `TAP file timeout after` 归入「真挂死」。
+//    ⚠️ 残余风险：若该文件在 600s 后才完成且本可通过，会被记成 Killed 而非 Timeout（更不是 Survived）⇒ 分数虚高；
+//    不得宣称「口径不变」。阈值按**单文件耗时**（84–86s）设，保留 300/600 是为及时截住内存炸弹。
 function watchdogCoveragePayload () {
   // 仅在被 tap-runner spawn 时才补写（这两个 env 由 tap-test-runner.runFile 注入）：
   // 本地直接 `node -r tap-shim.js x.js` 超时不该在 cwd 留下 stryker-output-<pid>.json 脏文件。

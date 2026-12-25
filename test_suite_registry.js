@@ -291,7 +291,7 @@ assert.deepStrictEqual(staleExemptions, [],
 //   （如 `test_utils_pure.js` 的 `execFileSync(node, ['-e', probe])` 里 require('./xbk_function_v3')）
 //   不带 hook ⇒ perTest 归因不到 ⇒ TAP 档判 NoCoverage 且不跑任何测试（A5 量化丢 19 个击杀）。
 //   桥的做法：shim 在 dry run 里把 `--require <bridge>` 追加进 NODE_OPTIONS（子进程继承）并建私有
-//   临时目录；子进程退出时把自己的 mutantCoverage 写到 `<pid>.json`；父进程退出时按 mutation id
+//   临时目录；子进程退出时把自己的 mutantCoverage 写到 `<pid>-<tid>.json`（主线程 tid=0；worker_threads 与主进程同 pid，只按 pid 会互覆盖）；父进程退出时按 mutation id
 //   累加合并进自己的 stryker-output-<pid>.json，再清理临时目录。
 // 这里用**真实 tap-runner 的 hook.cjs**（与生产被 `-r` 预加载的那个文件同一份）跑沙箱，逐项锁定：
 //   ① 子进程覆盖被合并（父子/孙进程各自 pid 写文件；同 mutant 累加、perTest 按 testId 分桶）；
@@ -332,11 +332,12 @@ if (scenario === 'merge') {
   cp.execFile(process.execPath, [path.join(__dirname, 'c1.js')], done)
   cp.execFile(process.execPath, [path.join(__dirname, 'c2.js')], done)
 } else if (scenario === 'worker') {
-  const { Worker } = require('node:worker_threads')
-  // execArgv: [] —— 主进程的 execArgv 含 -r hook.cjs / -r tap-shim.js，worker 默认继承会在无 argv[1]
-  // 时又被 shim 判「argv 缺失」直接退出；本场景只关心 NODE_OPTIONS 里的 bridge（会应用到 worker）。
-  const w = new Worker(path.join(__dirname, 'worker_child.js'), { execArgv: [] })
-  w.on('error', () => { process.exitCode = 1 })
+  // 必须让**已加载桥**的进程再 new Worker：本进程（测试文件）由 tap-shim 启动，自身并未 require 桥
+  // （桥只经 NODE_OPTIONS 注入它 spawn 的 node 子进程）。若在这里直接 new Worker，主线程与 worker 都
+  // 不写桥文件，根本不会发生同名碰撞 ⇒ 把桥改回只按 pid 命名用例仍会绿（无法证伪）。
+  // 因此 spawn 一个继承 NODE_OPTIONS（含桥）的 worker_host.js，由它主线程 + Worker 各写一份覆盖。
+  const r = cp.spawnSync(process.execPath, [path.join(__dirname, 'worker_host.js')], { encoding: 'utf8' })
+  if (r.status !== 0) process.exitCode = 1
 } else if (scenario === 'nested') {
   const r = cp.spawnSync(process.execPath, ['-r', path.join(__dirname, 'scripts', 'tap-shim.js'), path.join(__dirname, 'nested.js')], { encoding: 'utf8' })
   if (r.status !== 0) process.exitCode = 1
@@ -367,8 +368,20 @@ const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
 c.static.shared = ${shared}
 c.static.${only} = ${shared / 10}
 `
-  // worker_threads 场景：与主线程**同 pid**、threadId=1。桥必须把它写到 <pid>-1.json，
-  // 否则与主线程的 <pid>-0.json 同名互覆盖（旧形态只按 pid）。
+  // worker_threads 场景：桥接子进程的主线程（threadId=0，childMain）与它 new 的 Worker（threadId=1，
+  // worker）**同 pid**。桥必须写成 <pid>-0.json / <pid>-1.json，否则两者同名互覆盖（旧形态只按 pid）。
+  const WORKER_HOST = `'use strict'
+const path = require('node:path')
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = globalThis[ns] = globalThis[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.childMain = 8
+const { Worker } = require('node:worker_threads')
+// execArgv: [] —— 继承的 execArgv 在真实运行里含 -r hook.cjs / -r tap-shim.js（无 argv[1] 会被 shim
+// 判「argv 缺失」）；本场景只关心 NODE_OPTIONS 里的桥（会应用到 worker）。
+const w = new Worker(path.join(__dirname, 'worker_child.js'), { execArgv: [] })
+w.on('error', () => { process.exitCode = 1 })
+`
   const WORKER_CHILD = `'use strict'
 const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
 const g = globalThis[ns] = globalThis[ns] || {}
@@ -416,6 +429,7 @@ c.static.grandNested = 9
       fs.writeFileSync(path.join(dir, 'grand.js'), GRAND)
       fs.writeFileSync(path.join(dir, 'c1.js'), cChild(10, 'one'))
       fs.writeFileSync(path.join(dir, 'c2.js'), cChild(20, 'two'))
+      fs.writeFileSync(path.join(dir, 'worker_host.js'), WORKER_HOST)
       fs.writeFileSync(path.join(dir, 'worker_child.js'), WORKER_CHILD)
       fs.writeFileSync(path.join(dir, 'nested.js'), NESTED)
       fs.writeFileSync(path.join(dir, 'grandNested.js'), GRAND_NESTED)
@@ -472,18 +486,22 @@ c.static.grandNested = 9
   assert.strictEqual(noBridge.static.grand, undefined, '孙进程未加载桥时 grand 覆盖必须缺失')
   assert.strictEqual(noBridge.perTest['t-child'], undefined, '子进程未加载桥时 perTest 也必须缺失')
 
-  // ③ 不同 pid 并发写：两个子进程同时退出各写 <pid>.json，互不覆盖，父进程全部合并
+  // ③ 不同 pid 并发写：两个子进程同时退出各写 <pid>-<tid>.json，互不覆盖，父进程全部合并
   const concurrent = runBridgeScenario('concurrent')
   assert.strictEqual(concurrent.static.shared, 31,
     '并发子进程对同一 mutant 的命中必须全部累加（父 1 + 子 10 + 子 20 = 31）')
   assert.strictEqual(concurrent.static.one, 1, '并发子进程 1 的覆盖必须保留')
   assert.strictEqual(concurrent.static.two, 2, '并发子进程 2 的覆盖必须保留')
 
-  // ④ worker_threads 同 pid：主线程 + worker 两份覆盖都必须合并（文件名 <pid>-<tid>.json，主线程 tid=0）
+  // ④ worker_threads 同 pid：**桥接子进程**主线程 + 其 Worker 两份覆盖都必须被父进程合并
+  //    （文件名 <pid>-<tid>.json，主线程 tid=0）。子进程经 NODE_OPTIONS 加载桥 ⇒ 若桥退回只按 pid 命名，
+  //    两个 exit handler 会写同一个 <pid>.json 互相覆盖，下面任一断言必红。
   const worked = runBridgeScenario('worker')
   assert.strictEqual(worked.static.parent, 1, 'worker 场景下父进程自身覆盖不得丢')
+  assert.strictEqual(worked.static.childMain, 8,
+    '桥接子进程主线程（<pid>-0.json）的 static 覆盖必须被合并：只按 pid 命名会与同 pid 的 Worker 互覆盖')
   assert.strictEqual(worked.static.worker, 6,
-    'worker 线程（与主线程同 pid、threadId=1）的覆盖必须被合并：只按 pid 命名会与主线程互覆盖丢一份')
+    '同一桥接子进程内 worker 线程（<pid>-1.json，threadId=1）的覆盖必须被合并：只按 pid 命名会与主线程互覆盖丢一份')
   assert.strictEqual(worked.static.shared, 1, 'worker 场景下父进程 shared 仍需保留')
 
   // ⑤ 嵌套 shim：已继承目录+bridge 的子进程再加载 shim ⇒ 复用外层目录（不建 D2、不属主清理），
