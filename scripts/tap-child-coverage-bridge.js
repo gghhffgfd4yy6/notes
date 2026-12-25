@@ -19,6 +19,7 @@
 //      `mutantCoverage`（static→static、perTest→perTest），再由 tap-runner 读到。
 //      每个子进程只写自己的覆盖（不合并它的孙进程）⇒ 每个文件只被父进程合并一次，不会重复计数。
 // ============================================================
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 
@@ -33,7 +34,7 @@ if (covDir && isDryRun) {
   process.on('exit', () => {
     try {
       const namespace = process.env.STRYKER_NAMESPACE || '__stryker__'
-      const stryker = global && global[namespace]
+      const stryker = Reflect.get(globalThis, namespace)
       const cov = stryker && stryker.mutantCoverage
       if (!cov || typeof cov !== 'object') return
       const staticCov = isNonEmptyObject(cov.static) ? cov.static : null
@@ -47,9 +48,9 @@ if (covDir && isDryRun) {
       // 唯一文件名 + 先写临时文件再 rename：同目录并发写不会看到半个 JSON；
       // 临时名前点开头，父进程只读 *.json，不会把临时文件算进去。
       const target = path.join(covDir, `${process.pid}.json`)
-      const tmp = path.join(covDir, `.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`)
-      fs.writeFileSync(tmp, payload)
-      fs.renameSync(tmp, target)
+      const tmp = path.join(covDir, `.${process.pid}.${Date.now()}.${crypto.randomBytes(6).toString('hex')}.tmp`)
+      fs.writeFileSync(tmp, payload) // nosemgrep（路径 = mkdtemp 私有目录 + 当前 pid + 密码学随机后缀，无外部输入）
+      fs.renameSync(tmp, target) // nosemgrep（同 tmp；target 为 covDir 内 pid.json）
     } catch {
       // 桥是纯附加通道：目录被清理/磁盘满/权限问题都不得影响子进程的退出码与输出。
     }

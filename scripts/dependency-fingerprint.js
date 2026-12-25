@@ -16,9 +16,10 @@ const path = require('node:path')
 function canonicalize (value) {
   if (Array.isArray(value)) return value.map(canonicalize)
   if (value && typeof value === 'object') {
-    const out = {}
-    for (const key of Object.keys(value).sort()) out[key] = canonicalize(value[key])
-    return out
+    return Object.fromEntries(
+      Object.keys(value).sort((a, b) => a.localeCompare(b, 'en'))
+        .map(key => [key, canonicalize(value[key])])
+    )
   }
   return value
 }
@@ -54,8 +55,9 @@ function fingerprint (lockText) {
 
 if (require.main === module) {
   try {
-    const lockPath = process.argv[2] || path.join(__dirname, '..', 'package-lock.json')
-    const hash = fingerprint(fs.readFileSync(lockPath, 'utf8'))
+    // 只读取仓库根 package-lock.json：不接受 CLI 路径参数（避免把任意路径当依赖身份输入）。
+    const lockPath = path.join(__dirname, '..', 'package-lock.json')
+    const hash = fingerprint(fs.readFileSync(lockPath, 'utf8')) // nosemgrep（lockPath 只由 __dirname + 固定文件名组成，无外部输入）
     process.stdout.write(hash + '\n')
   } catch (err) {
     process.stderr.write(`dependency-fingerprint: ${err.message}\n`)

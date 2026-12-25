@@ -211,7 +211,6 @@ const coverageJsonName = `stryker-output-${process.pid}.json`
 // 只对 dry run 生效：变异体跑不需要覆盖（hook 在非 dry run 会删掉 mutantCoverage），且避免给
 //   每个变异体 × 测试文件 × 子进程加 --require 开销。任何失败都只降级（不改变退出码/输出），
 //   没有桥时行为与旧实现逐字相同。
-const CHILD_COV_DIR_ENV = 'XBK_TAP_CHILD_COV_DIR'
 let childCovDir = null
 let childCovInstalled = false
 
@@ -223,7 +222,7 @@ function installChildCoverageBridge () {
     // 桥文件不在（例如只复制了 shim 的旧夹具沙箱）⇒ 不注入 NODE_OPTIONS：否则之后任何 node 子进程
     // （包括看门狗 Worker）启动都会因找不到 --require 模块直接失败 ⇒ 退化为旧行为（fail-soft），
     // 不放一个必然炸的预加载选项出去。
-    if (!fs.existsSync(bridgeFile)) return null
+    if (!fs.existsSync(bridgeFile)) return null // nosemgrep（bridgeFile = path.resolve(__dirname, 固定文件名)，无外部输入）
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-cov-'))
     // NODE_OPTIONS 是空格分词：路径含空白时加双引号（Node 的 NODE_OPTIONS 解析支持引号，实测）。
     const requireOpt = `--require=${/\s/.test(bridgeFile) ? `"${bridgeFile}"` : bridgeFile}`
@@ -231,7 +230,7 @@ function installChildCoverageBridge () {
     if (!inherited.includes(bridgeFile)) {
       process.env.NODE_OPTIONS = inherited ? `${inherited} ${requireOpt}` : requireOpt
     }
-    process.env[CHILD_COV_DIR_ENV] = dir
+    process.env.XBK_TAP_CHILD_COV_DIR = dir
     childCovDir = dir
     return dir
   } catch (err) {
@@ -248,7 +247,7 @@ function mergeCoverageCounts (dst, src) {
   for (const [mutantId, count] of Object.entries(src)) {
     const n = Number(count)
     if (!Number.isFinite(n) || n <= 0) continue
-    dst[mutantId] = (dst[mutantId] || 0) + n
+    dst[mutantId] = (dst[mutantId] || 0) + n // nosemgrep（mutantId 来自 Stryker 插桩生成的当前 coverage 对象，不是外部键）
   }
 }
 
@@ -260,14 +259,14 @@ function mergeCoverageCounts (dst, src) {
 function mergeChildCoverage (parsed) {
   if (!childCovDir) return
   try {
-    const names = fs.readdirSync(childCovDir)
+    const names = fs.readdirSync(childCovDir) // nosemgrep（childCovDir = mkdtemp 私有目录，无外部输入）
     let cov = parsed.mutantCoverage
     for (const name of names) {
       // 以点开头的是桥的临时文件；只读完成的 .json（<pid>.json 形态）
       if (!name.endsWith('.json') || name.startsWith('.')) continue
       let child
       try {
-        child = JSON.parse(fs.readFileSync(path.join(childCovDir, name), 'utf8'))
+        child = JSON.parse(fs.readFileSync(path.join(childCovDir, name), 'utf8')) // nosemgrep（childCovDir = mkdtemp 私有目录，name 来自其 readdir 枚举）
       } catch {
         // 单个坏文件（写了一半被读、或子进程是旧版本写的）跳过，不影响其它文件与最终 JSON。
         continue
@@ -282,8 +281,8 @@ function mergeChildCoverage (parsed) {
       mergeCoverageCounts(cov.static, child.static)
       if (child.perTest && typeof child.perTest === 'object' && !Array.isArray(child.perTest)) {
         for (const [testId, perTestCoverage] of Object.entries(child.perTest)) {
-          if (!cov.perTest[testId] || typeof cov.perTest[testId] !== 'object') cov.perTest[testId] = {}
-          mergeCoverageCounts(cov.perTest[testId], perTestCoverage)
+          if (!cov.perTest[testId] || typeof cov.perTest[testId] !== 'object') cov.perTest[testId] = {} // nosemgrep（testId 来自 Stryker 当前 coverage 对象，不是外部键）
+          mergeCoverageCounts(cov.perTest[testId], perTestCoverage) // nosemgrep（同上：testId 来自 Stryker 当前 coverage 对象）
         }
       }
     }

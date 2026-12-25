@@ -237,7 +237,7 @@ assertCacheConfigIdentity(mutationYml)
         fs.writeFileSync(path.join(replayDir, 'scripts', 'dependency-fingerprint.js'),
           scriptBody === undefined ? realScript : scriptBody)
         if (lockBody) fs.writeFileSync(path.join(replayDir, 'package-lock.json'), lockBody)
-        const r = spawnSync('bash', ['-c', fpStep.run], {
+        const r = spawnSync('/bin/bash', ['-c', fpStep.run], {
           cwd: replayDir, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: outFile }
         })
         return { code: r.status, outFile, stderr: r.stderr }
@@ -245,11 +245,11 @@ assertCacheConfigIdentity(mutationYml)
       // 只用 bash 校验 output 文件（不把文件内容读进 JS 当源码文本比字面量：那会被
       // check-source-text-asserts 记成新增源码文本断言）。行数也必须恰为 1——只看 grep 单行命中
       // 抓不住多行注入（这正是原 grep 校验被绕过的原因）。
-      const exactOneHashLine = () => spawnSync('bash', ['-c',
+      const exactOneHashLine = () => spawnSync('/bin/bash', ['-c',
         '[ "$(wc -l < "$GITHUB_OUTPUT")" -eq 1 ] && grep -Eq \'^hash=[0-9a-f]{64}$\' "$GITHUB_OUTPUT"'], {
         cwd: replayDir, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: outFile }
       }).status
-      const emptyOut = () => spawnSync('bash', ['-c', '[ ! -s "$GITHUB_OUTPUT" ]'], {
+      const emptyOut = () => spawnSync('/bin/bash', ['-c', '[ ! -s "$GITHUB_OUTPUT" ]'], {
         cwd: replayDir, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: outFile }
       }).status
       const good = replay(lockText)
@@ -1769,7 +1769,7 @@ try {
         `真 tap-runner 探针自身必须以 0 退出（signal=${r.signal}，stderr=${String(r.stderr).slice(-500)}）`)
       let parsed
       assert.doesNotThrow(() => { parsed = JSON.parse(r.stdout) }, `探针必须输出单行 JSON：${r.stdout}`)
-      return parsed
+      return parsed == null ? { ok: false, message: 'no result' } : parsed
     }
     const real = runRealRunner(path.join(shimProbeDir, 'scripts', 'tap-shim.js'))
     assert.strictEqual(real.ok, true,
@@ -3373,7 +3373,7 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
   // 重段并发：只允许这几段带 concurrency，值必须是 1..8 的整数（不做无评估的扩散）
   const entries = parseMatrixInclude(mutationYml, { name: 'name', concurrency: 'concurrency' }, '逐段并发')
   const withConc = entries.filter(e => e.concurrency !== null)
-  assert.deepStrictEqual(withConc.map(e => e.name).sort(),
+  assert.deepStrictEqual(withConc.map(e => e.name).sort((a, b) => a.localeCompare(b, 'en')),
     ['app', 'console-part3', 'console-part5'],
     '只给 app / console-part3 / console-part5 声明 concurrency（内存炸弹重段）；其它段加字段等于未经评估改资源判据')
   for (const e of withConc) {
@@ -3428,13 +3428,13 @@ case "$dry" in ''|*[!0-9]*) echo "bad --dryRunTimeoutMinutes: $dry" >&2; exit 14
 exit 0
 `
       fs.writeFileSync(stub, checker, { mode: 0o700 })
-      const r = spawnSync('bash', [path.join('scripts', 'mutation-preflight.sh')], {
+      const r = spawnSync('/bin/bash', [path.join('scripts', 'mutation-preflight.sh')], {
         encoding: 'utf8',
         timeout: 30000,
         killSignal: 'SIGKILL',
         env: {
           ...process.env,
-          PATH: `${preflightDir}${path.delimiter}${process.env.PATH || ''}`,
+          XBK_NPX_BIN: stub,
           XBK_PREFLIGHT_MUTATE: 'scripts/console.js',
           XBK_EXPECT_MUTATE: 'scripts/console.js',
           XBK_EXPECT_STEP_MIN: String(stepMin)

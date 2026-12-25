@@ -25,4 +25,4 @@ cd "$(dirname "$0")/.."
 # 单独验证某一段的 dry run，不必跑整张矩阵。
 TARGET="${XBK_PREFLIGHT_MUTATE:-xbk_state_schema.js}"
 echo "preflight mutate target: $TARGET"
-exec npx stryker run stryker.tap.config.js --mutate "$TARGET" --dryRunOnly --concurrency 2 --dryRunTimeoutMinutes 8
+exec "${XBK_NPX_BIN:-npx}" stryker run stryker.tap.config.js --mutate "$TARGET" --dryRunOnly --concurrency 2 --dryRunTimeoutMinutes 8
