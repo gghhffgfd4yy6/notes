@@ -1568,6 +1568,7 @@ const shimProbeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-shim-'))
 try {
   fs.mkdirSync(path.join(shimProbeDir, 'scripts'))
   fs.copyFileSync(path.join(__dirname, 'scripts', 'tap-shim.js'), path.join(shimProbeDir, 'scripts', 'tap-shim.js'))
+  fs.copyFileSync(path.join(__dirname, 'scripts', 'tap-shim-cov.js'), path.join(shimProbeDir, 'scripts', 'tap-shim-cov.js'))
   fs.writeFileSync(path.join(shimProbeDir, 'test_suites.js'),
     "module.exports = { SUITES: [{ name: 'TAP 探针', file: 'test_stub_tap_probe.js', desc: '只用于 shim 契约' }] }\n")
   const shimProbeFile = path.join(shimProbeDir, 'test_stub_tap_probe.js')
@@ -1790,6 +1791,7 @@ try {
     })
     assert.ok(fixtureApplied, '反例夹具必须真的改掉了补写 payload 的那一处')
     fs.writeFileSync(path.join(brokenDir, 'tap-shim.js'), brokenSrc)
+    fs.copyFileSync(path.join(shimProbeDir, 'scripts', 'tap-shim-cov.js'), path.join(brokenDir, 'tap-shim-cov.js'))
     const broken = runRealRunner(path.join(brokenDir, 'tap-shim.js'))
     assert.strictEqual(broken.ok, false,
       '反例：不补写 stryker-output-<pid>.json 时 runFile() 必须抛错（证明上面的正向断言由补写文件决定）')

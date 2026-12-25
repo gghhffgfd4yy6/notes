@@ -17,8 +17,8 @@ function canonicalize (value) {
   if (Array.isArray(value)) return value.map(canonicalize)
   if (value && typeof value === 'object') {
     return Object.fromEntries(
-      Object.keys(value).sort((a, b) => a.localeCompare(b, 'en'))
-        .map(key => [key, canonicalize(value[key])])
+      Object.entries(value).sort(([a], [b]) => a.localeCompare(b, 'en'))
+        .map(([key, entry]) => [key, canonicalize(entry)])
     )
   }
   return value

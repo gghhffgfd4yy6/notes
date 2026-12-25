@@ -185,6 +185,7 @@ assert.deepStrictEqual(staleExemptions, [],
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-shim-'))
     fs.mkdirSync(path.join(dir, 'scripts'))
     fs.copyFileSync(path.join(ROOT, 'scripts', 'tap-shim.js'), path.join(dir, 'scripts', 'tap-shim.js'))
+    fs.copyFileSync(path.join(ROOT, 'scripts', 'tap-shim-cov.js'), path.join(dir, 'scripts', 'tap-shim-cov.js'))
     if (withRegistry) fs.writeFileSync(path.join(dir, 'test_suites.js'), SANDBOX_REGISTRY)
     return dir
   }
@@ -365,6 +366,7 @@ c.static.${only} = ${shared / 10}
     try {
       fs.mkdirSync(path.join(dir, 'scripts'))
       fs.copyFileSync(path.join(ROOT, 'scripts', 'tap-shim.js'), path.join(dir, 'scripts', 'tap-shim.js'))
+      fs.copyFileSync(path.join(ROOT, 'scripts', 'tap-shim-cov.js'), path.join(dir, 'scripts', 'tap-shim-cov.js'))
       fs.copyFileSync(BRIDGE, path.join(dir, 'scripts', 'tap-child-coverage-bridge.js'))
       fs.writeFileSync(path.join(dir, 'test_suites.js'), BRIDGE_REGISTRY)
       fs.writeFileSync(path.join(dir, 'test_stub_plain.js'), PARENT)

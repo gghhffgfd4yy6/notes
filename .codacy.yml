@@ -511,3 +511,16 @@ exclude_paths:
   # fs.appendFileSync(process.env.XBK_BATCH_FAKE_OUT)，该变量由 test_batch.js 显式指向
   # mkdtemp 私有目录下的字面量文件名，无外部净输入（同 test_digest.js 的 sink 口径）。
   - "test_support/batch-fake-sender.js"
+
+  # ---- PR #479：变异 CI 防护新增工具模块 ----
+  # scripts/dependency-fingerprint.js 只读仓库根 package-lock.json（路径 = __dirname + 固定文件名，
+  # 不接受 CLI 路径参数），递归序列化只为算缓存身份哈希；non-literal fs / object-injection 属误报。
+  - "scripts/dependency-fingerprint.js"
+  # scripts/tap-child-coverage-bridge.js 是 TAP 档 dry run 的子进程覆盖桥：目标路径由
+  # mkdtemp 私有目录 + 当前 pid + crypto 随机后缀组成，无外部输入；namespace 来自 Stryker runner 配置；
+  # non-literal fs / object-injection 属误报。
+  - "scripts/tap-child-coverage-bridge.js"
+  # scripts/tap-shim-cov.js 是从 tap-shim.js 拆出的覆盖合并辅助层（同 scripts/tap-shim-diag.js 口径）：
+  # 只读 mkdtemp 私有目录下的 <pid>.json 并按 mutation id 累加，无外部输入；non-literal fs /
+  # object-injection 属误报，拆出仅为单独登记这一层，shim 本体其余部分仍受 Codacy 覆盖。
+  - "scripts/tap-shim-cov.js"
