@@ -1287,10 +1287,10 @@ function _renderTimeoutScopeNote (results) {
  *   * 对照组：删掉 inc.json 后用同一 `--mutate "src.js:1-3"` 全量跑 ⇒ 报告恰好 6 个。
  * 该场景在本仓可达（两条机制叠加，**都不要求「源文件完全没变」**）：① `mutation.yml`「恢复增量缓存」
  * step 的 `key:` / `restore-keys:`（该文件是唯一权威，此处不复述）——缓存 key 是
- * `stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js)>-deps-<steps.deps-fingerprint.outputs.hash>-src-<hashFiles(matrix.src)>`
- * （**不含 mutate 范围**；`matrix.src` 的 hash 是源文件指纹），而 `restore-keys` 是带**同一段名 + 同一档位名 +
- * 同一配置指纹 + 同一依赖指纹**、但不含 `src` 指纹的兜底前缀：
- * `stryker-<同一段>-cfg-<同一档位>-<同一配置指纹>-deps-<同一依赖指纹>-`
+ * `stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js)>-deps-<steps.deps-fingerprint.outputs.hash>-rng-<matrix.mutate>-src-<hashFiles(matrix.src)>`
+ * （含 mutate 范围；`matrix.src` 的 hash 是源文件指纹），而 `restore-keys` 是带**同一段名 + 同一档位名 +
+ * 同一配置指纹 + 同一依赖指纹 + 同一 mutate 范围**、但不含 `src` 指纹的兜底前缀：
+ * `stryker-<同一段>-cfg-<同一档位>-<同一配置指纹>-deps-<同一依赖指纹>-rng-<同一 mutate 范围>-`
  * ⇒ 主 key 因源文件指纹变化而未命中时，restore-prefix 不含 `src`，仍会恢复**同段同档配置**的最近一条
  * 同前缀缓存，旧 `reports/inc-<段>.json` 照样回到工作树；
  * ② 本仓要求大文件增长时**重拆 matrix 的 mutate 行段**（AGENTS.md）⇒ 旧 inc 里落在新范围之外的变异体

@@ -3346,7 +3346,7 @@ case "$dry" in ''|*[!0-9]*) echo "bad --dryRunTimeoutMinutes: $dry" >&2; exit 14
 [ "$dry" -lt "$expect_step" ] || { echo "dryRunTimeoutMinutes $dry >= step timeout $expect_step" >&2; exit 16; }
 exit 0
 `
-      fs.writeFileSync(stub, checker, { mode: 0o755 })
+      fs.writeFileSync(stub, checker, { mode: 0o700 })
       const r = spawnSync('bash', [path.join('scripts', 'mutation-preflight.sh')], {
         encoding: 'utf8',
         timeout: 30000,
