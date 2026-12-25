@@ -2026,10 +2026,12 @@ function signalZombieHarness () {
         out.probe = { status: probe.status, stdout: probe.stdout, stderr: probe.stderr }
       }
     } finally {
-      // 无条件清理：helper 停在 SIGSTOP 里，SIGKILL 对已停止进程同样生效（先 CONT 只为让退出路径可读）；
+      // 无条件清理：helper 停在 SIGSTOP 里，SIGKILL 对已停止进程同样生效；
       // 但**不 wait 就会把 helper 自己留成僵尸**，故必须等 exit 事件（＝ waitpid 完成）才能宣称已回收。
-      try { process.kill(helper.pid, 'SIGCONT') } catch (e) { /* 已退出 */ }
+      // 先 SIGKILL 再 SIGCONT：SIGKILL 对已停止进程同样生效；若先 CONT，被恢复的 helper 可能在
+      // SIGKILL 送达前走完 libuv 事件循环并正常 exit(0)，让 exit 断言偶发失败（本机 64/64 实测踩到）。
       try { process.kill(helper.pid, 'SIGKILL') } catch (e) { /* 已退出 */ }
+      try { process.kill(helper.pid, 'SIGCONT') } catch (e) { /* 已退出 */ }
       out.helperExit = await helperExit
       // helper 被回收后孙进程由 init 收养并 wait ⇒ /proc 条目必须消失。仍停在 Z 说明这台机器的 PID 1
       // 不回收孤儿（真问题，不是本用例的噪声），必须暴露出来。
