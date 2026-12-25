@@ -5173,7 +5173,6 @@ checkAsync('F3-1 两进程并发写窗口 100 次：读取侧不产生 .corrupt-
     const exits = new Array(children.length)
     let pending = children.length
     let hardTimer = null
-    let spawnError = null
     const allDone = new Promise((resolve, reject) => {
       const settled = new Array(children.length).fill(false)
       const finish = (i, info) => {
@@ -5187,8 +5186,7 @@ checkAsync('F3-1 两进程并发写窗口 100 次：读取侧不产生 .corrupt-
         c.on('error', (err) => {
           // spawn 失败（如 ENOENT）：同样算这个子进程结束，否则 pending 永不归零，
           // 外层 busy-wait 会空转到 15s deadline 并把真实 spawn 错误吞掉。
-          spawnError = spawnError || `child${i}: ${err && err.message}`
-          finish(i, { code: null, signal: null, error: err && err.message })
+          finish(i, { code: null, signal: null, error: `${i}: ${err && err.message}` })
         })
         c.on('exit', (code, signal) => {
           finish(i, { code, signal })
@@ -5205,7 +5203,8 @@ checkAsync('F3-1 两进程并发写窗口 100 次：读取侧不产生 .corrupt-
     try {
       const spinDeadline = Date.now() + CHILD_DEADLINE_MS
       for (;;) {
-        if (spawnError) throw new Error(`并发写子进程启动失败：${spawnError}`)
+        const spawnFailure = exits.find(e => e && e.error)
+        if (spawnFailure) throw new Error(`并发写子进程启动失败：${spawnFailure.error}`)
         if (pending === 0) break
         if (Date.now() > spinDeadline) throw new Error(`等待并发写子进程退出超时 ${CHILD_DEADLINE_MS}ms`)
         const res = h.App._readSimilarWindow(simPath)
@@ -5214,7 +5213,8 @@ checkAsync('F3-1 两进程并发写窗口 100 次：读取侧不产生 .corrupt-
         await new Promise((resolve) => setTimeout(resolve, 2))
       }
       const codes = await allDone
-      if (spawnError) throw new Error(`并发写子进程启动失败：${spawnError}`)
+      const spawnFailure = codes.find(c => c && c.error)
+      if (spawnFailure) throw new Error(`并发写子进程启动失败：${spawnFailure.error}`)
       assert.deepStrictEqual(codes.map(c => c.code), [0, 0], `两个写进程必须正常结束：${JSON.stringify(codes)}`)
     } finally {
       if (hardTimer) clearTimeout(hardTimer)
