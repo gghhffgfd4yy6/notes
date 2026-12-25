@@ -270,6 +270,47 @@ process.on('exit', (code) => {
   appendTapPointRecord(deliveredPoints, process.exitCode == null ? code : process.exitCode)
 })
 
+// 4) 每个 TAP 测试文件子进程的看门狗（XBK_TAP_FILE_TIMEOUT_MS，未设/≤0 关闭 ⇒ 本地默认行为不变）。
+//    为什么不能用主线程的 setTimeout：变异体可以把被测文件变成同步死循环（如 `i++` → `i--`），
+//    主线程事件循环永远回不来，回调没有机会执行。Worker 线程有自己的事件循环，仍能按时触发；
+//    它直接往继承到的 fd 1 写合法的失败 TAP 点，再 SIGKILL 整个进程：
+//      - tap-runner 解析到 `not ok` ⇒ 该文件记为测试失败（变异体被 Killed），而不是干等 timeoutMS；
+//      - 先写 TAP 再杀，避免「非零退出且无失败测试 ⇒ RuntimeError」的语义损失；
+//      - worker.unref()：正常退出不被看门狗拖住；进程退出时 worker 一并消失。
+function startFileWatchdog (ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  let Worker
+  try {
+    ({ Worker } = require('node:worker_threads'))
+  } catch {
+    return null // 无 worker_threads（极旧 Node）⇒ 保持无看门狗行为，不阻塞测试
+  }
+  const lines = [
+    'TAP version 13',
+    `not ok 1 - ${testFileName || 'unknown'} # TAP file timeout after ${ms}ms`,
+    '1..1'
+  ].join('\n') + '\n'
+  let worker
+  try {
+    worker = new Worker(
+      "'use strict'\n" +
+      "const { workerData } = require('node:worker_threads')\n" +
+      'setTimeout(() => {\n' +
+      '  try { require(\'node:fs\').writeSync(1, workerData.lines) } catch {}\n' +
+      '  try { process.kill(workerData.pid, \'SIGKILL\') } catch {}\n' +
+      '}, workerData.ms)\n',
+      // execArgv: [] 必须显式清空：Worker 默认继承 process.execArgv（含 `-r tap-shim.js`），
+      // 否则 shim 会在 worker 里被再次预加载（argv[1] 为空）并抢先产出一个错误的 TAP 点。
+      { eval: true, execArgv: [], workerData: { ms, pid: process.pid, lines } }
+    )
+    worker.unref()
+    worker.on('error', () => { /* 看门狗自身故障不影响被测文件判定 */ })
+  } catch {
+    return null
+  }
+  return worker
+}
+
 const decision = resolveSkip(testFileName)
 
 if (!testFileName) {
@@ -286,5 +327,9 @@ if (!testFileName) {
   // （C10-007：空 stdout + exit 0 会被 tap-parser 判 ok:true）。
   const delivered = emitPoint(true, `SKIP ${decision.skip}`)
   process.exit(delivered ? 0 : 1)
+} else {
+  // 看门狗只在真正要执行被测文件时启用；skip/fatal 分支已同步退出，不需要它。
+  const fileTimeoutMs = Number(process.env.XBK_TAP_FILE_TIMEOUT_MS || 0)
+  startFileWatchdog(fileTimeoutMs)
 }
 // 正常路径无需注册任何东西：上方模块加载期注册的单一 exit handler 会在被测文件跑完后投点 + 落记录。

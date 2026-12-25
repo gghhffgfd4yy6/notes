@@ -72,7 +72,12 @@ assert.match(renamed.stderr, /期望的分段未出现在矩阵/, '应指出 mut
 assert.match(renamed.stderr, /不认识的段名/, '应指出矩阵多出 report 不认识的段名')
 
 // stryker.config.js 的 mutate 与矩阵文件集漂移（矩阵少一个目标 → config 多一个）
-const configDrift = runChecker(dropLines(yml, ['- name: check-deps', 'src: "scripts/check-deps.js"', 'mutate: "scripts/check-deps.js"']))
+// check-deps 已按行段拆为 part1/part2：删掉两段的 name/src/mutate 行 ⇒ 目标文件彻底不在矩阵里。
+const configDrift = runChecker(dropLines(yml, [
+  '- name: check-deps-part1', '- name: check-deps-part2',
+  'src: "scripts/check-deps.js"',
+  'mutate: "scripts/check-deps.js:1-225"', 'mutate: "scripts/check-deps.js:226-392"'
+]))
 assert.notStrictEqual(configDrift.status, 0, 'stryker.config.js 与矩阵文件集不一致必须失败')
 assert.match(configDrift.stderr, /stryker\.config\.js 的 mutate 含矩阵未覆盖的文件/, '应指出 config 多跑的文件')
 

@@ -69,7 +69,7 @@ const assertCacheStep = (ymlText) => {
   // no-template-curly-in-string 判红。名字取 EXPR_OPEN——它是一段语法，不是开关/句柄（C4-031）。
   const EXPR_OPEN = '${'
   assert.strictEqual(keyLine.trim(),
-    'key: stryker-' + EXPR_OPEN + '{ matrix.name }}-cfg-' + EXPR_OPEN + '{ matrix.config }}-' + EXPR_OPEN + '{ hashFiles(\'stryker.config.js\', \'stryker.tap.config.js\', \'scripts/tap-shim.js\') }}-deps-' + EXPR_OPEN + '{ hashFiles(\'package-lock.json\') }}-rng-' + EXPR_OPEN + '{ matrix.mutate }}-src-' + EXPR_OPEN + '{ hashFiles(matrix.src) }}',
+    'key: stryker-' + EXPR_OPEN + '{ matrix.name }}-cfg-' + EXPR_OPEN + '{ matrix.config }}-' + EXPR_OPEN + '{ hashFiles(\'stryker.config.js\', \'stryker.tap.config.js\', \'scripts/tap-shim.js\') }}-deps-' + EXPR_OPEN + '{ steps.deps-fingerprint.outputs.hash }}-rng-' + EXPR_OPEN + '{ matrix.mutate }}-src-' + EXPR_OPEN + '{ hashFiles(matrix.src) }}',
     '缓存 key 必须逐字等于 stryker-<段>-cfg-<档位 matrix.config>-<配置指纹 = 两份 stryker 配置 + scripts/tap-shim.js>' +
     '-deps-<依赖指纹 = package-lock.json>-src-<源指纹 = matrix.src>（不含 -tests- 或本地 run_mutation.js 指纹）' +
     '：PR #156 的「测试指纹强制全量」已回退——它拦不住真根因（假 Killed 来自共享缓存的并发' +
@@ -87,7 +87,7 @@ const assertCacheStep = (ymlText) => {
     if (cacheLines[i].trim() === '' || indentOf(cacheLines[i]) <= restoreIndent) break
     restoreKeys.push(cacheLines[i].trim().replace(/^-\s*/, ''))
   }
-  assert.deepStrictEqual(restoreKeys, ['stryker-' + '${' + '{ matrix.name }}-cfg-' + '${' + '{ matrix.config }}-' + '${' + "{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js') }}-deps-" + '${' + "{ hashFiles('package-lock.json') }}-rng-" + '${' + '{ matrix.mutate }}-'],
+  assert.deepStrictEqual(restoreKeys, ['stryker-' + '${' + '{ matrix.name }}-cfg-' + '${' + '{ matrix.config }}-' + '${' + "{ hashFiles('stryker.config.js', 'stryker.tap.config.js', 'scripts/tap-shim.js') }}-deps-" + '${' + '{ steps.deps-fingerprint.outputs.hash }}' + '-rng-' + '${' + '{ matrix.mutate }}-'],
     'restore-keys 必须是**带档位名 + 配置指纹 + 依赖指纹**（含 scripts/tap-shim.js 与 package-lock.json）的兜底前缀 `stryker-' + '${' + '{ matrix.name }}-cfg-<matrix.config 档位>-<配置指纹>-deps-<package-lock.json 指纹>-`：' +
     '同档配置内可跨 src 变更兜底复用；跨档（runner / tap.testFiles / coverageAnalysis 变化，或只改某段的 ' +
     'config:）不再互相继承——档位名与配置指纹都在前缀里，任一变化前缀即变；不含测试指纹（PR #156 那版已回退）。' +
@@ -128,7 +128,7 @@ const assertCacheConfigIdentity = (ymlText) => {
     '缓存 key 的配置指纹必须含 `scripts/tap-shim.js`（A6）：TAP 档的**覆盖归因结果**由 tap-shim 决定' +
     '（stryker.tap.config.js 的 `tap.nodeArgs` 预加载它），只改 shim 而不动配置文件时旧 inc（按旧归因算出的' +
     'killed/survived）会被当成新结果复用 ⇒ shim 必须与两份 stryker 配置在同一段 hashFiles 里')
-  assert.match(keyLine, /-deps-\$\{\{\s*hashFiles\('package-lock\.json'\)\s*\}\}-/,
+  assert.match(keyLine, /-deps-\$\{\{\s*steps\.deps-fingerprint\.outputs\.hash\s*\}\}-/,
     '缓存 key 必须含 `-deps-$' + '{' + '{ hashFiles(\'package-lock.json\') }}-` 依赖指纹段：dependabot 升 ' +
     'fast-check 4.10.0→4.10.1 后依 package-lock.json 变化必须换掉缓存身份，否则主 key 未命中也会被兜底复原' +
     '（实测 run 35775812104 / issue #167：19/19 段 100% 复用、依赖升级从未重算）')
@@ -147,7 +147,7 @@ const assertCacheConfigIdentity = (ymlText) => {
   assert.match(restoreKeys[0], /hashFiles\('stryker\.config\.js', 'stryker\.tap\.config\.js', 'scripts\/tap-shim\.js'\)/,
     '兜底前缀的配置指纹必须含 `scripts/tap-shim.js`（A6）：主 key 未命中时由兜底恢复 inc，只把 shim 加进 key' +
     '不够——缺了它，shim 变更后兜底仍会把按旧归因算出的 inc 恢复进来复用')
-  assert.match(restoreKeys[0], /-deps-\$\{\{\s*hashFiles\('package-lock\.json'\)\s*\}\}-/,
+  assert.match(restoreKeys[0], /-deps-\$\{\{\s*steps\.deps-fingerprint\.outputs\.hash\s*\}\}-/,
     '兜底前缀必须含与 key **同一个** `-deps-$' + '{' + '{ hashFiles(\'package-lock.json\') }}-` 依赖指纹段' +
     '（本轮新不变式：兜底前缀 = 缓存身份里除源指纹以外的全部段 ⇒ 兜底只允许跨源文件变化）：旧形态只把 ' +
     'package-lock.json 放进主 key，dependabot 升 fast-check 4.10.0→4.10.1 后主 key miss、兜底把旧 inc 复原，' +
@@ -164,6 +164,48 @@ const assertCacheConfigIdentity = (ymlText) => {
     '仍会复用旧结果（当前为 `thresholds.break = null`，无分数门禁；复用状态另有日报可视化兜住）')
 }
 assertCacheConfigIdentity(mutationYml)
+
+// 依赖指纹（缓存身份 deps 段）：根版本号不参与身份、依赖变化必须换指纹、坏 lockfile 必须失败。
+{
+  const { fingerprint } = require('./scripts/dependency-fingerprint.js')
+  const lockText = fs.readFileSync('package-lock.json', 'utf8')
+  const base = fingerprint(lockText)
+  const bumped = JSON.parse(lockText)
+  bumped.version = '9.9.9'
+  if (bumped.packages && bumped.packages['']) bumped.packages[''].version = '9.9.9'
+  assert.strictEqual(fingerprint(JSON.stringify(bumped)), base,
+    '只改根版本号（顶层 version / packages[""].version）不得换依赖指纹：否则每次发版都会让全部段全量重算')
+  const depChanged = JSON.parse(lockText)
+  const somePkg = Object.keys(depChanged.packages || {}).find(k => k && k !== '')
+  assert.ok(somePkg, 'package-lock.json 必须含依赖条目（夹具前提）')
+  depChanged.packages[somePkg].version = '0.0.1-fixture'
+  assert.notStrictEqual(fingerprint(JSON.stringify(depChanged)), base,
+    '依赖版本变化必须换掉依赖指纹（依赖升级必须让缓存身份失效）')
+  assert.throws(() => fingerprint('{not json'), /JSON|Unexpected/,
+    '非法 lockfile 必须抛错（fail-closed，不得回落空指纹）')
+  // 工作流接线（解析 YAML 后比字段，不读源码文本）：指纹步骤在缓存恢复之前、key 与兜底用同一输出
+  const doc = loadYaml('.github/workflows/mutation.yml')
+  const job = Object.values(doc.jobs).find(j => j && Array.isArray(j.steps) &&
+    j.steps.some(s => typeof s.run === 'string' && s.run.includes('npx stryker run')))
+  assert.ok(job, 'mutation.yml 必须能找到含 stryker run 的 job')
+  const fpIdx = job.steps.findIndex(s => s && s.id === 'deps-fingerprint')
+  const cacheIdx = job.steps.findIndex(s => s && s.name === '恢复增量缓存')
+  assert.ok(fpIdx >= 0 && cacheIdx > fpIdx,
+    '必须有 id: deps-fingerprint 的步骤且排在「恢复增量缓存」之前（否则 steps 输出为空）')
+  const fpStep = job.steps[fpIdx]
+  assert.ok(typeof fpStep.run === 'string' && fpStep.run.includes('scripts/dependency-fingerprint.js'),
+    '依赖指纹步骤必须调用 scripts/dependency-fingerprint.js')
+  const depsExpr = '-deps-$' + '{{ steps.deps-fingerprint.outputs.hash }}-'
+  const cacheWith = job.steps[cacheIdx].with || {}
+  assert.ok(typeof cacheWith.key === 'string' && cacheWith.key.includes(depsExpr),
+    '主 key 的 deps 段必须用 steps.deps-fingerprint.outputs.hash（且不得直接 hash package-lock.json）')
+  assert.ok(cacheWith.key && !cacheWith.key.includes('package-lock.json'),
+    '主 key 不得再直接 hash package-lock.json（根版本号一改就失效）')
+  const restore = String(cacheWith['restore-keys'] || '')
+  assert.ok(restore.includes(depsExpr), '兜底前缀的 deps 段必须与主 key 同源（steps.deps-fingerprint.outputs.hash）')
+  assert.ok(!restore.includes('package-lock.json'), '兜底前缀不得再直接 hash package-lock.json')
+  console.log('✅ 依赖指纹：根版本号不换身份、依赖变化换身份、坏 lockfile fail-closed；工作流主 key 与兜底前缀同源')
+}
 
 console.log('✅ 缓存身份门禁（assertCacheStep / assertCacheConfigIdentity）正向通过：纯字符串断言、不 spawn 子进程')
 
@@ -1455,7 +1497,7 @@ try {
   const readShimRecords = () => (fs.existsSync(shimPointsLog)
     ? fs.readFileSync(shimPointsLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
     : [])
-  const runShimProbe = (body) => {
+  const runShimProbe = (body, extraEnv) => {
     fs.writeFileSync(shimProbeFile, body)
     const env = { ...baseEnv }
     delete env.SKIP_SUITES // 跳过集合会改写 TAP 点（# SKIP），本探针要的是正常路径
@@ -1463,9 +1505,11 @@ try {
     // tap-runner 的 dist/src/setup/env.cjs：hook.cjs 就是按它区分 dry run 与变异体跑的）
     env.STRYKER_DRY_RUN = 'true'
     env.XBK_TAP_POINTS_LOG = shimPointsLog
+    delete env.XBK_TAP_FILE_TIMEOUT_MS // 默认关闭看门狗（本地）；用例自己按需注入
+    Object.assign(env, extraEnv || {})
     fs.rmSync(shimPointsLog, { force: true })
     return spawnSync(process.execPath, ['-r', path.join(shimProbeDir, 'scripts', 'tap-shim.js'), shimProbeFile],
-      { cwd: shimProbeDir, encoding: 'utf8', env })
+      { cwd: shimProbeDir, encoding: 'utf8', env, killSignal: 'SIGKILL', timeout: 30000 })
   }
   // 对照 1：被测文件正常退出 ⇒ TAP 点必须落在 stdout、退出码 0（证明探针夹具本身是有效的）
   const shimOk = runShimProbe('process.exit(0)\n')
@@ -1542,6 +1586,22 @@ try {
       '投递失败时 coverage JSON 的 tapPoints 必须是 0（摘要据此判红）')
     fs.rmSync(closedCoveragePath, { force: true })
     fs.rmSync(path.join(shimProbeDir, 'child.pid'), { force: true })
+  }
+  // 看门狗（XBK_TAP_FILE_TIMEOUT_MS）：同步死循环（比如 `i++` → `i--` 的变异体）主线程 setTimeout 永远
+  // 不触发 ⇒ 必须由 Worker 线程写 `not ok` 再 SIGKILL。判据：进程被信号杀死、stdout 有可解析的失败
+  // TAP 点与 plan（tap-runner 记该文件失败/Killed，而不是空等到 timeoutMS 后 RuntimeError）。
+  {
+    const shimTimedOut = runShimProbe('while (true) {}\n', { XBK_TAP_FILE_TIMEOUT_MS: '400' })
+    assert.strictEqual(shimTimedOut.signal, 'SIGKILL',
+      `看门狗必须在超时后 SIGKILL 整个进程（signal=${shimTimedOut.signal}，status=${shimTimedOut.status}，` +
+      `stderr=${JSON.stringify(shimTimedOut.stderr)}）：否则同步死循环会挂满 timeoutMS`)
+    assert.match(shimTimedOut.stdout, /^TAP version 13$/m, '超时也必须产出合法 TAP 流')
+    assert.match(shimTimedOut.stdout, /^not ok 1 - test_stub_tap_probe\.js # TAP file timeout after 400ms$/m,
+      '超时必须投递 not ok 点（tap-runner 才会把该文件记成失败/Killed，而非空流假绿或 RuntimeError）')
+    assert.match(shimTimedOut.stdout, /^1\.\.1$/m, '超时 TAP 流必须带 plan(1..1)')
+    // 默认关闭：不设 env 时正常退出（对照 1 已证明正常路径；这里再确认 env=0 不会误杀）
+    const shimDisabled = runShimProbe('setTimeout(() => process.exit(0), 80)\n', { XBK_TAP_FILE_TIMEOUT_MS: '0' })
+    assert.strictEqual(shimDisabled.status, 0, 'XBK_TAP_FILE_TIMEOUT_MS=0 必须关闭看门狗（本地默认）')
   }
 } finally {
   fs.rmSync(shimProbeDir, { recursive: true, force: true })
@@ -2175,7 +2235,7 @@ const mutationStepAt = (pred) => mutationJob.steps.findIndex(pred)
   //     每条 assert.throws 都锚在该变体真正触发的那条断言的正则上。
   {
     const cfgSeg = '${' + '{ matrix.config }}-'
-    const depsSeg = '-deps-${' + "{ hashFiles('package-lock.json') }}-"
+    const depsSeg = '-deps-${' + '{ steps.deps-fingerprint.outputs.hash }}' + '-'
     // 变体 C：只去掉 key 里的档位段 ⇒ 「缓存 key 的档位段必须…」必须红
     {
       const keyOnly = mutationYml.replace(/^([ \t]*)key: (stryker-\$\{\{ matrix\.name \}\}-cfg-)\$\{\{ matrix\.config \}\}-/m, '$1key: $2')
@@ -2812,8 +2872,8 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
     //     TAP 会静默丢检出，把别的段落到 command 档则那段重新变成「真全量跑不完 ⇒ 靠复用」的老问题。
     //     两个方向都要红；本断言与 mutation.yml 的 `readMatrixRunnerConfigs()` 消费方（日报档位标注）也一致。
     assert.deepStrictEqual(entries.filter(e => e.config === COMMAND_CONFIG).map(e => e.name),
-      ['v3-entry', 'storage', 'qinglong-push-part1', 'qinglong-push-part2', 'check-deps'],
-      '必须**恰有** v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps 这 5 段（按矩阵顺序）用 command 档 ' +
+      ['v3-entry', 'storage', 'qinglong-push-part1', 'qinglong-push-part2', 'check-deps-part1', 'check-deps-part2'],
+      '必须**恰有** v3-entry / storage / qinglong-push-part1 / qinglong-push-part2 / check-deps-part1 / check-deps-part2 这 6 段（按矩阵顺序）用 command 档 ' +
       COMMAND_CONFIG + '：① v3-entry：`test_utils_pure.js` 的 `-e` 子进程 probe 使 perTest 归因不到 ⇒ TAP 档' +
       '静默丢 19 个击杀（A5 replay 量化）；② storage：TAP 档下变异体导致的进程崩溃被记成 RuntimeError 而非' +
       'Killed；③ qinglong-push-part1 / qinglong-push-part2 / check-deps：变异目标只在子进程里被执行，perTest 覆盖图看不见 ⇒ TAP 档判' +
@@ -2892,7 +2952,7 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
       '另三段会静默丢检出，且分布漂移必须有人看见')
   }
 }
-console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner 契约（testRunner=tap / coverageAnalysis=perTest / tap.testFiles 非空）均已锁（靶向反例已锁）；mutation.yml 矩阵逐段 config 齐备、文件真实存在、恰 v3-entry/storage/qinglong-push-part1/qinglong-push-part2/check-deps 五段 command 档，且消费点逐字用 $' + '{' + '{ matrix.config }}（靶向反例已锁）')
+console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner 契约（testRunner=tap / coverageAnalysis=perTest / tap.testFiles 非空）均已锁（靶向反例已锁）；mutation.yml 矩阵逐段 config 齐备、文件真实存在、恰 v3-entry/storage/qinglong-push-part1/qinglong-push-part2/check-deps-part1/check-deps-part2 六段 command 档，且消费点逐字用 $' + '{' + '{ matrix.config }}（靶向反例已锁）')
 
 // ── 3k TAP 档跳过集合的强制清空（C10-010）────────────────────────────────────────────────────
 // 缺陷形态：stryker.tap.config.js 只在**注释**里宣称「SKIP_SUITES 在变异场景恒为空串……CI 的 step env
@@ -3095,6 +3155,59 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
       '缓存身份里出现 timeout 维度后必须红：那会让所有段在每次改上限时全部失效（一次真全量）')
   }
   console.log(`✅ 逐段 timeoutMS：只经 CLI --timeoutMS 覆盖（非 console 段缺省 300000）、恰 console ${CONSOLE_SEGS.length} 段 60000、缓存身份与两份配置零改动（4 条靶向反例已锁）`)
+}
+
+// ── 3j2 资源护栏：并发/干跑超时/内存/step 预算 ────────────────────────────────────────────────
+// 背景（Mutation run 51596523389 实测）：app / console-part3 / console-part5 被 console.js 的死循环
+// 内存炸弹拖成 lost communication（runner OOM）；TAP 档每个测试文件子进程无看门狗（挂死只等
+// timeoutMS）；dryRunTimeoutMinutes 默认 5min；step 330 + 其它未限时步骤的总预算回到 job 360 的边上。
+// 这里锁住：CLI 并发走矩阵可选字段（缺省 8）、干跑 15min 且排在 --timeoutMS 之前、重段有并发上限、
+// TAP 文件看门狗与 NODE_OPTIONS 注入、关键步骤都有 timeout-minutes 且 mutation job 声明总和 ≤ 360。
+{
+  const strykerStep = mutationJob.steps.find(isStrykerStep)
+  assert.ok(strykerStep && typeof strykerStep.run === 'string', '必须有唯一的活动 stryker run 步骤')
+  const runLine = strykerStep.run
+  const concExpr = '--concurrency $' + '{{ matrix.concurrency || 8 }}'
+  assert.ok(runLine.includes(concExpr),
+    'stryker run 必须用 ' + concExpr + '（重段可逐段降并发，缺省仍为 8）')
+  assert.ok(runLine.indexOf('--dryRunTimeoutMinutes 15') > 0 &&
+    runLine.indexOf('--dryRunTimeoutMinutes 15') < runLine.indexOf('--timeoutMS'),
+  '--dryRunTimeoutMinutes 15 必须存在且排在 --timeoutMS 之前（两者都是 CLI 覆盖，默认 5min 会让重段干跑被杀）')
+  // 重段并发：只允许这几段带 concurrency，值必须是 1..8 的整数（不做无评估的扩散）
+  const entries = parseMatrixInclude(mutationYml, { name: 'name', concurrency: 'concurrency' }, '逐段并发')
+  const withConc = entries.filter(e => e.concurrency !== null)
+  assert.deepStrictEqual(withConc.map(e => e.name).sort(),
+    ['app', 'console-part3', 'console-part5'],
+    '只给 app / console-part3 / console-part5 声明 concurrency（内存炸弹重段）；其它段加字段等于未经评估改资源判据')
+  for (const e of withConc) {
+    assert.ok(/^[1-8]$/.test(e.concurrency), `段 ${e.name} 的 concurrency 必须是 1..8 的整数，实际 ${e.concurrency}`)
+    assert.ok(Number(e.concurrency) < 8, `段 ${e.name} 的 concurrency 必须低于缺省 8（降并发才有意义）`)
+  }
+  assert.ok(strykerStep.env, 'stryker step 必须有 env')
+  assert.strictEqual(String(strykerStep.env.XBK_TAP_FILE_TIMEOUT_MS), '90000',
+    'stryker step 必须注入 XBK_TAP_FILE_TIMEOUT_MS=90000（TAP 每文件看门狗；不设则 shim 默认关闭）')
+  assert.strictEqual(strykerStep.env.NODE_OPTIONS, '--max-old-space-size=3072',
+    'stryker step 必须注入 NODE_OPTIONS=--max-old-space-size=3072（限制单进程堆，避免 worker OOM 拖垮 runner）')
+  // step 级超时预算：mutation job 里所有显式 timeout-minutes 之和 ≤ job 级 360。
+  assert.strictEqual(mutationJob['timeout-minutes'], 360, 'mutation job timeout-minutes 应保持 360')
+  const sum = mutationJob.steps.reduce((acc, s) => acc + (Number.isInteger(s['timeout-minutes']) ? s['timeout-minutes'] : 0), 0)
+  assert.ok(sum <= 360, `mutation job 各 step 的 timeout-minutes 总和必须 ≤ 360（当前 ${sum}）：否则某个挂死步骤能把后续 if: always() 的报告上传窗口吃光`)
+  const guardStepName = '变异报告 fail-closed 守卫（$' + '{{ matrix.name }}）'
+  const critical = ['安装依赖', '下载 re2 原生模块', '验证 re2 原生模块', guardStepName, '上传变异报告']
+  for (const name of critical) {
+    const st = mutationJob.steps.find(s => s.name === name)
+    assert.ok(st, `mutation job 必须保留步骤「${name}」`)
+    assert.ok(Number.isInteger(st['timeout-minutes']) && st['timeout-minutes'] > 0,
+      `关键步骤「${name}」必须有正整数 timeout-minutes（否则挂死只能等 job 360 硬杀，上传窗口被吃光）`)
+  }
+  const reportJob = Object.values(mutationDoc.jobs).find(j => j && Array.isArray(j.steps) && j.steps.some(s => s.name === '下载各段变异报告'))
+  assert.ok(reportJob, 'report job 必须存在「下载各段变异报告」步骤')
+  for (const name of ['下载各段变异报告', '解析本轮运行起点', '汇总并发日报']) {
+    const st = reportJob.steps.find(s => s.name === name)
+    assert.ok(st && Number.isInteger(st['timeout-minutes']) && st['timeout-minutes'] > 0,
+      `report job 步骤「${name}」必须有 timeout-minutes`)
+  }
+  console.log(`✅ 资源护栏：--concurrency 走矩阵字段（缺省 8，重段 app/console-part3/console-part5 降为 4）、--dryRunTimeoutMinutes 15 在 --timeoutMS 前、看门狗 90s + 堆上限 3072MB、step 超时总和 ${sum} ≤ 360`)
 }
 
 // ── 4. test_app.js 的 `--only` 过滤契约（EXEC-D T10）──────────

@@ -1,0 +1,51 @@
+#!/usr/bin/env node
+'use strict'
+// 依赖指纹：缓存身份里的 deps 段，取 package-lock.json 的**依赖内容**哈希，
+// 但**剔除根版本号**（顶层 version 与 packages[""].version）。
+//
+// 为什么不再直接 hashFiles('package-lock.json')：本仓每次发版/功能提交都会 bump package.json 的
+// version（同时 lockfile 顶层的 version / packages[""].version 同步变化），于是「改个版本号」也会
+// 让全部 mutation 段的缓存 key 与兜底前缀一起失效 ⇒ 每轮发版后全量重算。依赖集合/版本/完整性没变时
+// 缓存身份不该变；而任何依赖增删改（versions/integrity/dependencies/devDependencies/engines 等）
+// 仍会改变指纹（fail-closed：读不到/不是合法 JSON 一律非零退出，不回退空指纹）。
+const crypto = require('node:crypto')
+const fs = require('node:fs')
+const path = require('node:path')
+
+// 递归按键名排序的确定性序列化：lockfile 排版/键序变化不影响指纹，只有内容变化才变。
+function canonicalize (value) {
+  if (Array.isArray(value)) return value.map(canonicalize)
+  if (value && typeof value === 'object') {
+    const out = {}
+    for (const key of Object.keys(value).sort()) out[key] = canonicalize(value[key])
+    return out
+  }
+  return value
+}
+
+function fingerprint (lockText) {
+  const lock = JSON.parse(lockText)
+  if (!lock || typeof lock !== 'object' || Array.isArray(lock)) {
+    throw new Error('package-lock.json 顶层不是对象')
+  }
+  // 根版本号不参与缓存身份：只删 version 字段，其余（名称、依赖声明、lockfileVersion）照旧。
+  delete lock.version
+  if (lock.packages && typeof lock.packages === 'object' && lock.packages[''] &&
+      typeof lock.packages[''] === 'object' && !Array.isArray(lock.packages[''])) {
+    delete lock.packages[''].version
+  }
+  return crypto.createHash('sha256').update(JSON.stringify(canonicalize(lock))).digest('hex')
+}
+
+if (require.main === module) {
+  try {
+    const lockPath = process.argv[2] || path.join(__dirname, '..', 'package-lock.json')
+    const hash = fingerprint(fs.readFileSync(lockPath, 'utf8'))
+    process.stdout.write(hash + '\n')
+  } catch (err) {
+    process.stderr.write(`dependency-fingerprint: ${err.message}\n`)
+    process.exit(1)
+  }
+}
+
+module.exports = { fingerprint }
