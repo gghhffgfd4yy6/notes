@@ -377,7 +377,7 @@ process.on('exit', (code) => {
 //    ⚠️ **看门狗还必须盯内存（C11-006，实测坐实）**：死循环变异体若不是空转而是边循环边分配（如
 //    xbk_formatter.js 的 `_plainTextAttr` 在 `nextOpen/nextParen` 表变异后 while 不前进、`out += slice` 无限拼接；
 //    xbk_failure_policy.js 的 `SECRET_KV_PREFIX_RE` 丢 `g` 标志后 exec 不前进；xbk_sendNotify_slim.js 的
-//    `mdImagesToPlain` 在 `bang === -1` 判断被变异后无限追加），V8 堆先撞上限（CI `--max-old-space-size=2048`
+//    `mdImagesToPlain` 在 `bang === -1` 判断被变异后无限追加），V8 堆先撞上限（CI `--max-old-space-size=768`
 //    下约 180–270s、堆 2045MB）由 V8 直接 `FATAL ERROR: ... JavaScript heap out of memory` 终止（SIGABRT，
 //    不跑 exit 钩子）——比 600s 的时间线早得多 ⇒ 没有任何 TAP 点、也没有 stryker-output-<pid>.json，
 //    tap-runner 记成「Tap process exited with code null」⇒ 该段多出 RuntimeError、fail-closed 守卫判红
@@ -386,7 +386,7 @@ process.on('exit', (code) => {
 //    就按同一条「看门狗击杀」路径（写 not ok + 补写 coverage JSON + SIGKILL）结算，TAP 点写
 //    `# TAP file memory limit reached (rss NMB > MMB)`（守卫的 watchdog 正则同时认这条），变异体记为
 //    Killed 而不是让 V8 崩成 RuntimeError。阈值依据（本机实测，heap_size_limit=624MB）：最重的测试文件
-//    test_filter.js 峰值 RSS 308MB、test_console.js 279MB，均远低于阈值 499MB；CI 2048MB 上限下阈值
+//    test_filter.js 峰值 RSS 308MB、test_console.js 279MB，均远低于阈值 499MB；CI 768MB 上限下阈值
 //    1638MB，正常套件 RSS 约 300–500MB。残余风险：RSS 含非堆内存（外部 Buffer 等），若某正常套件合法
 //    占用超过该阈值会被误记成 watchdog Killed（按「该文件失败」结算）；阈值留 20% 余量且实测最重文件
 //    仅约一半，若将来有重内存新套件必须重测此余量。
