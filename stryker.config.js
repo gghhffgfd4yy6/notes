@@ -25,7 +25,10 @@ module.exports = {
     //     test_run_mutation_race.js 会在每个变异体里再执行一整轮嵌套单元测试（120s 超时）与 2.2s 时序断言。
     // 跨平台（PR 评审 #140）：不用 POSIX 内联赋值（Windows cmd 下会把 XBK_MUTATION_CHILD=1 当成可执行名），
     // 改由 scripts/mutation-child.js 在 process.env 上设置同样三个变量后加载 run_unit_tests.js。
-    command: 'node scripts/mutation-child.js'
+    // 显式给 command 子进程钉 768MB 堆：CI 的 Stryker 父进程需要更高堆来序列化大报告
+    // （check-deps 在 768MB 下生成 mutation.json 时 heap OOM，报告截断在 512KB），
+    // 而 NODE_OPTIONS 会被子进程继承；用 CLI 参数覆盖（优先级高于 NODE_OPTIONS）。
+    command: 'node --max-old-space-size=768 scripts/mutation-child.js'
   },
   mutate: [
     'xbk_function_v3.js',

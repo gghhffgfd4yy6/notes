@@ -3548,8 +3548,10 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
     assert.ok(wdNums[1] >= wdNums[0],
       '非 console TAP 段看门狗阈值必须 ≥ console 阈值（其 timeoutMS 300s 更大，阈值不得反向更小）')
   }
-  assert.strictEqual(strykerStep.env.NODE_OPTIONS, '--max-old-space-size=768',
-    'stryker step 必须注入 NODE_OPTIONS=--max-old-space-size=768（1+2C=13 进程 × 768MB ≈ 9.8GB 堆，16GB runner 给非堆/OS 留 6GB；2048 时 C=4 已实测 OOM 杀 runner）')
+  assert.strictEqual(strykerStep.env.NODE_OPTIONS, '$' + "{{ matrix.config == 'stryker.config.js' && '--max-old-space-size=2048' || '--max-old-space-size=768' }}",
+    'stryker step 必须按配置注入堆上限：command 父进程 2048MB（check-deps 报告在 768 下 heap OOM），TAP 768MB（1+2C=13 进程 × 768MB ≈ 9.8GB 堆）')
+  assert.ok(fs.readFileSync(path.join(__dirname, 'stryker.config.js'), 'utf8').includes('node --max-old-space-size=768 scripts/mutation-child.js'),
+    'command 档子进程必须显式钉 768MB（避免继承父进程的 2048MB，memory watchdog/预算失效）')
   // 预检 step 必须与 console 段同口径注入看门狗（否则 dry run 的 hang 只能等脚本传入的 dryRunTimeoutMinutes）
   const preflightStep = Object.values(mutationDoc.jobs).flatMap(j => (j && Array.isArray(j.steps) ? j.steps : []))
     .find(s => s.name === 'dry run 预检（TAP 档全量测试文件）')

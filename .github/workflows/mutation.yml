@@ -867,12 +867,14 @@ jobs:
           # （run 51596523389 的 app/console-part3/console-part5 因此 lost communication；
           #  run 51752097772 在 2048×C=4 下 app / console-part3 / check-deps-part1 仍被 shutdown 信号杀掉）。
           # 预算模型（16GB 标准 runner）：一次 run = 1 个 Stryker + C 个测试运行器 + 至多 C 个测试子进程
-          # = 1+2C 个 Node；每个--max-old-space-size=768 ⇒ 13×768MB ≈ 9.8GB 堆，非堆/OS/runner 留 ≈6GB。
+          # = 1+2C 个 Node；TAP 档 768MB ⇒ 13×768MB ≈ 9.8GB 堆，非堆/OS/runner 留 ≈6GB。
+          # command 档：Stryker 父进程 2048MB（生成大报告需要，768 时 check-deps 报告 heap OOM），
+          # 子进程由 stryker.config.js 的 command 显式 `node --max-old-space-size=768` 钉回 768MB（CLI 覆盖 NODE_OPTIONS）。
           # 旧值 2048×C=4 ⇒ 9×2GB = 18GB 已超 16GB（实测死亡），2048×C=6 更甚；故必须同时把
           # 全局并发压到 6 且堆上限压到 768，不能只改其中一项。
           # 若某段仍 OOM：stryker 记 lost communication ⇒ 该段报告缺失/RuntimeError ⇒ 下一步
           # fail-closed 守卫判红（响亮），不会静默假绿；调大前必须同时重估并发与 runner 内存。
-          NODE_OPTIONS: --max-old-space-size=768
+          NODE_OPTIONS: ${{ matrix.config == 'stryker.config.js' && '--max-old-space-size=2048' || '--max-old-space-size=768' }}
 
       # --timeoutMS（逐段覆盖单次等待上限）：取矩阵的 `timeout_ms`，缺省 300000（= stryker.config.js 的值）。
       #   为什么走 CLI 而不是改配置文件：stryker core 的 config-reader 是 deepMerge(options, cliOptions)
