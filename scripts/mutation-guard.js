@@ -81,9 +81,10 @@ const TIMEOUT_STATS_FILENAME = 'timeout-stats.json'
 // （整段测试输出写进 reason）的报告在内存里翻倍。
 // 保留 statusReason 的前 N 字节供守卫分类（先分类、后剥离）。为什么是 160 而不是 64：
 // Killed 的 statusReason 来自 tap-runner 的 failureMessage（`<fullname>: <name>`），看门狗失败文案是
-// `<file> # TAP file timeout after Nms`；长文件名（如 test_message_store_journal.js）下
-// `<file>: <file> # TAP file timeout after …` 超过 64 字节，64 会在标记出现前截断 ⇒ 看门狗 Killed
-// 被静默丢出「真挂死」统计（must_fix）。160 仍远小于 command 档整段输出（内存边界不变）。
+// `<file> # TAP file timeout after Nms`（或内存线 `# TAP file memory limit reached (rss NMB > MMB)`）；
+// 长文件名（如 test_message_store_journal.js）下 `<file>: <file> # TAP file …` 已超过 64 字节，
+// 64 会在标记出现前截断 ⇒ 看门狗 Killed 被静默丢出「真挂死」统计（must_fix）。160 仍远小于
+// command 档整段输出（内存边界不变）；内存线标记约 40 字符，长文件名下同样在 160 内。
 const STATUS_REASON_KEEP_CHARS = 160
 // other 类的样本条数上限（只做诊断，不改变计数）
 const OTHER_REASON_SAMPLES = 3
@@ -168,11 +169,13 @@ function classifyTimeoutReason (reason) {
   return reason.trimStart().startsWith(HIT_LIMIT_PREFIX) ? 'hitLimit' : 'other'
 }
 
-// per-file 看门狗先触发时，tap-runner 把 `not ok 1 - <file> # TAP file timeout after Nms` 记进
+// per-file 看门狗先触发时，tap-runner 把 `not ok 1 - <file> # TAP file timeout after Nms`（时间线）或
+// `not ok 1 - <file> # TAP file memory limit reached (rss NMB > MMB)`（内存线：死循环变异体边循环边分配、
+// V8 堆将撞上限前由看门狗 RSS 监测先杀，否则 V8 SIGABRT ⇒ tap-runner 记 RuntimeError）记进
 // statusReason、status 是 **Killed**（文件级失败）而不是 Timeout。此时该变异体同样属于「真挂死」
 // （测试文件不再响应、被看门狗强杀），只是没等到 Stryker 的 TimeoutDecorator 结算 ⇒ 单独计数并在
 // 日报「真挂死」列合并，否则这个统计口径会静默少算。
-const TAP_WATCHDOG_REASON = /TAP file timeout after/
+const TAP_WATCHDOG_REASON = /TAP file (?:timeout after|memory limit reached)/
 function isTapWatchdogKilled (m) {
   return Boolean(m) && m.status === 'Killed' && typeof m.statusReason === 'string' &&
     TAP_WATCHDOG_REASON.test(m.statusReason)
@@ -182,7 +185,8 @@ function isTapWatchdogKilled (m) {
  * 统计一份报告里的 Timeout 分类（纯函数，结构非法时退化为 0，**不抛**——它是可观测性，不是门禁）。
  *
  * 字段：segment（段名）/ total（Timeout 总数）/ hang / hitLimit / other / watchdog（Killed 但 statusReason
- * 命中 `TAP file timeout after` 的变异体数——per-file 看门狗先于 Stryker Timeout 触发时的记账口径）
+ * 命中 `TAP file timeout after` 或 `TAP file memory limit reached` 的变异体数——per-file 看门狗先于
+ * Stryker Timeout 触发时的记账口径）
  * / otherReasons（other 的样本）/ mutants（报告里的变异体总数，便于与 counts.total 交叉核对）。报告不带
  * 单次耗时，故**没有**「最长单次」这类字段（不编造）。
  *

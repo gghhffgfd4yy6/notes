@@ -722,7 +722,8 @@ function readTimeoutStats (dir, expectedTimeout) {
     if (!Number.isInteger(obj[k]) || obj[k] < 0) return null
   }
   if (obj.hang + obj.hitLimit + obj.other !== obj.total) return null
-  // watchdog（可选，旧文件没有）：Killed 但 statusReason 命中 `TAP file timeout after` 的变异体数。
+  // watchdog（可选，旧文件没有）：Killed 但 statusReason 命中看门狗标记（`TAP file timeout after` 时间线
+  // 或 `TAP file memory limit reached` 内存线）的变异体数。
   // 它不计入 total（total 必须与报告里的 Timeout 数交叉校验），日报在「真挂死」列把它与 hang 合并。
   const watchdog = obj.watchdog === undefined ? 0 : obj.watchdog
   if (!Number.isInteger(watchdog) || watchdog < 0) return null
@@ -1091,8 +1092,8 @@ function formatCovered (r) {
 
 /**
  * `真挂死` / `上限触发` 单元格（Timeout 按 statusReason 分类，取证来自 timeout-stats.json）。
- * `真挂死` 另外合并 `watchdog`（Killed 但 statusReason 命中 `TAP file timeout after`：看门狗先于
- * Stryker 的 Timeout 结算）；其余两类仍只来自 Timeout。
+ * `真挂死` 另外合并 `watchdog`（Killed 但 statusReason 命中 `TAP file timeout after` / `TAP file memory limit reached`：
+ * 看门狗先于 Stryker 的 Timeout 结算）；其余两类仍只来自 Timeout。
  *
  * 三态，刻意不合并：
  *   * 该段 `超时` = 0 ⇒ `0`（报告本身就证明没有 Timeout，不需要取证文件）；
@@ -1273,7 +1274,7 @@ function _renderTimeoutScopeNote (results) {
   return [
     '',
     '> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）**或** ' +
-    'Killed 且 statusReason 命中 `TAP file timeout after`（per-file 看门狗先触发，tap-runner 记该文件失败）；' +
+    'Killed 且 statusReason 命中 `TAP file timeout after` / `TAP file memory limit reached`（per-file 看门狗先触发，tap-runner 记该文件失败）；' +
     '`上限触发` = Timeout 且 statusReason 以 `Hit limit reached` 开头（tap-runner 的命中上限 `(n/m)`）；' +
     '其余非空 reason 归第三类 `其他超时`（不在两列里，只在 `超时` 格括号内注明）。' +
     '⚠️ 看门狗计入的变异体 status 是 Killed、**不在 `超时` 列** ⇒ `真挂死` 可能大于 `超时`，差额就是看门狗先触发的数。' +

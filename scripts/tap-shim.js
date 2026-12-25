@@ -374,6 +374,35 @@ process.on('exit', (code) => {
 //    Stryker 有效超时触发，此时该变异体记 Killed、守卫按 `TAP file timeout after` 归入「真挂死」。
 //    ⚠️ 残余风险：若该文件在 600s 后才完成且本可通过，会被记成 Killed 而非 Timeout（更不是 Survived）⇒ 分数虚高；
 //    不得宣称「口径不变」。阈值按**单文件耗时**（84–86s）设，保留 300/600 是为及时截住内存炸弹。
+//    ⚠️ **看门狗还必须盯内存（C11-006，实测坐实）**：死循环变异体若不是空转而是边循环边分配（如
+//    xbk_formatter.js 的 `_plainTextAttr` 在 `nextOpen/nextParen` 表变异后 while 不前进、`out += slice` 无限拼接；
+//    xbk_failure_policy.js 的 `SECRET_KV_PREFIX_RE` 丢 `g` 标志后 exec 不前进；xbk_sendNotify_slim.js 的
+//    `mdImagesToPlain` 在 `bang === -1` 判断被变异后无限追加），V8 堆先撞上限（CI `--max-old-space-size=2048`
+//    下约 180–270s、堆 2045MB）由 V8 直接 `FATAL ERROR: ... JavaScript heap out of memory` 终止（SIGABRT，
+//    不跑 exit 钩子）——比 600s 的时间线早得多 ⇒ 没有任何 TAP 点、也没有 stryker-output-<pid>.json，
+//    tap-runner 记成「Tap process exited with code null」⇒ 该段多出 RuntimeError、fail-closed 守卫判红
+//    （run 51752097772 的 formatter 4 个 / failure-policy 1 个 / sendnotify-part2 2 个即此，非 600s 看门狗触发）。
+//    故 worker 每 100ms 用 `process.memoryUsage.rss()` 看进程 RSS：越过 `heap_size_limit − max(64MiB, 20%)`
+//    就按同一条「看门狗击杀」路径（写 not ok + 补写 coverage JSON + SIGKILL）结算，TAP 点写
+//    `# TAP file memory limit reached (rss NMB > MMB)`（守卫的 watchdog 正则同时认这条），变异体记为
+//    Killed 而不是让 V8 崩成 RuntimeError。阈值依据（本机实测，heap_size_limit=624MB）：最重的测试文件
+//    test_filter.js 峰值 RSS 308MB、test_console.js 279MB，均远低于阈值 499MB；CI 2048MB 上限下阈值
+//    1638MB，正常套件 RSS 约 300–500MB。残余风险：RSS 含非堆内存（外部 Buffer 等），若某正常套件合法
+//    占用超过该阈值会被误记成 watchdog Killed（按「该文件失败」结算）；阈值留 20% 余量且实测最重文件
+//    仅约一半，若将来有重内存新套件必须重测此余量。
+function watchdogMemoryThreshold () {
+  try {
+    const v8 = require('node:v8')
+    const heapLimit = v8.getHeapStatistics().heap_size_limit
+    if (!Number.isFinite(heapLimit) || heapLimit <= 0) return null
+    const margin = Math.max(64 * 1024 * 1024, Math.floor(heapLimit * 0.2))
+    const threshold = heapLimit - margin
+    return threshold > 0 ? threshold : null
+  } catch {
+    return null
+  }
+}
+
 function watchdogCoveragePayload () {
   // 仅在被 tap-runner spawn 时才补写（这两个 env 由 tap-test-runner.runFile 注入）：
   // 本地直接 `node -r tap-shim.js x.js` 超时不该在 cwd 留下 stryker-output-<pid>.json 脏文件。
@@ -408,31 +437,53 @@ function startFileWatchdog (ms) {
   const exitFlag = new SharedArrayBuffer(4)
   const exitView = new Int32Array(exitFlag)
   process.prependListener('exit', () => { Atomics.store(exitView, 0, 1) })
+  // V8 堆上限在**主线程**读（worker 自己的 isolate 有独立堆，读不到主线程已用堆）；RSS 是进程级的，
+  // worker 里 `process.memoryUsage.rss()`（实测 Node 22）能看到主线程分配导致的 RSS 增长。
+  const memoryThreshold = watchdogMemoryThreshold()
+  // 看门狗的两条击杀路径共用同一份 TAP 落盘/退出时序（fatal）：时间线到点，或者 RSS 先逼近堆上限。
+  const workerSource = [
+    "'use strict'",
+    "const { workerData } = require('node:worker_threads')",
+    "const fs = require('node:fs')",
+    'let killed = false',
+    'function fatal (lines) {',
+    '  if (killed) return',
+    '  killed = true',
+    // 闸①：主线程已在 exit 流程（见 startFileWatchdog 的 prependListener）
+    '  if (workerData.exitFlag && Atomics.load(new Int32Array(workerData.exitFlag), 0) !== 0) return',
+    // 闸②：hook 已落盘（能 parse 成对象）⇒ 不写、不强杀；否则可能覆盖成空（dry run 静默 NoCoverage）
+    '  if (workerData.output) {',
+    '    try {',
+    "      const parsed = JSON.parse(fs.readFileSync(workerData.output.file, 'utf8'))",
+    "      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return",
+    '    } catch {}',
+    '  }',
+    // 先把 hook 本应落盘的 coverage JSON 写出来（SIGKILL 不触发 exit 钩子 ⇒ 否则 runFile 读它时 ENOENT）
+    '  if (workerData.output) {',
+    '    try { fs.writeFileSync(workerData.output.file, workerData.output.payload) } catch {}',
+    '  }',
+    '  try { fs.writeSync(1, lines) } catch {}',
+    // 看门狗路径不经 exit handler（SIGKILL 前先清掉子进程覆盖私有目录，避免 /tmp 残留）
+    '  if (workerData.cleanupDir) { try { fs.rmSync(workerData.cleanupDir, { recursive: true, force: true }) } catch {} }',
+    "  try { process.kill(workerData.pid, 'SIGKILL') } catch {}",
+    '}',
+    'setTimeout(() => fatal(workerData.lines), workerData.ms)',
+    'if (workerData.memory && workerData.memory.threshold > 0) {',
+    "  const rssOf = typeof process.memoryUsage.rss === 'function' ? process.memoryUsage.rss : () => process.memoryUsage().rss",
+    '  setInterval(() => {',
+    '    let rss = 0',
+    '    try { rss = rssOf() } catch { return }',
+    '    if (!rss || rss <= workerData.memory.threshold) return',
+    '    const rssMB = Math.round(rss / 1048576)',
+    '    const thresholdMB = Math.round(workerData.memory.threshold / 1048576)',
+    '    fatal("TAP version 13\\nnot ok 1 - " + workerData.fileName + " # TAP file memory limit reached (rss " + rssMB + "MB > " + thresholdMB + "MB)\\n1..1\\n")',
+    '  }, workerData.memory.pollMs)',
+    '}'
+  ].join('\n')
   let worker
   try {
     worker = new Worker(
-      "'use strict'\n" +
-      "const { workerData } = require('node:worker_threads')\n" +
-      'setTimeout(() => {\n' +
-      '  const fs = require(\'node:fs\')\n' +
-      // 闸①：主线程已在 exit 流程（见 startFileWatchdog 的 prependListener）
-      '  if (workerData.exitFlag && Atomics.load(new Int32Array(workerData.exitFlag), 0) !== 0) return\n' +
-      // 闸②：hook 已落盘（能 parse 成对象）⇒ 不写、不强杀；否则可能覆盖成空（dry run 静默 NoCoverage）
-      '  if (workerData.output) {\n' +
-      '    try {\n' +
-      '      const parsed = JSON.parse(fs.readFileSync(workerData.output.file, \'utf8\'))\n' +
-      '      if (parsed && typeof parsed === \'object\' && !Array.isArray(parsed)) return\n' +
-      '    } catch {}\n' +
-      '  }\n' +
-      // 先把 hook 本应落盘的 coverage JSON 写出来（SIGKILL 不触发 exit 钩子 ⇒ 否则 runFile 读它时 ENOENT）
-      '  if (workerData.output) {\n' +
-      '    try { fs.writeFileSync(workerData.output.file, workerData.output.payload) } catch {}\n' +
-      '  }\n' +
-      '  try { fs.writeSync(1, workerData.lines) } catch {}\n' +
-      // 看门狗路径不经 exit handler（SIGKILL 前先清掉子进程覆盖私有目录，避免 /tmp 残留）
-      '  if (workerData.cleanupDir) { try { fs.rmSync(workerData.cleanupDir, { recursive: true, force: true }) } catch {} }\n' +
-      '  try { process.kill(workerData.pid, \'SIGKILL\') } catch {}\n' +
-      '}, workerData.ms)\n',
+      workerSource,
       // execArgv: [] 必须显式清空：Worker 默认继承 process.execArgv（含 `-r tap-shim.js`），
       // 否则 shim 会在 worker 里被再次预加载（argv[1] 为空）并抢先产出一个错误的 TAP 点。
       {
@@ -449,8 +500,10 @@ function startFileWatchdog (ms) {
           ms,
           pid: process.pid,
           lines,
+          fileName: testFileName || 'unknown',
           exitFlag,
           cleanupDir: childCovDir,
+          memory: memoryThreshold === null ? null : { threshold: memoryThreshold, pollMs: 100 },
           output: (() => {
             const payload = watchdogCoveragePayload()
             return payload === null ? null : { file: coverageJsonName, payload }

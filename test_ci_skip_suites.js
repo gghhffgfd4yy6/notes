@@ -1759,6 +1759,46 @@ try {
     // 默认关闭：不设 env 时正常退出（对照 1 已证明正常路径；这里再确认 env=0 不会误杀）
     const shimDisabled = runShimProbe('setTimeout(() => process.exit(0), 80)\n', { XBK_TAP_FILE_TIMEOUT_MS: '0' })
     assert.strictEqual(shimDisabled.status, 0, 'XBK_TAP_FILE_TIMEOUT_MS=0 必须关闭看门狗（本地默认）')
+    // 内存线看门狗（C11-006）：死循环变异体若边循环边分配，V8 会在 600s 时间线之前先撞堆上限并
+    // FATAL ERROR/SIGABRT（exit code null、不跑 exit 钩子、无 TAP 点 ⇒ tap-runner 记 RuntimeError；
+    // run 51752097772 的 formatter 4 / failure-policy 1 / sendnotify-part2 2 即此形态，非时间线触发）。
+    // Worker 每 100ms 看进程 RSS，越过 heap_size_limit − max(64MiB, 20%) 就按同一路径写 not ok + SIGKILL。
+    {
+      // 对照：小堆下正常快文件不得被内存线误杀（阈值在 heap_limit 之下而非固定绝对数）
+      const smallHeapFast = runShimProbe('setTimeout(() => process.exit(0), 50)\n',
+        { XBK_TAP_FILE_TIMEOUT_MS: '60000', NODE_OPTIONS: '--max-old-space-size=256' })
+      assert.strictEqual(smallHeapFast.status, 0,
+        `小堆（--max-old-space-size=256）下正常快文件不得被内存线误杀：signal=${smallHeapFast.signal}，stderr=${JSON.stringify(smallHeapFast.stderr)}`)
+      const bombBody = "const fs = require('node:fs')\n" +
+        "fs.writeFileSync('child.pid', String(process.pid))\n" +
+        'const a = []\n' +
+        'setInterval(() => { a.push(new Array(512 * 1024).fill(1)) }, 100)\n'
+      // 时间线设 60s（> spawnSync 的 30s 上限）：内存线不生效时只会是 V8 OOM（code null）或超时失败
+      const t0 = Date.now()
+      const shimBomb = runShimProbe(bombBody, { XBK_TAP_FILE_TIMEOUT_MS: '60000', NODE_OPTIONS: '--max-old-space-size=256' })
+      const elapsed = Date.now() - t0
+      assert.strictEqual(shimBomb.signal, 'SIGKILL',
+        `内存炸弹必须被内存线看门狗 SIGKILL（signal=${shimBomb.signal}，status=${shimBomb.status}，elapsed=${elapsed}ms）：` +
+        'V8 自行撞堆上限是 SIGABRT（code null）⇒ tap-runner 记 RuntimeError')
+      assert.match(shimBomb.stdout, /^TAP version 13$/m, '内存线也必须产出合法 TAP 流')
+      assert.match(shimBomb.stdout,
+        /^not ok 1 - test_stub_tap_probe\.js # TAP file memory limit reached \(rss \d+MB > \d+MB\)$/m,
+        `内存线必须投递带标记的 not ok 点（守卫据它计入 watchdog）：stdout=${JSON.stringify(shimBomb.stdout)}`)
+      assert.doesNotMatch(shimBomb.stdout, /TAP file timeout after/,
+        '内存线不得冒充时间线超时（两条标记可区分）')
+      assert.match(shimBomb.stdout, /^1\.\.1$/m, '内存线 TAP 流必须带 plan(1..1)')
+      assert.ok(elapsed < 25000, `内存线必须在 60s 时间线之前触发（实测 ${elapsed}ms）`)
+      {
+        const bombPid = fs.readFileSync(path.join(shimProbeDir, 'child.pid'), 'utf8').trim()
+        const coveragePath = path.join(shimProbeDir, 'stryker-output-' + bombPid + '.json')
+        assert.ok(fs.existsSync(coveragePath),
+          '内存线强杀同样不触发 hook exit ⇒ 必须补写 stryker-output-<pid>.json（否则 runFile 读它 ENOENT ⇒ RuntimeError）')
+        const coverage = JSON.parse(fs.readFileSync(coveragePath, 'utf8'))
+        assert.deepStrictEqual(coverage, { mutantCoverage: {} },
+          '内存线补写的 dry run coverage JSON 必须与时间线同 schema（空 mutantCoverage 是诚实的）')
+        fs.rmSync(coveragePath, { force: true })
+      }
+    }
   }
   // 看门狗 × 真 tap-runner 的端到端契约（C11-001）：runFile() 在子进程退出后**无条件**
   //   fs.readFile('stryker-output-<pid>.json')（tap-test-runner.js:113-116，随后 fs.rm）；该文件只由
@@ -1787,10 +1827,10 @@ try {
       '}',
       ''
     ].join('\n'))
-    const runRealRunner = (shimPath) => {
-      fs.writeFileSync(shimProbeFile, 'while (true) {}\n')
+    const runRealRunner = (shimPath, body, extraEnv) => {
+      fs.writeFileSync(shimProbeFile, body === undefined ? 'while (true) {}\n' : body)
       const r = spawnSync(process.execPath, [e2eProbe, shimProbeDir, shimPath], {
-        cwd: shimProbeDir, encoding: 'utf8', env: { ...baseEnv, XBK_TAP_FILE_TIMEOUT_MS: '400' }, timeout: 60000
+        cwd: shimProbeDir, encoding: 'utf8', env: { ...baseEnv, XBK_TAP_FILE_TIMEOUT_MS: '400', ...(extraEnv || {}) }, timeout: 60000
       })
       assert.strictEqual(r.status, 0,
         `真 tap-runner 探针自身必须以 0 退出（signal=${r.signal}，stderr=${String(r.stderr).slice(-500)}）`)
@@ -1823,7 +1863,23 @@ try {
       '反例：不补写 stryker-output-<pid>.json 时 runFile() 必须抛错（证明上面的正向断言由补写文件决定）')
     assert.match(broken.message || '', /ENOENT|stryker-output/,
       `反例的失败必须是缺 coverage JSON（ENOENT），实际 ${JSON.stringify(broken.message)}`)
-    console.log('✅ 看门狗 × 真 tap-runner：超时后 runFile() 不抛 ENOENT、结算为 Failed(1)；反例（不补写 coverage JSON）必 ENOENT')
+    // 内存线 × 真 tap-runner（C11-006）：这是 run 51752097772 那 7 个 RuntimeError 的完整复现形态——
+    // 边循环边分配 ⇒ V8 堆先于时间线撞上限、SIGABRT 退出 code null、无 TAP 点 ⇒ runFile() 抛
+    // `Tap process exited with code null`（Stryker 记 RuntimeError、守卫判红）。内存线必须把它结算成
+    // 带 `TAP file memory limit reached` 的 Failed(1)，且 runFile() 不抛错。
+    {
+      const bombBody = 'const a = []\n' +
+        'setInterval(() => { a.push(new Array(512 * 1024).fill(1)) }, 100)\n'
+      const realBomb = runRealRunner(path.join(shimProbeDir, 'scripts', 'tap-shim.js'), bombBody,
+        { XBK_TAP_FILE_TIMEOUT_MS: '60000', NODE_OPTIONS: '--max-old-space-size=256' })
+      assert.strictEqual(realBomb.ok, true,
+        `内存炸弹被内存线结算后 runFile() 不得抛错（修复前 V8 OOM ⇒ code null ⇒ RuntimeError）：${realBomb.message}`)
+      assert.strictEqual(realBomb.status, 1,
+        `内存线必须结算为「测试文件失败」（TestStatus.Failed=1），实际 ${realBomb.status}（0=Success ⇒ 假绿）`)
+      assert.match(realBomb.failureMessage || '', /TAP file memory limit reached/,
+        `失败原因必须可归因到内存线看门狗，实际 ${JSON.stringify(realBomb.failureMessage)}`)
+    }
+    console.log('✅ 看门狗 × 真 tap-runner：超时/内存线都结算为 Failed(1) 不抛错；反例（不补写 coverage JSON）必 ENOENT')
   }
 } finally {
   fs.rmSync(shimProbeDir, { recursive: true, force: true })

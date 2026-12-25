@@ -109,7 +109,7 @@ const NOTE_COMMON = '> **两种口径**：`分数` = (被杀 + 超时) / **全�
 // 但这句话本身不得省略——「runner 看不见覆盖」必须在表下显式声明，否则新列会被读成「不存在未覆盖」。
 '> ⚠️ **command 档段（`coverageAnalysis:\'off\'`）的 `无覆盖` 恒为 0 是 runner 语义，不代表已全部覆盖**：这类段的 `covered 口径` 必然等于 `分数`，与 TAP 档段**不同口径**，**跨段比较必须排除**。\n' +
 '\n' +
-'> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）**或** Killed 且 statusReason 命中 `TAP file timeout after`（per-file 看门狗先触发，tap-runner 记该文件失败）；`上限触发` = Timeout 且 statusReason 以 `Hit limit reached` 开头（tap-runner 的命中上限 `(n/m)`）；其余非空 reason 归第三类 `其他超时`（不在两列里，只在 `超时` 格括号内注明）。⚠️ 看门狗计入的变异体 status 是 Killed、**不在 `超时` 列** ⇒ `真挂死` 可能大于 `超时`，差额就是看门狗先触发的数。取证 = 段 job 的 fail-closed 守卫在**剥离 statusReason 之前**落盘的 `timeout-stats.json`（随 artifact 到汇总 job）；`—` = 该段**有 Timeout 但没有可用取证**（文件缺失/非法/与报告计数不符），**不得读作 0**。\n'
+'> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）**或** Killed 且 statusReason 命中 `TAP file timeout after` / `TAP file memory limit reached`（per-file 看门狗先触发，tap-runner 记该文件失败）；`上限触发` = Timeout 且 statusReason 以 `Hit limit reached` 开头（tap-runner 的命中上限 `(n/m)`）；其余非空 reason 归第三类 `其他超时`（不在两列里，只在 `超时` 格括号内注明）。⚠️ 看门狗计入的变异体 status 是 Killed、**不在 `超时` 列** ⇒ `真挂死` 可能大于 `超时`，差额就是看门狗先触发的数。取证 = 段 job 的 fail-closed 守卫在**剥离 statusReason 之前**落盘的 `timeout-stats.json`（随 artifact 到汇总 job）；`—` = 该段**有 Timeout 但没有可用取证**（文件缺失/非法/与报告计数不符），**不得读作 0**。\n'
 
 // 「本次矩阵取值」是本段唯一随夹具变化的一行（A 夹具 300s+60s、B 夹具只有 300s），单独参数化；
 // 其余 5 行共用 NOTE_COMMON。

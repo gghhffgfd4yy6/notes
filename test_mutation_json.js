@@ -430,6 +430,10 @@ try {
   //    `TAP file timeout after Nms` ⇒ 这个变异体也是「真挂死」，但不在 Timeout 统计里，必须单独计数。
   assert.strictEqual(isTapWatchdogKilled(mutant('a', 'Killed', 'test_stub_tap_probe.js # TAP file timeout after 300000ms')), true,
     'Killed + statusReason 命中看门狗文案必须识别为看门狗挂死')
+  assert.strictEqual(isTapWatchdogKilled(mutant('e', 'Killed', 'test_stub_tap_probe.js # TAP file memory limit reached (rss 1800MB > 1638MB)')), true,
+    '内存线看门狗（死循环变异体撞 V8 堆上限前由 tap-shim 先杀）同样必须识别为看门狗挂死')
+  assert.strictEqual(isTapWatchdogKilled(mutant('f', 'Killed', 'test_message_store_journal.js: test_message_store_journal.js # TAP file memory limit reached (rss 1800MB > 1638MB)')), true,
+    '长文件名的内存线标记同样必须落在 160 字符前缀内（否则静默丢出真挂死）')
   assert.strictEqual(isTapWatchdogKilled(mutant('b', 'Killed', 'other reason')), false, '普通 Killed 不得计入看门狗挂死')
   assert.strictEqual(isTapWatchdogKilled(mutant('c', 'Timeout')), false, 'Timeout 走 hang/hitLimit/other，不重复计看门狗')
   assert.strictEqual(isTapWatchdogKilled(mutant('d', 'Killed')), false, '没有 statusReason 的 Killed 不算看门狗挂死')
@@ -439,14 +443,15 @@ try {
         'a.js': {
           mutants: [
             mutant('1', 'Killed', 'test_stub_tap_probe.js # TAP file timeout after 300000ms'),
-            mutant('2', 'Killed', 'other'),
-            mutant('3', 'Timeout')
+            mutant('2', 'Killed', 'test_stub_tap_probe.js # TAP file memory limit reached (rss 1800MB > 1638MB)'),
+            mutant('3', 'Killed', 'other'),
+            mutant('4', 'Timeout')
           ]
         }
       }
     }
     const wdStats = collectTimeoutStats(wdReport, 'utils')
-    assert.strictEqual(wdStats.watchdog, 1, '看门狗 Killed 必须单独计入 watchdog')
+    assert.strictEqual(wdStats.watchdog, 2, '时间线与内存线看门狗 Killed 都必须单独计入 watchdog')
     assert.strictEqual(wdStats.total, 1, 'watchdog 不得混入 Timeout 总数（total 仍与报告 Timeout 数交叉校验）')
     assert.strictEqual(wdStats.hang, 1, 'Timeout 无 reason 仍按 hang 计')
   }

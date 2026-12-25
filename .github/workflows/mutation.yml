@@ -824,6 +824,12 @@ jobs:
           XBK_TAP_LOG_DIR: ${{ runner.temp }}/tap-logs
           # 每文件看门狗：tap-shim 对每个 TAP 测试文件子进程设上限（按段注入）；同步死循环（内存炸弹变异体）
           # 也会被 Worker 线程按时写 `not ok` 并 SIGKILL ⇒ tap-runner 记该文件失败，不再干等 timeoutMS。
+          # 另有**内存线**：Worker 每 100ms 读进程 RSS，越过 `heap_size_limit − max(64MiB, 20%)` 就按同路径
+          # 写 `not ok … # TAP file memory limit reached (rss NMB > MMB)` + 补写 coverage JSON + SIGKILL。
+          # 为什么必须：边循环边分配的死循环变异体（`out += slice` 不前进 / 全局正则丢 `g` 后 exec 不前进）
+          # 会在 600s 时间线之前先撞 V8 堆上限并由 V8 直接 SIGABRT（不跑 exit 钩子、无 TAP 点）⇒ tap-runner
+          # 记 `Tap process exited with code null` ⇒ RuntimeError、守卫判红（run 51752097772：formatter 4 /
+          # failure-policy 1 / sendnotify-part2 2）。内存线把这种情形结算成看门狗 Killed（计入「真挂死」）。
           # 依据（must_fix 重算，只陈述实测事实）：CI dry run 日志实测「Ran 48 tests … net 218.7s」是
           # **串行 48 个文件的总耗时**（单文件必然 <218.7s，但 218.7s 不是单文件上界）；test_console.js
           # 422 用例本机实测 84–86s，C=8 下多文件并发争抢会再抬高单文件耗时。旧值 90s 对 84–86s
@@ -835,7 +841,7 @@ jobs:
           #     timeoutMS：console 覆盖集 ≈86+40+3.5=129.6s ⇒ ≈254s（<300s）；utils 23 文件 ≈248s ⇒
           #     ≈672s（>600s）⇒ 多文件聚合时看门狗**可能先于** Stryker 有效超时触发。
           #     此时该变异体被记为 Killed（看门狗写 `not ok` + SIGKILL），守卫的 timeout-stats 按
-          #     `TAP file timeout after` 前缀把它归入「真挂死」。
+          #     看门狗标记（`TAP file timeout after` / `TAP file memory limit reached`）把它归入「真挂死」。
           #     ⚠️ **残余风险（已登记，不得掩盖）**：看门狗先于 Stryker 触发时，若单个测试文件
           #     在 600s 后才完成且本可通过，该变异体会被记成 **Killed** 而非 Timeout（更不是
           #     Survived）⇒ 分数**虚高**（原本应存活却被算作已检出）。utils 等覆盖集 ≈672s 的段
