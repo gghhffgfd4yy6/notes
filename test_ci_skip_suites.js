@@ -1762,7 +1762,7 @@ try {
     // 内存线看门狗（C11-006）：死循环变异体若边循环边分配，V8 会在 600s 时间线之前先撞堆上限并
     // FATAL ERROR/SIGABRT（exit code null、不跑 exit 钩子、无 TAP 点 ⇒ tap-runner 记 RuntimeError；
     // run 51752097772 的 formatter 4 / failure-policy 1 / sendnotify-part2 2 即此形态，非时间线触发）。
-    // Worker 每 100ms 看进程 RSS，越过 heap_size_limit − max(64MiB, 20%) 就按同一路径写 not ok + SIGKILL。
+    // Worker 每 50ms 看进程 RSS，越过 heap_size_limit − max(128MiB, 30%) 就按同一路径写 not ok + SIGKILL。
     {
       // 对照：小堆下正常快文件不得被内存线误杀（阈值在 heap_limit 之下而非固定绝对数）
       const smallHeapFast = runShimProbe('setTimeout(() => process.exit(0), 50)\n',

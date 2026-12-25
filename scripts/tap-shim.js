@@ -382,12 +382,12 @@ process.on('exit', (code) => {
 //    不跑 exit 钩子）——比 600s 的时间线早得多 ⇒ 没有任何 TAP 点、也没有 stryker-output-<pid>.json，
 //    tap-runner 记成「Tap process exited with code null」⇒ 该段多出 RuntimeError、fail-closed 守卫判红
 //    （run 51752097772 的 formatter 4 个 / failure-policy 1 个 / sendnotify-part2 2 个即此，非 600s 看门狗触发）。
-//    故 worker 每 100ms 用 `process.memoryUsage.rss()` 看进程 RSS：越过 `heap_size_limit − max(64MiB, 20%)`
+//    故 worker 每 50ms 用 `process.memoryUsage.rss()` 看进程 RSS：越过 `heap_size_limit − max(128MiB, 30%)`
 //    就按同一条「看门狗击杀」路径（写 not ok + 补写 coverage JSON + SIGKILL）结算，TAP 点写
 //    `# TAP file memory limit reached (rss NMB > MMB)`（守卫的 watchdog 正则同时认这条），变异体记为
 //    Killed 而不是让 V8 崩成 RuntimeError。阈值依据（本机实测，heap_size_limit=624MB）：最重的测试文件
 //    test_filter.js 峰值 RSS 308MB、test_console.js 279MB，均远低于阈值 499MB；CI 768MB 上限下阈值
-//    1638MB，正常套件 RSS 约 300–500MB。残余风险：RSS 含非堆内存（外部 Buffer 等），若某正常套件合法
+//    ≈605MB，正常套件 RSS 约 300–500MB。残余风险：RSS 含非堆内存（外部 Buffer 等），若某正常套件合法
 //    占用超过该阈值会被误记成 watchdog Killed（按「该文件失败」结算）；阈值留 20% 余量且实测最重文件
 //    仅约一半，若将来有重内存新套件必须重测此余量。
 function watchdogMemoryThreshold () {
@@ -395,7 +395,7 @@ function watchdogMemoryThreshold () {
     const v8 = require('node:v8')
     const heapLimit = v8.getHeapStatistics().heap_size_limit
     if (!Number.isFinite(heapLimit) || heapLimit <= 0) return null
-    const margin = Math.max(64 * 1024 * 1024, Math.floor(heapLimit * 0.2))
+    const margin = Math.max(128 * 1024 * 1024, Math.floor(heapLimit * 0.3))
     const threshold = heapLimit - margin
     return threshold > 0 ? threshold : null
   } catch {
@@ -503,7 +503,7 @@ function startFileWatchdog (ms) {
           fileName: testFileName || 'unknown',
           exitFlag,
           cleanupDir: childCovDir,
-          memory: memoryThreshold === null ? null : { threshold: memoryThreshold, pollMs: 100 },
+          memory: memoryThreshold === null ? null : { threshold: memoryThreshold, pollMs: 50 },
           output: (() => {
             const payload = watchdogCoveragePayload()
             return payload === null ? null : { file: coverageJsonName, payload }
