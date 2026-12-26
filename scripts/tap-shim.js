@@ -106,6 +106,23 @@ function say (line) {
 const testFileArg = process.argv[1] || ''
 const testFileName = path.basename(testFileArg)
 
+// 诊断（仅 XBK_TAP_DIAG_LOG 注入时）：记录进程 START / 周期 RSS / EXIT；被外部信号杀掉时
+// 不会留下 EXIT 行（SIGKILL 无法捕获），可直接与看门狗击杀（WATCHDOG）区分。
+if (process.env.XBK_TAP_DIAG_LOG) {
+  const diagPath = process.env.XBK_TAP_DIAG_LOG
+  const diag = (line) => {
+    try {
+      fs.mkdirSync(path.dirname(diagPath), { recursive: true })
+      const m = process.memoryUsage()
+      fs.appendFileSync(diagPath, `${new Date().toISOString()} pid=${process.pid} file=${testFileName} ${line} rss=${Math.round(m.rss / 1048576)}MB heapUsed=${Math.round(m.heapUsed / 1048576)}MB\n`)
+    } catch {}
+  }
+  diag(`START heapLimit=${Math.round(require('node:v8').getHeapStatistics().heap_size_limit / 1048576)}MB`)
+  const iv = setInterval(() => diag('RSS'), 500)
+  if (iv.unref) iv.unref()
+  process.on('exit', (code) => diag(`EXIT code=${code}`))
+}
+
 // 只统计、不改行为：正文里如果真出现 TAP 形状的行，退出时在 stderr 上留证据（供 canary 报告核对）。
 let foreignTapLines = 0
 
@@ -478,6 +495,7 @@ function startFileWatchdog (ms) {
     '    }\n' +
     '  } catch {}',
     // 看门狗路径不经 exit handler（SIGKILL 前先清掉子进程覆盖私有目录，避免 /tmp 残留）
+    '  if (workerData.diagLog) { try { fs.mkdirSync(require(\'node:path\').dirname(workerData.diagLog), { recursive: true }); fs.appendFileSync(workerData.diagLog, new Date().toISOString() + \' pid=\' + workerData.pid + \' WATCHDOG \' + lines.split(\'\\n\')[1] + \'\\n\') } catch {} }',
     '  if (workerData.cleanupDir) { try { fs.rmSync(workerData.cleanupDir, { recursive: true, force: true }) } catch {} }',
     "  try { process.kill(workerData.pid, 'SIGKILL') } catch {}",
     '}',
@@ -515,6 +533,7 @@ function startFileWatchdog (ms) {
           pid: process.pid,
           lines,
           fileName: testFileName || 'unknown',
+          diagLog: process.env.XBK_TAP_DIAG_LOG || '',
           exitFlag,
           cleanupDir: childCovDir,
           memory: memoryThreshold === null ? null : { threshold: memoryThreshold, pollMs: 50 },

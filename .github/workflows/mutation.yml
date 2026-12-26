@@ -47,6 +47,11 @@ on:
         required: false
         default: ''
         type: string
+      segments:
+        description: '可选：只跑指定段（逗号分隔，如 app）；留空 = 全矩阵。诊断用，report job 自动跳过'
+        required: false
+        default: ''
+        type: string
   schedule:
     - cron: '17 16 * * *'
     - cron: '17 4 * * *'
@@ -200,7 +205,7 @@ jobs:
 
   mutation:
     needs: [decide-run, prepare-re2]
-    if: needs.decide-run.outputs.should_run == 'true'
+    if: needs.decide-run.outputs.should_run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.segments == '' || contains(format(',{0},', inputs.segments), format(',{0},', matrix.name)))
     runs-on: ubuntu-latest
     # REV-CI（PR #156 返工，Qodo Medium / Reliability）：360 分钟 = GitHub 平台的 6 小时硬上限，
     # 这里只是把它**显式化**——它不是、也不能是「留给上传的窗口」。
@@ -879,6 +884,7 @@ jobs:
           # 若某段仍 OOM：stryker 记 lost communication ⇒ 该段报告缺失/RuntimeError ⇒ 下一步
           # fail-closed 守卫判红（响亮），不会静默假绿；调大前必须同时重估并发与 runner 内存。
           NODE_OPTIONS: ${{ matrix.node_options || (matrix.config == 'stryker.config.js' && '--max-old-space-size=2048' || '--max-old-space-size=768') }}
+          XBK_TAP_DIAG_LOG: ${{ matrix.name == 'app' && '/home/runner/work/notes/notes/reports/mutation/tap-diag.log' || '' }}
 
       # --timeoutMS（逐段覆盖单次等待上限）：取矩阵的 `timeout_ms`，缺省 300000（= stryker.config.js 的值）。
       #   为什么走 CLI 而不是改配置文件：stryker core 的 config-reader 是 deepMerge(options, cliOptions)
@@ -1240,7 +1246,7 @@ jobs:
   # 汇总各段变异报告 → 发日报 Issue（每日定时自动汇报，手动触发也发）
   report:
     needs: [decide-run, mutation]
-    if: always() && needs.decide-run.outputs.should_run == 'true'
+    if: always() && needs.decide-run.outputs.should_run == 'true' && (github.event_name != 'workflow_dispatch' || inputs.segments == '')
     runs-on: ubuntu-latest
     timeout-minutes: 15   # 实测 0.5-0.9min（下载全部 artifact + 汇总发日报）
     # 发日报 Issue 需要 issues: write（Actions 默认 GITHUB_TOKEN 可能 read-only → 403 失败）
