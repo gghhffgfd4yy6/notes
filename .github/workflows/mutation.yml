@@ -299,6 +299,9 @@ jobs:
             src: "xbk_app.js"
             mutate: "xbk_app.js"
             config: "stryker.tap.config.js"
+            # 并发降到 4：C=6 下 app 两轮冷跑均出现随机 RuntimeError（不同变异体、无 OOM/看门狗标记，
+            # 同机其它 TAP 段全绿），按 runner 总内存压力处理；2h15m×6/4≈3h23m，仍 < step 300min。
+            concurrency: 4
           - name: filter
             src: "xbk_filter.js"
             mutate: "xbk_filter.js"
@@ -807,7 +810,7 @@ jobs:
         # filter-store-part2 ≈220min、check-deps-part1..3 ≈164/187/177min、app 覆盖模型 ≈100–200min；
         # 详见下方 comment）⇒ 余量 ≥1.3×，正常段不会被误杀。
         timeout-minutes: 300
-        run: npx stryker run ${{ matrix.config }} --mutate "${{ matrix.mutate }}" --incremental --incrementalFile reports/inc-${{ matrix.name }}.json --concurrency 6 --fileLogLevel info --dryRunTimeoutMinutes 15 --timeoutMS ${{ matrix.timeout_ms || 300000 }}
+        run: npx stryker run ${{ matrix.config }} --mutate "${{ matrix.mutate }}" --incremental --incrementalFile reports/inc-${{ matrix.name }}.json --concurrency ${{ matrix.concurrency || 6 }} --fileLogLevel info --dryRunTimeoutMinutes 15 --timeoutMS ${{ matrix.timeout_ms || 300000 }}
         env:
           PERF_MS: 3000   # 宽松性能阈值（插桩开销）
           # C10-010：显式声明「本 step 不跳过任何套件」。真正的强制在 stryker.tap.config.js 加载期

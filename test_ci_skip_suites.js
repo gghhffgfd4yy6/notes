@@ -3513,17 +3513,17 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
   const strykerStep = mutationJob.steps.find(isStrykerStep)
   assert.ok(strykerStep && typeof strykerStep.run === 'string', '必须有唯一的活动 stryker run 步骤')
   const runLine = strykerStep.run
-  const concExpr = '--concurrency 6'
+  const concExpr = '--concurrency ' + '$' + '{{ matrix.concurrency || 6 }}'
   assert.ok(runLine.includes(concExpr),
-    'stryker run 必须用 ' + concExpr + '（全局硬上限：13 进程 × 768MB 堆 ≈ 9.8GB，16GB runner 留足非堆/OS 余量；不再允许逐段加并发）')
+    'stryker run 必须用 ' + concExpr + '（全局默认 6；仅 app 段显式降到 4，其余段不得逐段覆盖）')
   assert.ok(runLine.indexOf('--dryRunTimeoutMinutes 15') > 0 &&
     runLine.indexOf('--dryRunTimeoutMinutes 15') < runLine.indexOf('--timeoutMS'),
   '--dryRunTimeoutMinutes 15 必须存在且排在 --timeoutMS 之前（两者都是 CLI 覆盖，默认 5min 会让重段干跑被杀）')
-  // 并发只准走全局常量：矩阵里任何 `concurrency` 字段都会绕过 (1+2C)×heap 的进程数×堆上限预算。
+  // 并发默认全局 6，只允许 app 段显式降到 4（C=6 下两轮冷跑随机 RuntimeError，按内存压力处理）。
   const entries = parseMatrixInclude(mutationYml, { name: 'name', concurrency: 'concurrency' }, '逐段并发')
   const withConc = entries.filter(e => e.concurrency !== null)
-  assert.deepStrictEqual(withConc.map(e => e.name).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), [],
-    '矩阵不许再给任何段声明 concurrency：并发已全局固定 6（重段降并发不再是逐段特例，改为统一内存预算）')
+  assert.deepStrictEqual(withConc.map(e => [e.name, String(e.concurrency)]), [['app', '4']],
+    '矩阵只允许 app 段声明 concurrency: 4（其余段继承全局 6；再新增逐段覆盖必须同时重估内存预算）')
   assert.ok(strykerStep.env, 'stryker step 必须有 env')
   // 看门狗阈值按段注入：console 段 timeoutMS=60000 取 300s，其余 TAP 段 timeoutMS=300000 取 600s。
   // 真实依据（**不再**声称「阈值必须大于 Stryker 有效上限」——该说法在 TAP perTest 下不成立）：
@@ -3645,7 +3645,7 @@ exit 0
     assert.ok(st && Number.isInteger(st['timeout-minutes']) && st['timeout-minutes'] > 0,
       `report job 步骤「${name}」必须有 timeout-minutes`)
   }
-  console.log(`✅ 资源护栏：--concurrency 6（全局，矩阵无逐段覆盖）、--dryRunTimeoutMinutes 15 在 --timeoutMS 前、看门狗按段 300s/600s + 堆上限 768MB、step 超时总和 ${sum} ≤ 360（含 checkout/setup-node）`)
+  console.log(`✅ 资源护栏：--concurrency 默认 6（仅 app 4）、--dryRunTimeoutMinutes 15 在 --timeoutMS 前、看门狗按段 300s/600s + 堆上限 768MB、step 超时总和 ${sum} ≤ 360（含 checkout/setup-node）`)
 }
 
 // ── 4. test_app.js 的 `--only` 过滤契约（EXEC-D T10）──────────
