@@ -462,7 +462,21 @@ function startFileWatchdog (ms) {
     '  if (workerData.output) {',
     '    try { fs.writeFileSync(workerData.output.file, workerData.output.payload) } catch {}',
     '  }',
-    '  try { fs.writeSync(1, lines) } catch {}',
+    '  // stdout 是管道且可能非阻塞：写满时 writeSync 会抛 EAGAIN；直接吞掉会让 tap-runner 收不到 TAP 失败行，\n' +
+    '  // 把看门狗击杀误记成 RuntimeError。这里对 EAGAIN/EINTR 短暂重试，最多 ~500ms。\n' +
+    '  try {\n' +
+    '    const buf = Buffer.from(lines)\n' +
+    '    let off = 0; let spins = 0\n' +
+    '    const sleeper = new Int32Array(new SharedArrayBuffer(4))\n' +
+    '    while (off < buf.length && spins < 1000) {\n' +
+    '      try {\n' +
+    '        const n = fs.writeSync(1, buf, off, buf.length - off)\n' +
+    '        if (n > 0) { off += n; spins = 0 } else break\n' +
+    '      } catch (e) {\n' +
+    '        if (e && (e.code === \'EAGAIN\' || e.code === \'EINTR\')) { Atomics.wait(sleeper, 0, 0, 1); spins++ } else break\n' +
+    '      }\n' +
+    '    }\n' +
+    '  } catch {}',
     // 看门狗路径不经 exit handler（SIGKILL 前先清掉子进程覆盖私有目录，避免 /tmp 残留）
     '  if (workerData.cleanupDir) { try { fs.rmSync(workerData.cleanupDir, { recursive: true, force: true }) } catch {} }',
     "  try { process.kill(workerData.pid, 'SIGKILL') } catch {}",

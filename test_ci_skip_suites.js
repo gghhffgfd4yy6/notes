@@ -3520,10 +3520,13 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
     runLine.indexOf('--dryRunTimeoutMinutes 15') < runLine.indexOf('--timeoutMS'),
   '--dryRunTimeoutMinutes 15 必须存在且排在 --timeoutMS 之前（两者都是 CLI 覆盖，默认 5min 会让重段干跑被杀）')
   // 并发默认全局 6，只允许 app 段显式降到 4（C=6 下两轮冷跑随机 RuntimeError，按内存压力处理）。
-  const entries = parseMatrixInclude(mutationYml, { name: 'name', concurrency: 'concurrency' }, '逐段并发')
+  const entries = parseMatrixInclude(mutationYml, { name: 'name', concurrency: 'concurrency', node_options: 'node_options' }, '逐段并发')
   const withConc = entries.filter(e => e.concurrency !== null)
   assert.deepStrictEqual(withConc.map(e => [e.name, String(e.concurrency)]), [['app', '4']],
     '矩阵只允许 app 段声明 concurrency: 4（其余段继承全局 6；再新增逐段覆盖必须同时重估内存预算）')
+  const withNodeOpts = entries.filter(e => e.node_options !== null)
+  assert.deepStrictEqual(withNodeOpts.map(e => [e.name, String(e.node_options)]), [['app', '--max-old-space-size=512']],
+    '矩阵只允许 app 段声明 node_options 512MB（其余段按 command 2048 / TAP 768 派生）')
   assert.ok(strykerStep.env, 'stryker step 必须有 env')
   // 看门狗阈值按段注入：console 段 timeoutMS=60000 取 300s，其余 TAP 段 timeoutMS=300000 取 600s。
   // 真实依据（**不再**声称「阈值必须大于 Stryker 有效上限」——该说法在 TAP perTest 下不成立）：
@@ -3548,8 +3551,9 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
     assert.ok(wdNums[1] >= wdNums[0],
       '非 console TAP 段看门狗阈值必须 ≥ console 阈值（其 timeoutMS 300s 更大，阈值不得反向更小）')
   }
-  assert.strictEqual(strykerStep.env.NODE_OPTIONS, '$' + "{{ matrix.config == 'stryker.config.js' && '--max-old-space-size=2048' || '--max-old-space-size=768' }}",
-    'stryker step 必须按配置注入堆上限：command 父进程 2048MB（check-deps 报告在 768 下 heap OOM），TAP 768MB（1+2C=13 进程 × 768MB ≈ 9.8GB 堆）')
+  assert.strictEqual(strykerStep.env.NODE_OPTIONS,
+    '$' + "{{ matrix.node_options || (matrix.config == 'stryker.config.js' && '--max-old-space-size=2048' || '--max-old-space-size=768') }}",
+    'stryker step 必须先取矩阵 node_options（app 512MB），否则 command 父进程 2048MB / TAP 768MB')
   // 预检 step 必须与 console 段同口径注入看门狗（否则 dry run 的 hang 只能等脚本传入的 dryRunTimeoutMinutes）
   const preflightStep = Object.values(mutationDoc.jobs).flatMap(j => (j && Array.isArray(j.steps) ? j.steps : []))
     .find(s => s.name === 'dry run 预检（TAP 档全量测试文件）')

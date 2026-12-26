@@ -299,9 +299,10 @@ jobs:
             src: "xbk_app.js"
             mutate: "xbk_app.js"
             config: "stryker.tap.config.js"
-            # 并发降到 4：C=6 下 app 两轮冷跑均出现随机 RuntimeError（不同变异体、无 OOM/看门狗标记，
-            # 同机其它 TAP 段全绿），按 runner 总内存压力处理；2h15m×6/4≈3h23m，仍 < step 300min。
+            # 并发降到 4、堆上限降到 512：C=4 下 app 仍随机 2 个 RuntimeError（不同变异体、无 OOM/看门狗标记），
+            # 按 runner 总内存压力处理；512MB 堆把单进程 RSS 上限从 ≈605MB 压到 ≈426MB（test_app_unit 实测 190MB）。
             concurrency: 4
+            node_options: "--max-old-space-size=512"
           - name: filter
             src: "xbk_filter.js"
             mutate: "xbk_filter.js"
@@ -877,7 +878,7 @@ jobs:
           # 全局并发压到 6 且堆上限压到 768，不能只改其中一项。
           # 若某段仍 OOM：stryker 记 lost communication ⇒ 该段报告缺失/RuntimeError ⇒ 下一步
           # fail-closed 守卫判红（响亮），不会静默假绿；调大前必须同时重估并发与 runner 内存。
-          NODE_OPTIONS: ${{ matrix.config == 'stryker.config.js' && '--max-old-space-size=2048' || '--max-old-space-size=768' }}
+          NODE_OPTIONS: ${{ matrix.node_options || (matrix.config == 'stryker.config.js' && '--max-old-space-size=2048' || '--max-old-space-size=768') }}
 
       # --timeoutMS（逐段覆盖单次等待上限）：取矩阵的 `timeout_ms`，缺省 300000（= stryker.config.js 的值）。
       #   为什么走 CLI 而不是改配置文件：stryker core 的 config-reader 是 deepMerge(options, cliOptions)
