@@ -35,6 +35,8 @@
 //      的信息，(b) 是唯一能活到 job 末尾的通道。
 // ============================================================
 const fs = require('node:fs')
+const { mergeChildCoverage } = require('./tap-shim-cov.js')
+const os = require('node:os')
 const path = require('node:path')
 
 // TAP 写出口：历史上**想**要一个 fd 1 之外的私有出口——动机（实测，非推测）：xbk_storage.js 里有
@@ -103,6 +105,15 @@ function say (line) {
 
 const testFileArg = process.argv[1] || ''
 const testFileName = path.basename(testFileArg)
+
+// 诊断（仅 XBK_TAP_DIAG_LOG 注入时）：记录进程 START / 周期 RSS / EXIT；被外部信号杀掉时
+// 不会留下 EXIT 行（SIGKILL 无法捕获），可直接与看门狗击杀（WATCHDOG）区分。
+let diagFd = null
+if (process.env.XBK_TAP_DIAG_LOG) {
+  try {
+    diagFd = require('./tap-shim-diag').startExitDiag(process.env.XBK_TAP_DIAG_LOG, testFileName)
+  } catch { /* 诊断失败不影响测试判定 */ }
+}
 
 // 只统计、不改行为：正文里如果真出现 TAP 形状的行，退出时在 stderr 上留证据（供 canary 报告核对）。
 let foreignTapLines = 0
@@ -201,6 +212,69 @@ const isDryRun = process.env.STRYKER_DRY_RUN === 'true'
 // （`stryker-output-${pid}.json`，写在 spawn 出来的被测进程 cwd）。
 const coverageJsonName = `stryker-output-${process.pid}.json`
 
+// 子进程覆盖桥（dry run）：tap-runner 只把覆盖率 hook 预加载到本测试文件进程；本测试文件
+//   spawn 的 node 子进程（如 `execFileSync(node, ['-e', probe])`）里 require 的插桩模块把覆盖
+//   写在自己的 `global.__stryker__.mutantCoverage`，父进程看不到 ⇒ perTest 归因缺失 ⇒ TAP 档判
+//   NoCoverage 且不跑任何测试。这里给子进程挂 `--require <bridge>`（`NODE_OPTIONS` 被 spawn 继承，
+//   孙进程同样挂上），子进程退出时把覆盖写到私有目录的 `<pid>-<tid>.json`；父进程退出时按 mutation id 累加合并进
+//   自己那份 stryker-output-<pid>.json 的 `mutantCoverage`（由 annotateCoverageJson 在 hook 落盘后做）。
+// 只对 dry run 生效：变异体跑不需要覆盖（hook 在非 dry run 会删掉 mutantCoverage），且避免给
+//   每个变异体 × 测试文件 × 子进程加 --require 开销。任何失败都只降级（不改变退出码/输出），
+//   没有桥时行为与旧实现逐字相同。
+let childCovDir = null
+let childCovInstalled = false
+
+function installChildCoverageBridge () {
+  if (!isDryRun || childCovInstalled) return childCovDir
+  childCovInstalled = true
+  try {
+    const bridgeFile = path.resolve(__dirname, 'tap-child-coverage-bridge.js')
+    // 桥文件不在（例如只复制了 shim 的旧夹具沙箱）⇒ 不注入 NODE_OPTIONS：否则之后任何 node 子进程
+    // （包括看门狗 Worker）启动都会因找不到 --require 模块直接失败 ⇒ 退化为旧行为（fail-soft），
+    // 不放一个必然炸的预加载选项出去。
+    if (!fs.existsSync(bridgeFile)) return null // nosemgrep（bridgeFile = path.resolve(__dirname, 固定文件名)，无外部输入）
+    // **嵌套 shim**（测试文件自己又 spawn 一个 `-r tap-shim.js` 的 node 子进程，如
+    // test_ci_skip_suites 的 shim 探针）：该子进程已继承外层 XBK_TAP_CHILD_COV_DIR 与
+    // NODE_OPTIONS 里的 bridge ⇒ 它自己（及其孙进程）直接写外层目录即可。若在这里再建一个
+    // 新目录并覆盖 env，孙进程的覆盖会落进新目录，而嵌套 shim 没有 stryker-output-<pid>.json
+    // （没预加载 hook）可合并 ⇒ 那份覆盖既进不了它的输出、又随新目录被清掉（外层永远看不到）；
+    // 且看门狗若超时 rmSync 新目录/或误删外层目录都会破坏属主。故：直接复用外层目录，但
+    // **不接管**合并与清理（childCovDir 保持 null ⇒ annotate/cleanup/watchdog.cleanupDir 都不碰它）。
+    // 现有 tap-runner 不会在同一进程重复 require shim：tap.nodeArgs 只给每个测试子进程一次
+    // `-r`，看门狗 Worker 显式 execArgv: [] 且清掉 NODE_OPTIONS（见 startFileWatchdog）。
+    const inheritedCovDir = process.env.XBK_TAP_CHILD_COV_DIR
+    const inheritedOptions = process.env.NODE_OPTIONS || ''
+    if (inheritedCovDir && inheritedOptions.includes(bridgeFile)) {
+      return inheritedCovDir
+    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-cov-'))
+    // NODE_OPTIONS 是空格分词：路径含空白时加双引号（Node 的 NODE_OPTIONS 解析支持引号，实测）。
+    const requireOpt = `--require=${/\s/.test(bridgeFile) ? `"${bridgeFile}"` : bridgeFile}`
+    const inherited = (process.env.NODE_OPTIONS || '').trim()
+    if (!inherited.includes(bridgeFile)) {
+      process.env.NODE_OPTIONS = inherited ? `${inherited} ${requireOpt}` : requireOpt
+    }
+    process.env.XBK_TAP_CHILD_COV_DIR = dir
+    childCovDir = dir
+    return dir
+  } catch (err) {
+    // 建不了目录/改了 env 失败 ⇒ 退化为没有桥（与旧实现一致），只留 stderr 证据不动退出码。
+    try {
+      fs.writeSync(2, `tap-shim: 子进程覆盖桥未能启用（${err && err.code ? err.code : 'unknown'}）——本 dry run 的 perTest 归因可能退化\n`)
+    } catch { /* stderr 也不可写：桥本来就是纯增益路径 */ }
+    return null
+  }
+}
+
+function cleanupChildCovDir () {
+  if (!childCovDir) return
+  const dir = childCovDir
+  childCovDir = null
+  try {
+    fs.rmSync(dir, { recursive: true, force: true })
+  } catch { /* 清理失败不得改变退出码；临时目录在 os.tmpdir 下，由系统兜底回收 */ }
+}
+
 // (a) 把 tapPoints 写进**已产出**的 coverage JSON。hook.cjs 的 process.on('exit', finalCleanup) 比本
 //    文件先注册 ⇒ 退出时它先写、这里后读，读到的就是它刚落的文件（文件头 10-13 行记了这个顺序）。
 //    任何失败都只留 stderr 证据、**不动退出码**：tap-runner 拿这个文件当唯一输入（JSON.parse），
@@ -223,6 +297,8 @@ function annotateCoverageJson (points) {
     }
     const parsed = JSON.parse(raw)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    // 子进程覆盖先并入（父进程自己的 static/perTest 在 hook 落盘的 raw 里；合并只会增加命中数）。
+    mergeChildCoverage(parsed, childCovDir)
     parsed.tapPoints = points
     fs.writeFileSync(coverageJsonName, JSON.stringify(parsed))
   } catch (err) {
@@ -268,7 +344,205 @@ process.on('exit', (code) => {
   // code 是 process.exit() 的入参（硬退出那条路径上仍是 0）——记录里必须写**真实**退出码，
   // 否则「投递失败」在记录里会伪装成「正常退出、只是 0 个点」。
   appendTapPointRecord(deliveredPoints, process.exitCode == null ? code : process.exitCode)
+  // 合并/注解都做完后清理私有目录（子进程已退出并写完文件；清理失败不影响退出码）。
+  cleanupChildCovDir()
 })
+
+// 4) 每个 TAP 测试文件子进程的看门狗（XBK_TAP_FILE_TIMEOUT_MS，未设/≤0 关闭 ⇒ 本地默认行为不变）。
+//    为什么不能用主线程的 setTimeout：变异体可以把被测文件变成同步死循环（如 `i++` → `i--`），
+//    主线程事件循环永远回不来，回调没有机会执行。Worker 线程有自己的事件循环，仍能按时触发；
+//    它直接往继承到的 fd 1 写合法的失败 TAP 点、补写 hook 本应落盘的 stryker-output-<pid>.json，
+//    再 SIGKILL 整个进程：
+//      - tap-runner 解析到 `not ok` ⇒ 该文件记为测试失败（变异体被 Killed），而不是干等 timeoutMS；
+//      - 先写 TAP 再杀，避免「非零退出且无失败测试 ⇒ RuntimeError」的语义损失；
+//      - worker.unref()：正常退出不被看门狗拖住；进程退出时 worker 一并消失。
+//    ⚠️ 为什么必须补写 stryker-output-<pid>.json（C11-001，实测坐实）：tap-runner 的 runFile() 在
+//    `captureTapResult` **之后无条件** `await fs.readFile(tempTapOutputFileName(pid))`
+//    （tap-test-runner.js:113-116，随后 fs.rm）。这份文件只由 hook.cjs 的 `process.on('exit')` 写，
+//    而 SIGKILL **不触发 exit 钩子** ⇒ 文件不存在 ⇒ ENOENT 抛进 run() 的 catch ⇒ DryRunStatus.Error
+//    ⇒ 整段记 RuntimeError（不是「该变异体被测失败」）。所以 worker 在杀进程前按 hook 的真实 schema
+//    （cwd 下写 `{}`；dry run 带 `mutantCoverage:{}`；设了 hitLimit 时带 `hitCount:0`）落一份最小等价文件
+//    ——空 mutantCoverage 是诚实的（超时的文件确实没报出覆盖率），而 `hitCount:0` 不会触发
+//    determineHitLimitReached（要求 hitCount > hitLimit），该变异体按「测试失败」结算。
+//    ⚠️ 只杀直接 pid，**不杀后代**：tap-runner 用默认 spawn 选项（无 detached），子进程与 runner 同进程组，
+//    不能 kill(-pgid)（会连 runner 一起杀）；后代进程若存在会活到各自的收尾/超时。已登记为残余风险。
+//    ⚠️ **退出边界 race（must_fix）**：看门狗到点是「主线程已跑完/正在退出」时，强杀或覆盖 coverage JSON
+//    会把一次正常退出变成空 mutantCoverage（dry run 静默 NoCoverage）或 SIGKILL 假 RuntimeError。两道闸：
+//      ① 主线程 'exit' 事件一开始（prependListener，先于 hook 的 finalCleanup 注册）就把共享
+//         SharedArrayBuffer 标志置 1；worker 到点先 Atomics.load，已置位即 return（不写、不强杀）；
+//      ② worker 写前先读 stryker-output-<pid>.json，能 JSON.parse 成对象（hook 已落盘）也直接 return。
+//    两层合起来覆盖「已写完 coverage JSON 正在退出」与「exit 事件已开始、hook 还没写完」两个窗口。
+//    ⚠️ **dry run 也走这条路径**（tap-runner.run() 逐文件串行 spawn 全部 testFiles，没有并发）：阈值因此
+//    必须覆盖「正常套件在插桩后的耗时」。CI dry run 日志实测「Ran 48 tests … net 218.7s」是**串行 48 个
+//    文件的总耗时**（单文件必然 <218.7s，但 218.7s 不是单文件上界）。单文件本机实测 84–86s（test_console.js
+//    422 用例）；240s 只比串行总耗时高 1.1×、比单文件实测高 ~2.8×，C=8 变异跑下多个文件并发争抢时
+//    余量偏薄 ⇒ 本版按段取 300s（console 段）/ 600s（其余 TAP 段），数值由 mutation.yml 的
+//    `XBK_TAP_FILE_TIMEOUT_MS` 表达式按段注入（见 mutation.yml 的看门狗注释）。
+//    ⚠️ **不声称** 300/600 大于 Stryker 的有效超时：TAP perTest 下 netTimeMs 是覆盖集各测试文件耗时之和
+//    （有效上限 ≈ netTimeMs×1.5+timeoutMS；console ≈254s，utils ≈672s）⇒ 多文件聚合时看门狗可能先于
+//    Stryker 有效超时触发，此时该变异体记 Killed、守卫按 `TAP file timeout after` 归入「真挂死」。
+//    ⚠️ 残余风险：若该文件在 600s 后才完成且本可通过，会被记成 Killed 而非 Timeout（更不是 Survived）⇒ 分数虚高；
+//    不得宣称「口径不变」。阈值按**单文件耗时**（84–86s）设，保留 300/600 是为及时截住内存炸弹。
+//    ⚠️ **看门狗还必须盯内存（C11-006，实测坐实）**：死循环变异体若不是空转而是边循环边分配（如
+//    xbk_formatter.js 的 `_plainTextAttr` 在 `nextOpen/nextParen` 表变异后 while 不前进、`out += slice` 无限拼接；
+//    xbk_failure_policy.js 的 `SECRET_KV_PREFIX_RE` 丢 `g` 标志后 exec 不前进；xbk_sendNotify_slim.js 的
+//    `mdImagesToPlain` 在 `bang === -1` 判断被变异后无限追加），V8 堆先撞上限（CI `--max-old-space-size=768`
+//    下约 180–270s、堆 2045MB）由 V8 直接 `FATAL ERROR: ... JavaScript heap out of memory` 终止（SIGABRT，
+//    不跑 exit 钩子）——比 600s 的时间线早得多 ⇒ 没有任何 TAP 点、也没有 stryker-output-<pid>.json，
+//    tap-runner 记成「Tap process exited with code null」⇒ 该段多出 RuntimeError、fail-closed 守卫判红
+//    （run 51752097772 的 formatter 4 个 / failure-policy 1 个 / sendnotify-part2 2 个即此，非 600s 看门狗触发）。
+//    故 worker 每 50ms 用 `process.memoryUsage.rss()` 看进程 RSS：越过 `heap_size_limit − max(128MiB, 30%)`
+//    就按同一条「看门狗击杀」路径（写 not ok + 补写 coverage JSON + SIGKILL）结算，TAP 点写
+//    `# TAP file memory limit reached (rss NMB > MMB)`（守卫的 watchdog 正则同时认这条），变异体记为
+//    Killed 而不是让 V8 崩成 RuntimeError。阈值依据（本机实测，heap_size_limit=624MB）：最重的测试文件
+//    test_filter.js 峰值 RSS 308MB、test_console.js 279MB，均远低于阈值 499MB；CI 768MB 上限下阈值
+//    ≈605MB，正常套件 RSS 约 300–500MB。残余风险：RSS 含非堆内存（外部 Buffer 等），若某正常套件合法
+//    占用超过该阈值会被误记成 watchdog Killed（按「该文件失败」结算）；阈值留 20% 余量且实测最重文件
+//    仅约一半，若将来有重内存新套件必须重测此余量。
+function watchdogMemoryThreshold () {
+  try {
+    const v8 = require('node:v8')
+    const heapLimit = v8.getHeapStatistics().heap_size_limit
+    if (!Number.isFinite(heapLimit) || heapLimit <= 0) return null
+    const margin = Math.max(128 * 1024 * 1024, Math.floor(heapLimit * 0.3))
+    const threshold = heapLimit - margin
+    return threshold > 0 ? threshold : null
+  } catch {
+    return null
+  }
+}
+
+function watchdogCoveragePayload () {
+  // 仅在被 tap-runner spawn 时才补写（这两个 env 由 tap-test-runner.runFile 注入）：
+  // 本地直接 `node -r tap-shim.js x.js` 超时不该在 cwd 留下 stryker-output-<pid>.json 脏文件。
+  const dryRun = process.env.STRYKER_DRY_RUN
+  const activeMutant = process.env.__STRYKER_ACTIVE_MUTANT__
+  if (dryRun === undefined && activeMutant === undefined) return null
+  const payload = {}
+  const hitLimit = process.env.STRYKER_HIT_LIMIT
+  if (hitLimit) {
+    payload.hitLimit = Number(hitLimit)
+    payload.hitCount = 0
+  }
+  if (dryRun === 'true') payload.mutantCoverage = {}
+  return JSON.stringify(payload)
+}
+
+function startFileWatchdog (ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  let Worker
+  try {
+    ({ Worker } = require('node:worker_threads'))
+  } catch {
+    return null // 无 worker_threads（极旧 Node）⇒ 保持无看门狗行为，不阻塞测试
+  }
+  const lines = [
+    'TAP version 13',
+    `not ok 1 - ${testFileName || 'unknown'} # TAP file timeout after ${ms}ms`,
+    '1..1'
+  ].join('\n') + '\n'
+  // 退出边界闸①：exit 事件一开始就置位（prependListener 抢在 hook 的 finalCleanup 之前）；
+  // worker 到点时若已置位 = 主线程已在退出流程中，直接 return（不覆盖 coverage JSON、不强杀）。
+  const exitFlag = new SharedArrayBuffer(4)
+  const exitView = new Int32Array(exitFlag)
+  process.prependListener('exit', () => { Atomics.store(exitView, 0, 1) })
+  // V8 堆上限在**主线程**读（worker 自己的 isolate 有独立堆，读不到主线程已用堆）；RSS 是进程级的，
+  // worker 里 `process.memoryUsage.rss()`（实测 Node 22）能看到主线程分配导致的 RSS 增长。
+  const memoryThreshold = watchdogMemoryThreshold()
+  // 看门狗的两条击杀路径共用同一份 TAP 落盘/退出时序（fatal）：时间线到点，或者 RSS 先逼近堆上限。
+  const workerSource = [
+    "'use strict'",
+    "const { workerData } = require('node:worker_threads')",
+    "const fs = require('node:fs')",
+    'let killed = false',
+    'function fatal (lines) {',
+    '  if (killed) return',
+    '  killed = true',
+    // 闸①：主线程已在 exit 流程（见 startFileWatchdog 的 prependListener）
+    '  if (workerData.exitFlag && Atomics.load(new Int32Array(workerData.exitFlag), 0) !== 0) return',
+    // 闸②：hook 已落盘（能 parse 成对象）⇒ 不写、不强杀；否则可能覆盖成空（dry run 静默 NoCoverage）
+    '  if (workerData.output) {',
+    '    try {',
+    "      const parsed = JSON.parse(fs.readFileSync(workerData.output.file, 'utf8'))",
+    "      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return",
+    '    } catch {}',
+    '  }',
+    // 先把 hook 本应落盘的 coverage JSON 写出来（SIGKILL 不触发 exit 钩子 ⇒ 否则 runFile 读它时 ENOENT）
+    '  if (workerData.output) {',
+    '    try { fs.writeFileSync(workerData.output.file, workerData.output.payload) } catch {}',
+    '  }',
+    '  // stdout 是管道且可能非阻塞：写满时 writeSync 会抛 EAGAIN；直接吞掉会让 tap-runner 收不到 TAP 失败行，\n' +
+    '  // 把看门狗击杀误记成 RuntimeError。这里对 EAGAIN/EINTR 短暂重试，最多 ~500ms。\n' +
+    '  try {\n' +
+    '    const buf = Buffer.from(lines)\n' +
+    '    let off = 0; let spins = 0\n' +
+    '    const sleeper = new Int32Array(new SharedArrayBuffer(4))\n' +
+    '    while (off < buf.length && spins < 1000) {\n' +
+    '      try {\n' +
+    '        const n = fs.writeSync(1, buf, off, buf.length - off)\n' +
+    '        if (n > 0) { off += n; spins = 0 } else break\n' +
+    '      } catch (e) {\n' +
+    '        if (e && (e.code === \'EAGAIN\' || e.code === \'EINTR\')) { Atomics.wait(sleeper, 0, 0, 1); spins++ } else break\n' +
+    '      }\n' +
+    '    }\n' +
+    '  } catch {}',
+    // 看门狗路径不经 exit handler（SIGKILL 前先清掉子进程覆盖私有目录，避免 /tmp 残留）
+    '  if (workerData.diagFd !== null) { try { fs.writeSync(workerData.diagFd, new Date().toISOString() + \' pid=\' + workerData.pid + \' WATCHDOG \' + lines.split(\'\\n\')[1] + \'\\n\') } catch {} }',
+    '  if (workerData.cleanupDir) { try { fs.rmSync(workerData.cleanupDir, { recursive: true, force: true }) } catch {} }',
+    "  try { process.kill(workerData.pid, 'SIGKILL') } catch {}",
+    '}',
+    'setTimeout(() => fatal(workerData.lines), workerData.ms)',
+    'if (workerData.memory && workerData.memory.threshold > 0) {',
+    "  const rssOf = typeof process.memoryUsage.rss === 'function' ? process.memoryUsage.rss : () => process.memoryUsage().rss",
+    '  setInterval(() => {',
+    '    let rss = 0',
+    '    try { rss = rssOf() } catch { return }',
+    '    if (!rss || rss <= workerData.memory.threshold) return',
+    '    const rssMB = Math.round(rss / 1048576)',
+    '    const thresholdMB = Math.round(workerData.memory.threshold / 1048576)',
+    '    fatal("TAP version 13\\nnot ok 1 - " + workerData.fileName + " # TAP file memory limit reached (rss " + rssMB + "MB > " + thresholdMB + "MB)\\n1..1\\n")',
+    '  }, workerData.memory.pollMs)',
+    '}'
+  ].join('\n')
+  let worker
+  try {
+    worker = new Worker(
+      workerSource,
+      // execArgv: [] 必须显式清空：Worker 默认继承 process.execArgv（含 `-r tap-shim.js`），
+      // 否则 shim 会在 worker 里被再次预加载（argv[1] 为空）并抢先产出一个错误的 TAP 点。
+      {
+        eval: true,
+        execArgv: [],
+        // Worker 会按继承的 process.env.NODE_OPTIONS 再预加载一次（实测：缺文件即 worker 启动失败，
+        // 看门狗静默失效 → 同步死循环永远挂住）。看门狗不需要任何预加载，显式清掉 NODE_OPTIONS。
+        env: (() => {
+          const workerEnv = { ...process.env }
+          delete workerEnv.NODE_OPTIONS
+          return workerEnv
+        })(),
+        workerData: {
+          ms,
+          pid: process.pid,
+          lines,
+          fileName: testFileName || 'unknown',
+          diagFd,
+          exitFlag,
+          cleanupDir: childCovDir,
+          memory: memoryThreshold === null ? null : { threshold: memoryThreshold, pollMs: 50 },
+          output: (() => {
+            const payload = watchdogCoveragePayload()
+            return payload === null ? null : { file: coverageJsonName, payload }
+          })()
+        }
+      }
+    )
+    worker.unref()
+    worker.on('error', () => { /* 看门狗自身故障不影响被测文件判定 */ })
+  } catch {
+    return null
+  }
+  return worker
+}
 
 const decision = resolveSkip(testFileName)
 
@@ -286,5 +560,11 @@ if (!testFileName) {
   // （C10-007：空 stdout + exit 0 会被 tap-parser 判 ok:true）。
   const delivered = emitPoint(true, `SKIP ${decision.skip}`)
   process.exit(delivered ? 0 : 1)
+} else {
+  // 看门狗只在真正要执行被测文件时启用；skip/fatal 分支已同步退出，不需要它。
+  const fileTimeoutMs = Number(process.env.XBK_TAP_FILE_TIMEOUT_MS || 0)
+  // 子进程覆盖桥必须在被测文件开始执行前装好（NODE_OPTIONS 传给之后 spawn 的 node 子进程）。
+  installChildCoverageBridge()
+  startFileWatchdog(fileTimeoutMs)
 }
 // 正常路径无需注册任何东西：上方模块加载期注册的单一 exit handler 会在被测文件跑完后投点 + 落记录。

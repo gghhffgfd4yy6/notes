@@ -278,6 +278,9 @@ const check = async (name, fn) => { await fn(); pass++; console.log(`  ✅ ${nam
       copyProject(projDir, ['xbk_utils.js'])
       assert.ok(fs.existsSync(path.join(projDir, 'test_filter.js')), 'test_filter.js 应复制')
       assert.ok(fs.existsSync(path.join(projDir, 'package.json')), 'package.json 应复制')
+      // 依赖指纹夹具：test_ci_skip_suites.js 直接 readFileSync('package-lock.json')。漏拷时该套件在
+      // 沙箱里 ENOENT 红（固定清单以外唯一未覆盖的根文件），evaluate 恒 fail → test_run_mutation_cli 失败。
+      assert.ok(fs.existsSync(path.join(projDir, 'package-lock.json')), 'package-lock.json 应复制（test_ci_skip_suites.js 依赖指纹用例读取它）')
       assert.ok(fs.existsSync(path.join(projDir, 'xbk_utils.js')), 'xbk_utils.js 应复制')
       assert.ok(fs.existsSync(path.join(projDir, 'run_mutation.js')), 'run_mutation.js 应复制（多个单元套件顶层 require 它）')
       assert.ok(fs.existsSync(path.join(projDir, 'CHANGELOG.md')), 'CHANGELOG.md 应复制（test_filter.js 版本一致性用例读取它）')

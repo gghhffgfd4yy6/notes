@@ -1115,6 +1115,11 @@ const SSE_END_WAIT_MS = 10000 // 随后等「客户端读到 close」（与上�
 const SSE_SERIAL_WAIT_MS = SSE_TEARDOWN_WAIT_MS + SSE_END_WAIT_MS
 const WATCHDOG_MARGIN_MS = 5000 // 看门狗在内层上界之外留的余量
 const TEST_TIMEOUT_MS = Math.max(RUN_DEADLINE_MS, SSE_SERIAL_WAIT_MS) + WATCHDOG_MARGIN_MS
+// 本地 HTTP 请求/建连兜底超时（可经 XBK_TEST_HTTP_TIMEOUT_MS 覆盖）：变异体让路由不
+// res.end / 不监听时，request()/listen()/openLiveStream() 不能一直等到 35s 看门狗；
+// 默认 10s 主动断开并报错（生产 LINE_DETAIL/LINE_SEARCH 超时是 8s，测试侧留 2s 余量，
+// 避免正常慢响应先被测试客户端判死；两条挂死用例从 70s+ 降到 ~20s）。
+const HTTP_TIMEOUT_MS = Math.min(Math.max(Number(process.env.XBK_TEST_HTTP_TIMEOUT_MS) || 10000, 1000), 15000)
 // ── C5-067：阈值只能引用常量，不能在用例里复制成裸数 ──
 // 陈旧锁判定阈值由 scripts/console.js 定义但**未导出**（`const FILTER_LOCK_STALE_MS = 10 * 1000`），
 // 测试侧只能持有一份具名常量（下方注释钉住来源），样本则由它派生——旧写法是 3 处裸 11000，
@@ -1178,7 +1183,7 @@ async function aok (name, fn) {
   let timedOut = false
   try {
     const work = Promise.resolve().then(fn)
-    // 看门狗判定超时后 work 仍可能稍后 reject（例如用例内部自己的 8s 等待又失败）；
+    // 看门狗判定超时后 work 仍可能稍后 reject（例如用例内部自己的 HTTP 请求超时又失败）；
     // race 已定局，这里显式吞掉，避免 unhandledRejection 把整个套件带崩、把失败数算错。
     work.catch(() => {})
     await Promise.race([
@@ -2139,17 +2144,47 @@ ok('T-P3 exportRowOf: 五字段白名单 / 缺省回退 / 200 码元截断 / tim
 function listen (server) {
   trackSockets(server)
   liveServers.add(server)
-  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(server.address().port)))
+  return new Promise((resolve, reject) => {
+    let timer = null
+    const clear = () => { if (timer) { realClearTimeout(timer); timer = null } }
+    const onError = (e) => { clear(); server.removeListener('error', onError); reject(e) }
+    server.once('error', onError)
+    timer = realSetTimeout(() => {
+      clear()
+      server.removeListener('error', onError)
+      try { server.close() } catch (e) { /* 尚未 listening */ }
+      reject(new Error(`listen 超时 ${HTTP_TIMEOUT_MS}ms（本地端口未就绪）`))
+    }, HTTP_TIMEOUT_MS)
+    server.listen(0, '127.0.0.1', () => {
+      clear()
+      server.removeListener('error', onError)
+      resolve(server.address().port)
+    })
+  })
 }
 function request (port, method, urlPath, { token, body, headers } = {}) {
   return new Promise((resolve, reject) => {
+    let timer = null
+    const clear = () => { if (timer) { realClearTimeout(timer); timer = null } }
+    const fail = (e) => { clear(); reject(e) }
     const base = token ? { authorization: `Bearer ${token}` } : {}
     const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers: { ...base, ...(headers || {}) } }, (res) => {
       let buf = ''
       res.on('data', c => { buf += c })
-      res.on('end', () => resolve({ status: res.statusCode, text: buf, headers: res.headers, rawHeaders: res.rawHeaders }))
+      res.on('error', fail)
+      res.on('aborted', () => fail(new Error(`HTTP 响应中断：${method} ${urlPath}`)))
+      res.on('end', () => { clear(); resolve({ status: res.statusCode, text: buf, headers: res.headers, rawHeaders: res.rawHeaders }) })
     })
-    req.on('error', reject)
+    req.on('error', (e) => {
+      clear()
+      // 超时路径由 timer 主动 destroy，错误可能是 ECONNRESET/空 message：保留原始 reject 语义
+      if (!req._xbkTimedOut) reject(e)
+    })
+    timer = realSetTimeout(() => {
+      req._xbkTimedOut = true
+      try { req.destroy() } catch (e) { /* 已断开 */ }
+      reject(new Error(`HTTP 请求超时 ${HTTP_TIMEOUT_MS}ms：${method} ${urlPath}`))
+    }, HTTP_TIMEOUT_MS)
     // codeql[js/file-access-to-http]: 测试只向 127.0.0.1 临时 server 发请求，body 为夹具或响应内容，非外发用户文件
     if (body !== undefined) req.write(body)
     req.end()
@@ -2158,13 +2193,26 @@ function request (port, method, urlPath, { token, body, headers } = {}) {
 // 二进制安全请求（gzip/304 用例需要 Buffer，不能用字符串拼接的 request）。
 function requestBuffer (port, method, urlPath, { token, body, headers } = {}) {
   return new Promise((resolve, reject) => {
+    let timer = null
+    const clear = () => { if (timer) { realClearTimeout(timer); timer = null } }
+    const fail = (e) => { clear(); reject(e) }
     const base = token ? { authorization: `Bearer ${token}` } : {}
     const req = http.request({ host: '127.0.0.1', port, method, path: urlPath, headers: { ...base, ...(headers || {}) } }, (res) => {
       const chunks = []
       res.on('data', c => chunks.push(c))
-      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks), headers: res.headers }))
+      res.on('error', fail)
+      res.on('aborted', () => fail(new Error(`HTTP 响应中断：${method} ${urlPath}`)))
+      res.on('end', () => { clear(); resolve({ status: res.statusCode, body: Buffer.concat(chunks), headers: res.headers }) })
     })
-    req.on('error', reject)
+    req.on('error', (e) => {
+      clear()
+      if (!req._xbkTimedOut) reject(e)
+    })
+    timer = realSetTimeout(() => {
+      req._xbkTimedOut = true
+      try { req.destroy() } catch (e) { /* 已断开 */ }
+      reject(new Error(`HTTP 请求超时 ${HTTP_TIMEOUT_MS}ms：${method} ${urlPath}`))
+    }, HTTP_TIMEOUT_MS)
     if (body !== undefined) req.write(body)
     req.end()
   })
@@ -7988,6 +8036,7 @@ async function main () {
     runs.set('1750000000000.9', makeStreamRecord('1750000000000.9'))
     try {
       const sseHeaders = await new Promise((resolve, reject) => {
+        let timer = null
         const req = http.request({
           host: '127.0.0.1',
           port,
@@ -7995,10 +8044,15 @@ async function main () {
           headers: { authorization: `Bearer ${TOKEN}`, 'accept-encoding': 'gzip' }
         }, (res) => {
           const snapshot = { ...res.headers }
+          if (timer) realClearTimeout(timer)
           res.destroy() // 只取响应头：这是长连接，读完头就断，由服务端 teardown 收尾
           resolve(snapshot)
         })
-        req.on('error', reject)
+        req.on('error', (e) => { if (timer) realClearTimeout(timer); reject(e) })
+        timer = realSetTimeout(() => {
+          try { req.destroy() } catch (e) { /* 已断开 */ }
+          reject(new Error(`SSE 响应头超时 ${HTTP_TIMEOUT_MS}ms`))
+        }, HTTP_TIMEOUT_MS)
         req.end()
       })
       assert.match(String(sseHeaders['content-type'] || ''), /text\/event-stream/, 'SSE Content-Type 不变')
@@ -9444,12 +9498,20 @@ async function main () {
     const parts = [full.subarray(0, 15), full.subarray(15)]
     assert.strictEqual(Buffer.concat(parts).equals(full), true, '分片还原自检')
     const body = await new Promise((resolve, reject) => {
+      let timer = null
+      const clear = () => { if (timer) { realClearTimeout(timer); timer = null } }
       const req = http.request({ host: '127.0.0.1', port, method: 'POST', path: '/api/messages/export', headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: `Bearer ${TOKEN}`, 'content-length': full.length } }, (res2) => {
         let buf = ''
         res2.on('data', c => { buf += c })
-        res2.on('end', () => resolve({ status: res2.statusCode, text: buf, headers: res2.headers }))
+        res2.on('error', (e) => { clear(); reject(e) })
+        res2.on('end', () => { clear(); resolve({ status: res2.statusCode, text: buf, headers: res2.headers }) })
       })
-      req.on('error', reject)
+      req.on('error', (e) => { clear(); reject(e) })
+      timer = realSetTimeout(() => {
+        clear()
+        try { req.destroy() } catch (e) { /* 已断开 */ }
+        reject(new Error(`HTTP 分片导出超时 ${HTTP_TIMEOUT_MS}ms`))
+      }, HTTP_TIMEOUT_MS)
       req.write(parts[0])
       // 两次 write 间插 10ms（审查 3.2-MA1）：背靠背 write 会被 Node 客户端合并成单 chunk
       // （分片不存在、新旧实现同绿=假绿）；间隔后服务端稳定收 [15,5] 两个 data 事件，
@@ -9561,6 +9623,8 @@ async function main () {
     const { server } = createConsole({ token: TOKEN, stateDir: dir })
     const port = await listen(server)
     const res = await new Promise((resolve, reject) => {
+      let timer = null
+      const clear = () => { if (timer) { realClearTimeout(timer); timer = null } }
       const req = http.request({
         host: '127.0.0.1',
         port,
@@ -9570,9 +9634,15 @@ async function main () {
       }, (r) => {
         let body = ''
         r.on('data', (c) => { body += c })
-        r.on('end', () => resolve({ status: r.statusCode, text: body }))
+        r.on('error', (e) => { clear(); reject(e) })
+        r.on('end', () => { clear(); resolve({ status: r.statusCode, text: body }) })
       })
-      req.on('error', reject)
+      req.on('error', (e) => { clear(); reject(e) })
+      timer = realSetTimeout(() => {
+        clear()
+        try { req.destroy() } catch (e) { /* 已断开 */ }
+        reject(new Error(`/trigger 超限分片请求超时 ${HTTP_TIMEOUT_MS}ms`))
+      }, HTTP_TIMEOUT_MS)
       const chunk = 'x'.repeat(3000)
       req.write('action=run&pad=')
       setTimeout(() => req.write(chunk), 20)
@@ -10027,11 +10097,17 @@ async function main () {
     const port = await listen(server)
     runs.set('1750000000000.9', makeStreamRecord('1750000000000.9'))
     const head = await new Promise((resolve, reject) => {
+      let timer = null
       const req = http.request({ host: '127.0.0.1', port, path: '/api/runs/stream?id=1750000000000.9', headers: { authorization: `Bearer ${TOKEN}` } }, (res) => {
         res.once('data', () => {}) // 触发头到达即可
+        if (timer) realClearTimeout(timer)
         resolve(res)
       })
-      req.on('error', reject)
+      req.on('error', (e) => { if (timer) realClearTimeout(timer); reject(e) })
+      timer = realSetTimeout(() => {
+        try { req.destroy() } catch (e) { /* 已断开 */ }
+        reject(new Error(`SSE 响应头超时 ${HTTP_TIMEOUT_MS}ms`))
+      }, HTTP_TIMEOUT_MS)
       req.end()
     })
     assert.ok(head.headers['content-type'].startsWith('text/event-stream'), 'content-type 前缀 event-stream')
@@ -10267,11 +10343,17 @@ async function main () {
     while (Date.now() < deadline && sseConnections.size >= SSE_MAX_CONNECTIONS) await new Promise((_resolve) => setTimeout(_resolve, 25))
     // 重开探测不能用 request()（它会等响应体 end——SSE 有心跳永不 end）：只读响应头。
     const reopen = await new Promise((resolve, reject) => {
+      let timer = null
       const req = http.request({ host: '127.0.0.1', port, path: '/api/runs/stream?id=1750000000000.9&probe=reopen', headers: { authorization: `Bearer ${TOKEN}` } }, (res) => {
         res.once('data', () => {})
+        if (timer) realClearTimeout(timer)
         resolve(res)
       })
-      req.on('error', reject)
+      req.on('error', (e) => { if (timer) realClearTimeout(timer); reject(e) })
+      timer = realSetTimeout(() => {
+        try { req.destroy() } catch (e) { /* 已断开 */ }
+        reject(new Error(`SSE 重开探测超时 ${HTTP_TIMEOUT_MS}ms`))
+      }, HTTP_TIMEOUT_MS)
       req.end()
     })
     assert.strictEqual(reopen.statusCode, 200, '关 1 条后可再开')
@@ -10429,16 +10511,33 @@ async function main () {
   // ── v3.374 全站 SSE 通知（/api/stream）：变化才推、连接上限、收尾不挂 ──
   // 只读响应头就返回的建连器：这条流永不 end（靠心跳与 tick），request() 会一直等下去。
   const openLiveStream = (port) => new Promise((resolve, reject) => {
+    let done = false
+    let timer = null
     const req = http.request({
       host: '127.0.0.1',
       port,
       path: '/api/stream',
       headers: { authorization: 'Bearer ' + TOKEN }
     }, (res) => {
+      if (done) { try { res.destroy() } catch (e) { /* 已断 */ } return }
+      done = true
+      if (timer) realClearTimeout(timer)
       res.on('data', () => {}) // 保持流动，别让内核缓冲把服务端 write 卡成 false
+      res.on('error', () => {}) // 收尾主动 destroy 时的 ECONNRESET 不拖垮进程
       resolve({ status: res.statusCode, headers: res.headers, destroy: () => { try { req.destroy() } catch (e) { /* 已断 */ } } })
     })
-    req.on('error', reject)
+    req.on('error', (e) => {
+      if (done) return
+      done = true
+      if (timer) realClearTimeout(timer)
+      reject(e)
+    })
+    timer = realSetTimeout(() => {
+      if (done) return
+      done = true
+      try { req.destroy() } catch (e) { /* 已断 */ }
+      reject(new Error(`openLiveStream 超时 ${HTTP_TIMEOUT_MS}ms（响应头未到达）`))
+    }, HTTP_TIMEOUT_MS)
     req.end()
   })
   const until = async (fn, ms = 3000) => {
@@ -10520,11 +10619,19 @@ async function main () {
     assert.strictEqual(a.events.filter((e) => e.event === 'tick').length, 1, '一次变化只推一帧（A）')
     assert.strictEqual(b.events.filter((e) => e.event === 'tick').length, 1, '一次变化只推一帧（B）')
     // 补到 20 条再试第 21 条：上限值取实现常量，改小/改大都得同步这里的语义。
+    // 上限保护：断言语义不变（20 条满员），但循环必须有最大尝试数 + 时间上限——
+    // 旧 while 在「连接没进 Set / 上限被改坏」时无界自旋，看门狗判超时后它仍在后台跑。
     const extra = []
-    while (streamClients.size < SSE_STREAM_MAX_CONNECTIONS) {
+    const openDeadline = Date.now() + SSE_TEARDOWN_WAIT_MS
+    const maxOpenAttempts = SSE_STREAM_MAX_CONNECTIONS + 1
+    for (let attempt = 0; streamClients.size < SSE_STREAM_MAX_CONNECTIONS && attempt < maxOpenAttempts && Date.now() < openDeadline; attempt++) {
       const c = await openLiveStream(port)
       assert.strictEqual(c.status, 200, '上限内必须 200')
       extra.push(c)
+    }
+    if (streamClients.size < SSE_STREAM_MAX_CONNECTIONS) {
+      for (const c of extra) c.destroy()
+      assert.fail(`SSE 连接数未达上限：${streamClients.size}/${SSE_STREAM_MAX_CONNECTIONS}（已试 ${extra.length} 次，上限/时间保护触发）`)
     }
     assert.strictEqual(streamClients.size, 20, '满员 20 条')
     // 超限探测必须只读响应头：万一把闸写错成放行，request() 会一直等这条永不完结的流，
@@ -20932,6 +21039,7 @@ async function main () {
     const port = await listen(server)
     runs.set('1750000000000.9', makeStreamRecord('1750000000000.9'))
     const headerOf = (urlPath) => new Promise((resolve, reject) => {
+      let timer = null
       const req = http.request({
         host: '127.0.0.1',
         port,
@@ -20940,10 +21048,15 @@ async function main () {
         headers: { authorization: 'Bearer ' + TOKEN, 'accept-encoding': 'gzip, deflate, br' }
       }, (res) => {
         const snapshot = { status: res.statusCode, headers: { ...res.headers } }
+        if (timer) realClearTimeout(timer)
         res.destroy() // 长连接：只取响应头，由服务端 teardown 收尾
         resolve(snapshot)
       })
-      req.on('error', reject)
+      req.on('error', (e) => { if (timer) realClearTimeout(timer); reject(e) })
+      timer = realSetTimeout(() => {
+        try { req.destroy() } catch (e) { /* 已断开 */ }
+        reject(new Error(`SSE 响应头探测超时 ${HTTP_TIMEOUT_MS}ms`))
+      }, HTTP_TIMEOUT_MS)
       req.end()
     })
     for (const [name, urlPath] of [['/api/stream', '/api/stream'], ['/api/runs/stream', '/api/runs/stream?id=1750000000000.9&since=0']]) {

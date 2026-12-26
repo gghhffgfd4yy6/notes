@@ -185,6 +185,7 @@ assert.deepStrictEqual(staleExemptions, [],
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-shim-'))
     fs.mkdirSync(path.join(dir, 'scripts'))
     fs.copyFileSync(path.join(ROOT, 'scripts', 'tap-shim.js'), path.join(dir, 'scripts', 'tap-shim.js'))
+    fs.copyFileSync(path.join(ROOT, 'scripts', 'tap-shim-cov.js'), path.join(dir, 'scripts', 'tap-shim-cov.js'))
     if (withRegistry) fs.writeFileSync(path.join(dir, 'test_suites.js'), SANDBOX_REGISTRY)
     return dir
   }
@@ -282,6 +283,237 @@ assert.deepStrictEqual(staleExemptions, [],
     fs.rmSync(noRegDir, { recursive: true, force: true })
   }
   console.log('✅ tap-shim 运行期契约：stdout 只留 TAP / 四类跳过判定（含正文不得执行）/ argv 缺失响亮失败 / 注册表不可读 fail-closed')
+}
+
+// ============================================================
+// 子进程覆盖桥（scripts/tap-child-coverage-bridge.js + scripts/tap-shim.js）执行级契约：
+//   背景：tap-runner 只把覆盖率 hook 预加载到**被测文件进程**；测试文件自己 spawn 的 node 子进程
+//   （如 `test_utils_pure.js` 的 `execFileSync(node, ['-e', probe])` 里 require('./xbk_function_v3')）
+//   不带 hook ⇒ perTest 归因不到 ⇒ TAP 档判 NoCoverage 且不跑任何测试（A5 量化丢 19 个击杀）。
+//   桥的做法：shim 在 dry run 里把 `--require <bridge>` 追加进 NODE_OPTIONS（子进程继承）并建私有
+//   临时目录；子进程退出时把自己的 mutantCoverage 写到 `<pid>-<tid>.json`（主线程 tid=0；worker_threads 与主进程同 pid，只按 pid 会互覆盖）；父进程退出时按 mutation id
+//   累加合并进自己的 stryker-output-<pid>.json，再清理临时目录。
+// 这里用**真实 tap-runner 的 hook.cjs**（与生产被 `-r` 预加载的那个文件同一份）跑沙箱，逐项锁定：
+//   ① 子进程覆盖被合并（父子/孙进程各自 pid 写文件；同 mutant 累加、perTest 按 testId 分桶）；
+//   ② 没桥会丢（子进程 env 去掉 NODE_OPTIONS ⇒ 只有父进程覆盖，证明桥是恢复来源、不是巧合）；
+//   ③ 不同 pid/并发安全（两个子进程并发写目录，互不覆盖）；
+//   ④ 临时文件清理（退出后私有目录与 TMPDIR 下都不残留）。
+// ============================================================
+{
+  const TAP_HOOK = path.join(ROOT, 'node_modules', '@stryker-mutator', 'tap-runner', 'dist', 'src', 'setup', 'hook.cjs')
+  assert.ok(fs.existsSync(TAP_HOOK), '需要真实 @stryker-mutator/tap-runner 的 hook.cjs（与生产 -r 预加载同源）')
+  const BRIDGE = path.join(ROOT, 'scripts', 'tap-child-coverage-bridge.js')
+  assert.ok(fs.existsSync(BRIDGE), 'scripts/tap-child-coverage-bridge.js 必须存在')
+  const BRIDGE_REGISTRY = "module.exports = { SUITES: [{ name: '覆盖桥', file: 'test_stub_plain.js', desc: '子进程覆盖桥探针' }, { name: '嵌套 shim', file: 'nested.js', desc: '嵌套 shim 探针' }] }\n"
+
+  const PARENT = `'use strict'
+const cp = require('node:child_process')
+const fs = require('node:fs')
+const path = require('node:path')
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = global[ns] = global[ns] || {}
+const cov = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+cov.static.parent = 1
+cov.static.shared = 1
+cov.perTest['t-parent'] = { p: 5 }
+if (process.env.XBK_PROBE_DIR_OUT) fs.writeFileSync(process.env.XBK_PROBE_DIR_OUT, JSON.stringify({ dir: process.env.XBK_TAP_CHILD_COV_DIR || '' }))
+const scenario = process.env.XBK_PROBE_SCENARIO
+if (scenario === 'merge') {
+  const r = cp.spawnSync(process.execPath, [path.join(__dirname, 'child1.js')], { encoding: 'utf8' })
+  if (r.status !== 0) process.exitCode = 1
+} else if (scenario === 'nobridge') {
+  const env = { ...process.env, NODE_OPTIONS: '' }
+  const r = cp.spawnSync(process.execPath, [path.join(__dirname, 'child1.js')], { env, encoding: 'utf8' })
+  if (r.status !== 0) process.exitCode = 1
+} else if (scenario === 'concurrent') {
+  let pending = 2
+  let failed = false
+  const done = (err) => { if (err) failed = true; if (--pending === 0) process.exitCode = failed ? 1 : 0 }
+  cp.execFile(process.execPath, [path.join(__dirname, 'c1.js')], done)
+  cp.execFile(process.execPath, [path.join(__dirname, 'c2.js')], done)
+} else if (scenario === 'worker') {
+  // 必须让**已加载桥**的进程再 new Worker：本进程（测试文件）由 tap-shim 启动，自身并未 require 桥
+  // （桥只经 NODE_OPTIONS 注入它 spawn 的 node 子进程）。若在这里直接 new Worker，主线程与 worker 都
+  // 不写桥文件，根本不会发生同名碰撞 ⇒ 把桥改回只按 pid 命名用例仍会绿（无法证伪）。
+  // 因此 spawn 一个继承 NODE_OPTIONS（含桥）的 worker_host.js，由它主线程 + Worker 各写一份覆盖。
+  const r = cp.spawnSync(process.execPath, [path.join(__dirname, 'worker_host.js')], { encoding: 'utf8' })
+  if (r.status !== 0) process.exitCode = 1
+} else if (scenario === 'nested') {
+  const r = cp.spawnSync(process.execPath, ['-r', path.join(__dirname, 'scripts', 'tap-shim.js'), path.join(__dirname, 'nested.js')], { encoding: 'utf8' })
+  if (r.status !== 0) process.exitCode = 1
+}
+`
+  const CHILD1 = `'use strict'
+const cp = require('node:child_process')
+const path = require('node:path')
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = global[ns] = global[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.child = 2
+c.static.shared = 3
+c.perTest['t-child'] = { c: 4 }
+const r = cp.spawnSync(process.execPath, [path.join(__dirname, 'grand.js')], { encoding: 'utf8' })
+if (r.status !== 0) process.exitCode = 1
+`
+  const GRAND = `'use strict'
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = global[ns] = global[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.grand = 5
+`
+  const cChild = (shared, only) => `'use strict'
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = global[ns] = global[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.shared = ${shared}
+c.static.${only} = ${shared / 10}
+`
+  // worker_threads 场景：桥接子进程的主线程（threadId=0，childMain）与它 new 的 Worker（threadId=1，
+  // worker）**同 pid**。桥必须写成 <pid>-0.json / <pid>-1.json，否则两者同名互覆盖（旧形态只按 pid）。
+  const WORKER_HOST = `'use strict'
+const path = require('node:path')
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = globalThis[ns] = globalThis[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.childMain = 8
+const { Worker } = require('node:worker_threads')
+// execArgv: [] —— 继承的 execArgv 在真实运行里含 -r hook.cjs / -r tap-shim.js（无 argv[1] 会被 shim
+// 判「argv 缺失」）；本场景只关心 NODE_OPTIONS 里的桥（会应用到 worker）。
+const w = new Worker(path.join(__dirname, 'worker_child.js'), { execArgv: [] })
+w.on('error', () => { process.exitCode = 1 })
+`
+  const WORKER_CHILD = `'use strict'
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = globalThis[ns] = globalThis[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.worker = 6
+`
+  // 嵌套 shim 场景：外层测试进程 spawn 一个 `-r tap-shim.js` 的 node 子进程（继承
+  // XBK_TAP_CHILD_COV_DIR + NODE_OPTIONS bridge）；它自己再 spawn 孙进程。嵌套 shim 不得
+  // 新建第二个 xbk-tap-cov-* 目录（否则孙进程覆盖写新目录、随清理丢失）。
+  const NESTED = `'use strict'
+const cp = require('node:child_process')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = globalThis[ns] = globalThis[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.nested = 7
+fs.writeFileSync(path.join(__dirname, 'nested-dirs.json'), JSON.stringify({
+  count: fs.readdirSync(os.tmpdir()).filter(n => n.startsWith('xbk-tap-cov-')).length
+}))
+const r = cp.spawnSync(process.execPath, [path.join(__dirname, 'grandNested.js')], { encoding: 'utf8' })
+if (r.status !== 0) process.exitCode = 1
+`
+  const GRAND_NESTED = `'use strict'
+const ns = process.env.STRYKER_NAMESPACE || '__stryker__'
+const g = globalThis[ns] = globalThis[ns] || {}
+const c = g.mutantCoverage = g.mutantCoverage || { static: {}, perTest: {} }
+c.static.grandNested = 9
+`
+  let lastNestedDirCount = null
+
+  const runBridgeScenario = (scenario) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-bridge-'))
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'xbk-tap-cov-tmp-'))
+    const dirOut = path.join(dir, 'covdir.txt')
+    try {
+      fs.mkdirSync(path.join(dir, 'scripts'))
+      fs.copyFileSync(path.join(ROOT, 'scripts', 'tap-shim.js'), path.join(dir, 'scripts', 'tap-shim.js'))
+      fs.copyFileSync(path.join(ROOT, 'scripts', 'tap-shim-cov.js'), path.join(dir, 'scripts', 'tap-shim-cov.js'))
+      fs.copyFileSync(BRIDGE, path.join(dir, 'scripts', 'tap-child-coverage-bridge.js'))
+      fs.writeFileSync(path.join(dir, 'test_suites.js'), BRIDGE_REGISTRY)
+      fs.writeFileSync(path.join(dir, 'test_stub_plain.js'), PARENT)
+      fs.writeFileSync(path.join(dir, 'child1.js'), CHILD1)
+      fs.writeFileSync(path.join(dir, 'grand.js'), GRAND)
+      fs.writeFileSync(path.join(dir, 'c1.js'), cChild(10, 'one'))
+      fs.writeFileSync(path.join(dir, 'c2.js'), cChild(20, 'two'))
+      fs.writeFileSync(path.join(dir, 'worker_host.js'), WORKER_HOST)
+      fs.writeFileSync(path.join(dir, 'worker_child.js'), WORKER_CHILD)
+      fs.writeFileSync(path.join(dir, 'nested.js'), NESTED)
+      fs.writeFileSync(path.join(dir, 'grandNested.js'), GRAND_NESTED)
+      const env = { ...process.env }
+      for (const k of ['NODE_OPTIONS', 'SKIP_SUITES', 'STRYKER_DRY_RUN', 'STRYKER_NAMESPACE', 'XBK_TAP_CHILD_COV_DIR', 'XBK_TAP_POINTS_LOG', 'XBK_PROBE_DIR_OUT', 'XBK_PROBE_SCENARIO']) delete env[k]
+      Object.assign(env, {
+        TMPDIR: tmpRoot,
+        STRYKER_DRY_RUN: 'true',
+        STRYKER_NAMESPACE: '__stryker__',
+        SKIP_SUITES: '',
+        XBK_PROBE_SCENARIO: scenario,
+        XBK_PROBE_DIR_OUT: dirOut
+      })
+      const r = spawnSync(process.execPath, ['-r', TAP_HOOK, '-r', path.join(dir, 'scripts', 'tap-shim.js'), path.join(dir, 'test_stub_plain.js')],
+        { cwd: dir, env, encoding: 'utf8', timeout: 30000, killSignal: 'SIGKILL' })
+      assert.ok(!r.error && !r.signal,
+        `覆盖桥探针未正常收场（error=${r.error && r.error.code} signal=${r.signal}）：挂死/被强杀必须明确失败`)
+      assert.strictEqual(r.status, 0, `${scenario}：覆盖桥探针必须 exit 0（stderr：${r.stderr}）`)
+      if (scenario === 'nested') {
+        lastNestedDirCount = JSON.parse(fs.readFileSync(path.join(dir, 'nested-dirs.json'), 'utf8')).count
+      }
+      const out = JSON.parse(fs.readFileSync(path.join(dir, `stryker-output-${r.pid}.json`), 'utf8'))
+      assert.strictEqual(out.tapPoints, 1, `${scenario}：正常路径必须投出 1 个 TAP 点`)
+      const covDir = JSON.parse(fs.readFileSync(dirOut, 'utf8')).dir
+      assert.ok(covDir.startsWith(tmpRoot + path.sep),
+        `${scenario}：子进程覆盖桥临时目录必须在 os.tmpdir()（继承的 TMPDIR）下，实际 ${covDir}`)
+      assert.strictEqual(fs.existsSync(covDir), false,
+        `${scenario}：退出后必须清理子进程覆盖临时目录（否则每文件 × 每进程泄漏 xbk-tap-cov-*）`)
+      assert.deepStrictEqual(fs.readdirSync(tmpRoot), [], `${scenario}：TMPDIR 下不得残留临时文件`)
+      return out.mutantCoverage
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  }
+
+  // ① 子进程（含孙进程）覆盖必须并入父进程 output，按 mutation id 累加；perTest 按 testId 分开
+  const merged = runBridgeScenario('merge')
+  assert.ok(merged && typeof merged === 'object', '合并后必须有 mutantCoverage')
+  assert.strictEqual(merged.static.parent, 1, '父进程自身覆盖不得丢')
+  assert.strictEqual(merged.static.child, 2, '子进程 static 覆盖必须被合并')
+  assert.strictEqual(merged.static.grand, 5, '孙进程 static 覆盖必须被合并（NODE_OPTIONS 递归继承）')
+  assert.strictEqual(merged.static.shared, 4,
+    '父子命中同一 mutant 必须累加（父 1 + 子 3 = 4）：覆盖成 3 或 6 都是错（丢父/重复计数）')
+  assert.deepStrictEqual(merged.perTest['t-parent'], { p: 5 }, '父进程 perTest 必须保留在原 testId 桶')
+  assert.deepStrictEqual(merged.perTest['t-child'], { c: 4 },
+    '子进程 perTest 必须按自己的 testId 并入，不得混进 static 或父 testId 桶')
+
+  // ② 没桥会丢：子进程 env 去掉 NODE_OPTIONS ⇒ 子/孙覆盖全部不可见（旧行为），父覆盖仍在
+  const noBridge = runBridgeScenario('nobridge')
+  assert.strictEqual(noBridge.static.parent, 1, '没桥时父进程自身覆盖照常')
+  assert.strictEqual(noBridge.static.shared, 1, '子进程未加载桥时其 shared 命中不得出现在父输出（证明桥才是来源）')
+  assert.strictEqual(noBridge.static.child, undefined, '子进程未加载桥时 child 覆盖必须缺失')
+  assert.strictEqual(noBridge.static.grand, undefined, '孙进程未加载桥时 grand 覆盖必须缺失')
+  assert.strictEqual(noBridge.perTest['t-child'], undefined, '子进程未加载桥时 perTest 也必须缺失')
+
+  // ③ 不同 pid 并发写：两个子进程同时退出各写 <pid>-<tid>.json，互不覆盖，父进程全部合并
+  const concurrent = runBridgeScenario('concurrent')
+  assert.strictEqual(concurrent.static.shared, 31,
+    '并发子进程对同一 mutant 的命中必须全部累加（父 1 + 子 10 + 子 20 = 31）')
+  assert.strictEqual(concurrent.static.one, 1, '并发子进程 1 的覆盖必须保留')
+  assert.strictEqual(concurrent.static.two, 2, '并发子进程 2 的覆盖必须保留')
+
+  // ④ worker_threads 同 pid：**桥接子进程**主线程 + 其 Worker 两份覆盖都必须被父进程合并
+  //    （文件名 <pid>-<tid>.json，主线程 tid=0）。子进程经 NODE_OPTIONS 加载桥 ⇒ 若桥退回只按 pid 命名，
+  //    两个 exit handler 会写同一个 <pid>.json 互相覆盖，下面任一断言必红。
+  const worked = runBridgeScenario('worker')
+  assert.strictEqual(worked.static.parent, 1, 'worker 场景下父进程自身覆盖不得丢')
+  assert.strictEqual(worked.static.childMain, 8,
+    '桥接子进程主线程（<pid>-0.json）的 static 覆盖必须被合并：只按 pid 命名会与同 pid 的 Worker 互覆盖')
+  assert.strictEqual(worked.static.worker, 6,
+    '同一桥接子进程内 worker 线程（<pid>-1.json，threadId=1）的覆盖必须被合并：只按 pid 命名会与主线程互覆盖丢一份')
+  assert.strictEqual(worked.static.shared, 1, 'worker 场景下父进程 shared 仍需保留')
+
+  // ⑤ 嵌套 shim：已继承目录+bridge 的子进程再加载 shim ⇒ 复用外层目录（不建 D2、不属主清理），
+  //    孙进程覆盖必须进外层合并结果。
+  const nested = runBridgeScenario('nested')
+  assert.strictEqual(lastNestedDirCount, 1,
+    `嵌套 shim 不得新建第二个 xbk-tap-cov-* 目录（实测 ${lastNestedDirCount} 个）：新建会让孙进程覆盖落进 D2 并随清理丢失`)
+  assert.strictEqual(nested.static.nested, 7, '嵌套 shim 进程自身覆盖必须进外层合并')
+  assert.strictEqual(nested.static.grandNested, 9,
+    '嵌套 shim 的孙进程覆盖必须写进外层目录并被外层合并（复用现有目录、不接管清理）')
+
+  console.log('✅ 子进程覆盖桥：子/孙进程覆盖合并与累加（static/perTest 分桶）、没桥即丢、并发/不同 pid 安全、worker_threads 同 pid 双份覆盖、嵌套 shim 复用外层目录、临时目录清理均已锁定')
 }
 
 console.log(`✅ 根目录 ${diskTestFiles.length} 个 test_*.js 与 SUITES ${registeredFiles.length} 条注册双向一致（白名单 ${REGISTRY_EXEMPTIONS.length} 个：${REGISTRY_EXEMPTIONS.join(', ')}）`)

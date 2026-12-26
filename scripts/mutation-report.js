@@ -15,9 +15,11 @@ const { readReportJson, writeStrippedReport, resolveMaxReportBytes } = require('
 const EXPECTED_SEGMENTS = Object.freeze([
   'v3-entry', 'app', 'filter', 'formatter', 'message-store', 'network', 'pusher', 'rules', 'utils',
   'sendnotify-part1', 'sendnotify-part2',
-  'failure-policy', 'storage', 'agents', 'http', 'loop', 'qinglong-push-part1', 'qinglong-push-part2', 'check-deps', 'status',
+  'failure-policy', 'storage-part1', 'storage-part2', 'agents', 'http', 'loop',
+  'qinglong-push-part1', 'qinglong-push-part2', 'qinglong-push-part3', 'qinglong-push-part4',
+  'check-deps-part1', 'check-deps-part2', 'check-deps-part3', 'status',
   'console-part1', 'console-part2', 'console-part3', 'console-part4', 'console-part5', 'console-part6', 'console-part7', 'console-part8', 'console-part9', 'console-part10', 'console-part11', 'console-part12', 'console-part13',
-  'filter-store', 'state-schema', 'batch-pure'
+  'filter-store-part1', 'filter-store-part2', 'filter-store-part3', 'state-schema', 'batch-pure'
 ])
 
 // stryker 报告的合法变异状态——权威来源是本仓已安装的 mutation-testing-report-schema 里
@@ -494,12 +496,12 @@ function writeReuseMeta (options) {
 }
 
 // ===== runner 档位：逐段披露「该段走哪个 stryker 配置」=========================================
-// 背景（独立审查 A2 · F-2）：PR-1 起 mutation.yml 的矩阵**逐段**用 `config` 选 runner——31 段走
-// `stryker.tap.config.js`（`coverageAnalysis:'perTest'`，会产出 NoCoverage），5 段留在
+// 背景（独立审查 A2 · F-2）：PR-1 起 mutation.yml 的矩阵**逐段**用 `config` 选 runner——36 段走
+// `stryker.tap.config.js`（`coverageAnalysis:'perTest'`，会产出 NoCoverage），9 段留在
 // `stryker.config.js`（command 档，`coverageAnalysis:'off'`）。command 档**结构上不产出 NoCoverage**
 // （见 mutation.yml 的矩阵注释与 .local/cmd-arts 的同段对照：`{'Killed':369,'Survived':75,'Timeout':1}`
-// 里根本没有 NoCoverage 状态）⇒ 这 5 段的 `无覆盖` 恒为 0 是 **runner 的盲区**，不是「已全部覆盖」。
-// 不披露 runner 会怎样：这 5 段上新增的 `covered 口径` 必然等于 `分数`（分母相同），再配上表下
+// 里根本没有 NoCoverage 状态）⇒ 这 9 段的 `无覆盖` 恒为 0 是 **runner 的盲区**，不是「已全部覆盖」。
+// 不披露 runner 会怎样：这 9 段上新增的 `covered 口径` 必然等于 `分数`（分母相同），再配上表下
 // 「NC=0 ⇒ 两列相等」的说明，读者会把「runner 看不见覆盖」读成「不存在未覆盖区域」——与本 PR
 // 「让不诚实的可见性浮出来」的立意相反。故日报必须**逐段**披露 runner 档位。
 //
@@ -720,9 +722,16 @@ function readTimeoutStats (dir, expectedTimeout) {
     if (!Number.isInteger(obj[k]) || obj[k] < 0) return null
   }
   if (obj.hang + obj.hitLimit + obj.other !== obj.total) return null
+  // watchdog（可选，旧文件没有）：Killed 但 statusReason 命中看门狗标记（`TAP file timeout after` 时间线
+  // 或 `TAP file memory limit reached` 内存线）的变异体数。
+  // 它不计入 total（total 必须与报告里的 Timeout 数交叉校验），日报在「真挂死」列把它与 hang 合并。
+  const watchdog = obj.watchdog === undefined ? 0 : obj.watchdog
+  if (!Number.isInteger(watchdog) || watchdog < 0) return null
   // 与报告交叉校验：取证是另一个进程的另一份文件，对不上就说明它不属于这份报告（或已过期）
   if (Number.isInteger(expectedTimeout) && expectedTimeout !== obj.total) return null
-  return { total: obj.total, hang: obj.hang, hitLimit: obj.hitLimit, other: obj.other }
+  const stats = { total: obj.total, hang: obj.hang, hitLimit: obj.hitLimit, other: obj.other }
+  if (watchdog > 0) stats.watchdog = watchdog
+  return stats
 }
 
 /**
@@ -1083,6 +1092,8 @@ function formatCovered (r) {
 
 /**
  * `真挂死` / `上限触发` 单元格（Timeout 按 statusReason 分类，取证来自 timeout-stats.json）。
+ * `真挂死` 另外合并 `watchdog`（Killed 但 statusReason 命中 `TAP file timeout after` / `TAP file memory limit reached`：
+ * 看门狗先于 Stryker 的 Timeout 结算）；其余两类仍只来自 Timeout。
  *
  * 三态，刻意不合并：
  *   * 该段 `超时` = 0 ⇒ `0`（报告本身就证明没有 Timeout，不需要取证文件）；
@@ -1095,8 +1106,13 @@ function formatCovered (r) {
  * @returns {string} 单元格文本
  */
 function timeoutKindCell (r, key) {
-  if (!(r.timeout > 0)) return '0'
+  if (!(r.timeout > 0) && !(key === 'hang' && r.timeoutStats && r.timeoutStats.watchdog > 0)) return '0'
   if (!r.timeoutStats) return NO_COVERAGE_PLACEHOLDER
+  // `真挂死` 合并两类：Timeout 无 reason（Stryker 结算）+ Killed 但 statusReason 命中看门狗
+  // （per-file 看门狗先触发，tap-runner 记文件失败）。后者不在 `超时` 列里，故该列可能大于 `超时`。
+  if (key === 'hang' && Number.isInteger(r.timeoutStats.watchdog)) {
+    return String(r.timeoutStats[key] + r.timeoutStats.watchdog)
+  }
   return String(r.timeoutStats[key])
 }
 
@@ -1187,7 +1203,7 @@ function _renderSegmentTable (results) {
     // 有 Timeout 却没有取证 ⇒ 该段两列显示 `—`，并计入合计的「无取证段数」（绝不静默当 0）
     if (r.timeout > 0 && !r.timeoutStats) noStatsSegs++
     if (r.timeoutStats) {
-      tHang += r.timeoutStats.hang
+      tHang += r.timeoutStats.hang + (r.timeoutStats.watchdog || 0)
       tHitLimit += r.timeoutStats.hitLimit
       tOther += r.timeoutStats.other
     }
@@ -1257,9 +1273,11 @@ function _renderTimeoutScopeNote (results) {
     : '本机读不到 mutation.yml 矩阵 ⇒ 该列显示 `—`（不猜取值）。'
   return [
     '',
-    '> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）；' +
+    '> **超时三类**：`真挂死` = Timeout 且 statusReason 为空（TimeoutDecorator 杀掉，变异体跑不动）**或** ' +
+    'Killed 且 statusReason 命中 `TAP file timeout after` / `TAP file memory limit reached`（per-file 看门狗先触发，tap-runner 记该文件失败）；' +
     '`上限触发` = Timeout 且 statusReason 以 `Hit limit reached` 开头（tap-runner 的命中上限 `(n/m)`）；' +
     '其余非空 reason 归第三类 `其他超时`（不在两列里，只在 `超时` 格括号内注明）。' +
+    '⚠️ 看门狗计入的变异体 status 是 Killed、**不在 `超时` 列** ⇒ `真挂死` 可能大于 `超时`，差额就是看门狗先触发的数。' +
     '取证 = 段 job 的 fail-closed 守卫在**剥离 statusReason 之前**落盘的 `timeout-stats.json`（随 artifact 到汇总 job）；' +
     '`—` = 该段**有 Timeout 但没有可用取证**（文件缺失/非法/与报告计数不符），**不得读作 0**。' +
     (missing.length > 0 ? `本次缺取证：${missing.join('、')}。` : '') +
@@ -1287,10 +1305,10 @@ function _renderTimeoutScopeNote (results) {
  *   * 对照组：删掉 inc.json 后用同一 `--mutate "src.js:1-3"` 全量跑 ⇒ 报告恰好 6 个。
  * 该场景在本仓可达（两条机制叠加，**都不要求「源文件完全没变」**）：① `mutation.yml`「恢复增量缓存」
  * step 的 `key:` / `restore-keys:`（该文件是唯一权威，此处不复述）——缓存 key 是
- * `stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js)>-deps-<hashFiles(package-lock.json)>-src-<hashFiles(matrix.src)>`
- * （**不含 mutate 范围**；`matrix.src` 的 hash 是源文件指纹），而 `restore-keys` 是带**同一段名 + 同一档位名 +
- * 同一配置指纹 + 同一依赖指纹**、但不含 `src` 指纹的兜底前缀：
- * `stryker-<同一段>-cfg-<同一档位>-<同一配置指纹>-deps-<同一依赖指纹>-`
+ * `stryker-<段>-cfg-<matrix.config 档位>-<hashFiles(stryker.config.js, stryker.tap.config.js, scripts/tap-shim.js, scripts/tap-shim-cov.js, scripts/tap-child-coverage-bridge.js)>-deps-<steps.deps-fingerprint.outputs.hash>-rng-<matrix.mutate>-src-<hashFiles(matrix.src)>`
+ * （含 mutate 范围；`matrix.src` 的 hash 是源文件指纹），而 `restore-keys` 是带**同一段名 + 同一档位名 +
+ * 同一配置指纹 + 同一依赖指纹 + 同一 mutate 范围**、但不含 `src` 指纹的兜底前缀：
+ * `stryker-<同一段>-cfg-<同一档位>-<同一配置指纹>-deps-<同一依赖指纹>-rng-<同一 mutate 范围>-`
  * ⇒ 主 key 因源文件指纹变化而未命中时，restore-prefix 不含 `src`，仍会恢复**同段同档配置**的最近一条
  * 同前缀缓存，旧 `reports/inc-<段>.json` 照样回到工作树；
  * ② 本仓要求大文件增长时**重拆 matrix 的 mutate 行段**（AGENTS.md）⇒ 旧 inc 里落在新范围之外的变异体

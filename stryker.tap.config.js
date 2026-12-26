@@ -27,7 +27,7 @@ if (inheritedSkipSuites) {
 // 由 .github/workflows/mutation.yml 的「变异测试」step 以位置参数加载
 // （Stryker 10 的 configFile 是**位置参数**，没有 --configFile 选项——实测见 .local/g1-smoke/REPORT.md 坑 1）：
 //   npx stryker run stryker.tap.config.js --mutate "<段>" --incremental \
-//     --incrementalFile reports/inc-<段>.json --concurrency 8 --fileLogLevel info
+//     --incrementalFile reports/inc-<段>.json --concurrency 6 --fileLogLevel info
 //
 // 分叉（**有意为之，不是遗漏**）：本地 `npm run test:mutation` 仍走 command 档 `stryker.config.js`；
 //   本文件只给 CI 用。两档的**测试集必须一致**（由下方加载期断言保证），差异只在 runner 与覆盖分析：

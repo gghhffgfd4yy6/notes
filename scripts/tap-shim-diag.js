@@ -39,4 +39,22 @@ function installTee (dir, fileName) {
   return target
 }
 
-module.exports = { installTee, safeName }
+// 进程级诊断（仅在 XBK_TAP_DIAG_LOG 注入时启用）：START/周期 RSS/EXIT 写入同一文件。
+// fs 调用全部留在本模块（Codacy 已登记路径构造误报），tap-shim 本体不直接碰动态路径。
+function startExitDiag (logPath, fileName) {
+  fs.mkdirSync(path.dirname(logPath), { recursive: true })
+  const fd = fs.openSync(logPath, 'a')
+  const write = (line) => {
+    try {
+      const m = process.memoryUsage()
+      fs.writeSync(fd, `${new Date().toISOString()} pid=${process.pid} file=${fileName} ${line} rss=${Math.round(m.rss / 1048576)}MB heapUsed=${Math.round(m.heapUsed / 1048576)}MB\n`)
+    } catch {}
+  }
+  write(`START heapLimit=${Math.round(require('node:v8').getHeapStatistics().heap_size_limit / 1048576)}MB`)
+  const iv = setInterval(() => write('RSS'), 500)
+  if (iv.unref) iv.unref()
+  process.on('exit', (code) => write(`EXIT code=${code}`))
+  return fd
+}
+
+module.exports = { installTee, safeName, startExitDiag }

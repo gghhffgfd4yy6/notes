@@ -198,8 +198,10 @@
 #     转发给真实 fs 的路径是 store 自己算出来再传进来的，不引入新的路径来源；
 #   · 唯一那条非字面量正则告警来自测试自建的 Utils（safeRe = new RegExp(src, flags)，同
 #     test_utils.js / test_filter_store.js 的既有登记）：src/flags 全是测试硬编码常量。
-# 该文件 fs 调用的目标没有一处来自环境、CLI、网络或文件内容；Codacy 对本仓没有行内降噪手段，
-# 故按既有口径（test_storage.js / test_check_deps.js 等）整文件排除，真实断言仍由 npm test 全量执行。
+# 该文件 fs 调用的目标没有一处来自环境、CLI、网络或文件内容；行内 `// nosemgrep` 实测只抑制
+# 「dynamic path construction」类、对「non-literal fs argument」/「object injection」类无效
+# （见下方 S2 段的实测口径，P1 旧说法「无行内降噪手段」指的就是这两类）⇒ 故按既有口径
+# （test_storage.js / test_check_deps.js 等）整文件排除，真实断言仍由 npm test 全量执行。
 #
 # test_status.js 是 scripts/status.js 的单元测试，本轮 9 条 pathtraversal（:97,100,101,107,108,
 # 118,123,124,126）同为夹具误报：目录 = fs.mkdtempSync(os.tmpdir(), 'xbk-status-')，其下三段
@@ -260,11 +262,12 @@
 #     重新长出第二份 REPORT_COUNTERS / RUN_SUMMARY_LINE_RE / isValidReportDate，该用例即红。
 #     故按本仓既有口径（scripts/log-archive.js / xbk_storage.js:222 同款）在这三行加行内裸形态
 #     `// nosemgrep（路径 = __dirname + 本文件字面量文件名，非外部输入；真实防线在断言本身）`。
-#     实测口径（本轮踩过，别重犯）：带规则 ID 的精确形态
-#     `// nosemgrep: javascript.pathtraversal.rule-non-literal-fs-filename` **未被 Codacy 采纳**——
-#     新 sha 上仍判 3 new issues、annotations 精确落在这三行；裸形态与 xbk_storage.js:222 一致，
-#     已被 Codacy 判绿（Codacy 的 opengrep wrapper 对无 ids 的 nosemgrep 判定 is_ignored，
-#     同 scripts/mutation-report.js:925-927 的口径说明）。
+#     实测口径（本轮更正，别重犯）：带规则 ID 的精确形态
+#     `// nosemgrep: javascript.pathtraversal.rule-non-literal-fs-filename` **未被 Codacy 采纳**；
+#     裸 `// nosemgrep` 也**只**抑制「dynamic path construction」类、**不**抑制本文件命中的
+#     「non-literal fs argument」类（同上调 P1 段的口径——旧文「裸形态已被 Codacy 判绿」是把
+#     某一类规则的观测误当成整条规则已被抑制，已作废）。故这三行的行内 nosemgrep 只是误报说明、
+#     **不能**算作降噪手段；若 Codacy 再次报出，按既有口径改走整文件排除（与 test_storage.js 同款）。
 #   · :94 的 ErrorProne「numeric literal '20260101' will have a different value at runtime」
 #     （行号同按 60b4bfd 计；新树里是 :96）—— 该字面量是 validateReportState({ date: … }) 的
 #     「date 传 number 判非法」用例，20260101 是
@@ -511,3 +514,20 @@ exclude_paths:
   # fs.appendFileSync(process.env.XBK_BATCH_FAKE_OUT)，该变量由 test_batch.js 显式指向
   # mkdtemp 私有目录下的字面量文件名，无外部净输入（同 test_digest.js 的 sink 口径）。
   - "test_support/batch-fake-sender.js"
+
+  # ---- PR #479：变异 CI 防护新增工具模块 ----
+  # scripts/dependency-fingerprint.js 只读仓库根 package-lock.json（路径 = __dirname + 固定文件名，
+  # 不接受 CLI 路径参数），递归序列化只为算缓存身份哈希；non-literal fs / object-injection 属误报
+  # （行内 nosemgrep 对这两类无效，故整文件排除登记）。
+  - "scripts/dependency-fingerprint.js"
+  # scripts/tap-child-coverage-bridge.js 是 TAP 档 dry run 的子进程覆盖桥：目标路径由
+  # mkdtemp 私有目录 + 当前 pid + threadId + crypto 随机后缀组成，无外部输入；namespace 取
+  # 环境变量 STRYKER_NAMESPACE（由 Stryker 注入，缺省 __stryker__）；non-literal fs /
+  # object-injection 属误报（行内 nosemgrep 对这两类无效，故整文件排除登记）。
+  - "scripts/tap-child-coverage-bridge.js"
+  # scripts/tap-shim-cov.js 是从 tap-shim.js 拆出的覆盖合并辅助层（同 scripts/tap-shim-diag.js 口径）：
+  # 只读 mkdtemp 私有目录下的 <pid>-<tid>.json 并按 mutation id 累加，无外部输入；non-literal fs /
+  # object-injection 属误报（行内 nosemgrep 对这两类无效，故整文件排除登记），拆出仅为单独登记这一层，
+  # shim 本体其余部分仍受 Codacy 覆盖（tap-shim.js:226 的 dynamic path construction 类告警
+  # 由该行的行级 nosemgrep 有效抑制，保留）。
+  - "scripts/tap-shim-cov.js"
