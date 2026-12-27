@@ -44,7 +44,7 @@ assert.ok(RUNNER_CONFIGS.size > 0, '真实 mutation.yml 必须能解析出 runne
 // 故只断言「PR-1 登记的保留段都在、且 command 档没有覆盖全部段（否则逐段披露失去对照面）」；
 // 场景 3 再逐段断言「stdout 里标注的有无 === 矩阵档位」，把标注机制本身咬住。
 const COMMAND_SEGS = [...RUNNER_CONFIGS.entries()].filter(([, cfg]) => cfg === COMMAND_RUNNER_CONFIG).map(([seg]) => seg).sort((a, b) => a.localeCompare(b))
-for (const must of ['check-deps', 'qinglong-push-part1', 'qinglong-push-part2', 'storage']) {
+for (const must of ['check-deps-part1', 'check-deps-part2', 'check-deps-part3', 'qinglong-push-part1', 'qinglong-push-part2', 'qinglong-push-part3', 'qinglong-push-part4', 'storage-part1', 'storage-part2']) {
   assert.ok(COMMAND_SEGS.includes(must), `${must} 必须仍在 command 档（PR-1 登记：TAP 档下它会被记成 RuntimeError/丢检出），实际 command 档=${COMMAND_SEGS.join('、')}`)
 }
 assert.ok(COMMAND_SEGS.length < REQUIRED_SEGS.length, 'command 档不得覆盖全部段（否则「逐段披露 runner」没有对照面）')
@@ -290,7 +290,7 @@ function schemaReport (seg, mutants) {
 // 两段刻意各占一个边界，且**都取 TAP 档段**（`config !== stryker.config.js`）：
 //   * 语义要求：command 档段结构上不产出 NoCoverage（`coverageAnalysis:'off'`），一个 command 档段
 //     的 covered 口径 **必然等于** 分数——本用例注入 NoCoverage 去验证「两列不同」，只有放在 TAP 档
-//     段名上才自洽。历史上本用例取 `REQUIRED_SEGS[0]`（恰好是回退到 command 档的 `v3-entry`），
+//     段名上才自洽。历史上本用例取 `REQUIRED_SEGS[0]`（当时恰好是回退到 command 档的 `v3-entry`），
 //     一旦该段换档，夹具就在宣称「一个 command 档段有 NoCoverage」，与日报自己披露的语义矛盾；
 //     故改为**从 RUNNER_CONFIGS 推导 TAP 档段名**（任一段换档都不需要改测试）。
 //   * ncSeg：1 Killed + 2 Survived + 2 NoCoverage ⇒ 分数 = 1/5 = 20%（含 NoCoverage），
@@ -327,8 +327,8 @@ function schemaReport (seg, mutants) {
     assert.strictEqual(r.code, 0, `含 NoCoverage 的合法报告应照常发布，stderr: ${r.stderr}`)
     assert.ok(r.stdout.includes('| 分数 | covered 口径 |'), '表头必须同时列出两个口径列（新增而非替换）')
     // 期望行的段名单元格走模块级 `labelOf`（按矩阵档位推导）：段名来自真实 mutation.yml（REQUIRED_SEGS），
-    // 而段名单元格由 runner 档位决定（command 档 ⇒ `v3-entry（command 档）`）⇒ 写死 `| ${seg} |` 会在任一段
-    // 换档时失配（实测：`v3-entry` 回退 command 后本行 received undefined）。
+    // 而段名单元格由 runner 档位决定（command 档 ⇒ `storage（command 档）`）⇒ 写死 `| ${seg} |` 会在任一段
+    // 换档时失配（实测：某段换 command 档后本行 received undefined）。
     const lineOf = (seg) => r.stdout.split('\n').find(l => l.startsWith(`| ${labelOf(seg)} |`))
     // ncSeg 行（末尾复用列为「未记录」：夹具没有 reuse.json）
     assert.strictEqual(lineOf(ncSeg), `| ${labelOf(ncSeg)} | 5 | 1 | 0 | 2 | 2 | 20% | 33.33% | 未记录 | 0 | 0 | ${limitOf(ncSeg)} |`,

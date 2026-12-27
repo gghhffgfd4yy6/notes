@@ -281,6 +281,9 @@ function copyProject (dir, files) {
   //   - 所有 xbk_*.js 生产源文件（测试依赖；变异目标 files 也在其中）
   //   - run_mutation.js 自身（test_filter.js / test_run_mutation*.js 等单元套件顶层 require 它）
   //   - package.json（版本一致性用例读取）
+  //   - package-lock.json（test_ci_skip_suites.js 的依赖指纹用例直接 readFileSync 它；漏拷 →
+  //     沙箱 ENOENT → 该套件红 → evaluate 恒 fail，test_run_mutation_cli 的「沙箱内单元测试应
+  //     整体通过」断言随之失败）
   //   - CHANGELOG.md（test_filter.js 的“文件头版本 ↔ CHANGELOG 最新”用例会 readFileSync 它）
   //   - check-version.js（test_check_version.js 顶层 require 它）
   //   - stryker.config.js / stryker.tap.config.js（test_ci_skip_suites.js 的矩阵 config 断言会读它们：
@@ -296,7 +299,7 @@ function copyProject (dir, files) {
   const entries = fs.readdirSync(ROOT)
   const testFiles = entries.filter(f => /^test_.*\.js$/.test(f))
   const srcFiles = entries.filter(f => /^xbk_.*\.js$/.test(f))
-  const extraTop = ['run_unit_tests.js', 'test_suites.js', 'run_tests.js', 'run_mutation.js', 'package.json', 'CHANGELOG.md', 'check-version.js', 'stryker.config.js', 'stryker.tap.config.js',
+  const extraTop = ['run_unit_tests.js', 'test_suites.js', 'run_tests.js', 'run_mutation.js', 'package.json', 'package-lock.json', 'CHANGELOG.md', 'check-version.js', 'stryker.config.js', 'stryker.tap.config.js',
     // 源码文本断言反回归闸（S0）的三件输入：闸脚本、格式耦合探针、冻结白名单。
     // scripts/ 本身整目录复制已覆盖它们，这里再显式列入 `required` 是**有意冗余**：一旦这些文件被删/改名，
     // copyProject 会响亮 throw，而不是让沙箱里「闸门不见了」和「闸门全绿」长得一模一样（fail-closed）。

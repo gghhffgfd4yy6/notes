@@ -1,6 +1,20 @@
 'use strict'
 require('./scripts/mutation-run-guard.js').assertLocalMutationAllowed()
 
+// 仅诊断轮（app 段注入 XBK_TAP_DIAG_LOG）启用进程级追踪：记录 spawn / kill / exit(signal)，
+// 并把 --require 追加进 NODE_OPTIONS，让 Stryker workers 与测试子进程也带上追踪器。
+// 未注入时不安装、不改 NODE_OPTIONS，普通本地/CI 行为不变。
+if (process.env.XBK_TAP_DIAG_LOG) {
+  try {
+    const tracePath = require('path').resolve(__dirname, 'scripts', 'tap-proc-trace.js')
+    process.env.XBK_PROC_TRACE_BY_CONFIG = '1'
+    require('./scripts/tap-proc-trace.js').install('config')
+    delete process.env.XBK_PROC_TRACE_BY_CONFIG
+    const opts = process.env.NODE_OPTIONS || ''
+    if (!opts.includes(tracePath)) process.env.NODE_OPTIONS = `${opts} --require ${tracePath}`.trim()
+  } catch { /* 追踪失败不影响变异执行 */ }
+}
+
 // ── C10-010：TAP 档的跳过集合**由本文件强制清空**，不再依赖「CI 的 step env 没设 SKIP_SUITES」这条假设。
 //   command 档的同源做法在 scripts/mutation-child.js：require run_unit_tests.js 之前写死
 //   `process.env.SKIP_SUITES = ''`。TAP 档不经该脚本（tap-runner 逐文件 spawn 测试文件），而 tap-runner 的
@@ -27,7 +41,7 @@ if (inheritedSkipSuites) {
 // 由 .github/workflows/mutation.yml 的「变异测试」step 以位置参数加载
 // （Stryker 10 的 configFile 是**位置参数**，没有 --configFile 选项——实测见 .local/g1-smoke/REPORT.md 坑 1）：
 //   npx stryker run stryker.tap.config.js --mutate "<段>" --incremental \
-//     --incrementalFile reports/inc-<段>.json --concurrency 8 --fileLogLevel info
+//     --incrementalFile reports/inc-<段>.json --concurrency 6 --fileLogLevel info
 //
 // 分叉（**有意为之，不是遗漏**）：本地 `npm run test:mutation` 仍走 command 档 `stryker.config.js`；
 //   本文件只给 CI 用。两档的**测试集必须一致**（由下方加载期断言保证），差异只在 runner 与覆盖分析：
