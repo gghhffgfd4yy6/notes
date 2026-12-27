@@ -2624,6 +2624,65 @@ check('v3.566-4 7858768 800g/箱×2件 规格倍率：1600g/件 → 9.36元/斤'
   assert.ok(html.includes(`${PER_JIN_OPEN}9.36元/斤</span>`), `应显示 9.36：${html}`)
 })
 
+check('v3.567-1 无×的 N支/根/条 按单件重×N；N条装/支装是袋内数量，不乘', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+  // 正例：210g10支/根/条 = 210g×10
+  for (const unit of ['支', '根', '条']) {
+    x = r(`伊钰白糯玉米210g10${unit} 19.9元`)
+    assert.strictEqual(x.status, 'computed', `210g10${unit} 应可计算`)
+    assert.strictEqual(x.total_weight_g, 2100, `210g10${unit} 必须按 210g×10 计`)
+    assertClose(x.yuan_per_jin, 4.7381)
+  }
+  // 反例：“N条装/支装/根装” 的 N 是袋内数量，W 是整袋总重
+  x = r('500g5条装 29.9元')
+  assert.strictEqual(x.total_weight_g, 500, '500g5条装 不得按 500g×5 计')
+  assert.strictEqual(x.yuan_per_jin, 29.9)
+  x = r('300g10支装 29元')
+  assert.strictEqual(x.total_weight_g, 300, '300g10支装 不得按 300g×10 计')
+  assertClose(x.yuan_per_jin, 48.3333)
+  x = r('500g5根装 29.9元')
+  assert.strictEqual(x.total_weight_g, 500, '500g5根装 不得按 500g×5 计')
+  assert.strictEqual(x.yuan_per_jin, 29.9)
+})
+
+check('v3.567-2 800g/箱×2件 正文三种单件价措辞都按整份规格计（9.36）', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content })
+  const title = '老金磨方黑芝麻糊礼盒800g/箱×2件 29.95元'
+  for (const content of ['单件29.95元', '29.95元/件', '每件29.95元']) {
+    const x = r(title, content)
+    assert.strictEqual(x.status, 'computed', `正文「${content}」应可计算`)
+    assert.strictEqual(x.total_weight_g, 1600, `正文「${content}」不得把规格倍率清零`)
+    assert.strictEqual(x.total_price, 29.95)
+    assertClose(x.yuan_per_jin, 9.3594)
+  }
+  // 普通“W 买N件”（非 /单位×N 规格）仍按原口径：正文“单件P元”时按单件重计，不误乘
+  const plain = r('老金磨方黑芝麻糊800g 买2件 29.95元', '单件29.95元')
+  assert.strictEqual(plain.total_weight_g, 800, '800g 买2件 配正文单件价不得误乘')
+  assertClose(plain.yuan_per_jin, 18.7188)
+})
+
+check('v3.567-3 边界口径回归：108.5g*15只 / 2113g30件礼盒 / 2包*480g / 720g×24个', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+  // 单件很小(只)通常是袋内只数，不乘 15
+  x = r('海乖乖鳕鱼肠108.5g*15只 29元')
+  assert.strictEqual(x.total_weight_g, 108.5, '108.5g*15只 按整包 108.5g 计')
+  assertClose(x.yuan_per_jin, 133.6406)
+  // 礼盒/组合装按整单总重
+  x = r('五谷磨房黑芝麻糊2113g30件礼盒 99元')
+  assert.strictEqual(x.total_weight_g, 2113, '2113g30件礼盒 按整单总重 2113g')
+  assertClose(x.yuan_per_jin, 23.4264)
+  // 大规格 “N包*W” 无规格描述：按整单总重（2包共 480g）
+  x = r('豆奶粉2包*480g 29元')
+  assert.strictEqual(x.total_weight_g, 480, '2包*480g 按整单总重 480g')
+  assertClose(x.yuan_per_jin, 30.2083)
+  // 大包装内个数：720g×24个 不乘 24
+  x = r('安井猪肉包720g×24个 46.1元')
+  assert.strictEqual(x.total_weight_g, 720, '720g×24个 按整包 720g 计')
+  assertClose(x.yuan_per_jin, 32.0139)
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {

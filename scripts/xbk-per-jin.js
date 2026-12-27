@@ -311,8 +311,9 @@ function shouldMultiplyNoX (base, unit, cnt, title, tail) {
     return true
   }
   if (unit === '只' && cnt <= 4) return true
-  // 无×的 “W N支/根/条”（如 210g10支）是单件重量×件数，不是整单总重。
-  if (/^(支|根|条)$/.test(unit) && base < 1000 && cnt <= 20) return true
+  // 无×的 “W N支/根/条”（如 210g10支）是单件重量×件数，不是整单总重；
+  // “500g5条装/300g10支装” 的 N 是袋内条/支数，W 是整袋总重（与 个/件 装 同口径）。
+  if (/^(支|根|条)$/.test(unit) && base < 1000 && cnt <= 20) return !/^装/.test(tail)
   return false
 }
 
@@ -675,6 +676,9 @@ function parseWeight (rawTitle) {
   return Object.assign({}, w, { giftG: 0 })
 }
 
+/** “800g/箱×2件”：重量与 × 之间带“/单位”，×N 件是规格本身（W/单位×N）。 */
+const SPEC_MULT_TITLE_RE = /\d+(?:\.\d+)?\s*(?:kg|KG|Kg|g|G|克|斤|ml|mL|ML|l|L)\s*\/\s*(?:袋|盒|包|瓶|罐|桶|箱|件|提|组|杯|串|支|根|条|枚|颗|只|个|片|对|粒|棒)\s*[*×xX＊]\s*\d+\s*件/
+
 /**
  * 正文消歧：判断标题价是否为“单件价”。
  * 只在有明确信号时成立：
@@ -686,6 +690,9 @@ function parseWeight (rawTitle) {
 function contentSaysPerUnit (content, price, titleMult, contentCountsList, title, priceUnitTail, baseG, multUnit) {
   // v3.563：标题价写成“29.99元/件、5.9元/袋”这种单位尾价时，价格天然是单件价。
   if (priceUnitTail) return true
+  // v3.567：“800g/箱×2件” 的 ×N 件 是规格本身（W/单位×N），标题价覆盖整份规格；
+  // 正文无论写“单件29.95元”“29.95元/件”还是“每件29.95元”，都不能把规格倍率清零。
+  if (title && SPEC_MULT_TITLE_RE.test(title)) return false
   if (!content) return false
   const p = escNum(price)
   // “5.9一份”：标题价是一份/一件的价格，不乘件数
@@ -741,8 +748,6 @@ function contentSaysPerUnit (content, price, titleMult, contentCountsList, title
       // 标题用“N件”表购买件数时（如 “298g*10件任选 6.8元”）按单件重量计；
       // 标题是容器包装规格时（如 “100g×2罐 单件7元”）保留包装倍率。
       if (titleMult <= 1) return true
-      // “800g/箱×2件”：×N件 是规格本身（W/单位×N），标题价覆盖整份规格，不是购买件数
-      if (/\d+(?:\.\d+)?\s*(?:kg|KG|Kg|g|G|克|斤|ml|mL|ML|l|L)\s*\/\s*(?:袋|盒|包|瓶|罐|桶|箱|件|提|组|杯|串|支|根|条|枚|颗|只|个|片|对|粒|棒)\s*[*×xX＊]\s*\d+\s*件/.test(title)) return false
       return /\d+\s*件/.test(title)
     }
   }
