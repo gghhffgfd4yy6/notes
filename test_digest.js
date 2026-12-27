@@ -2683,6 +2683,37 @@ check('v3.567-3 边界口径回归：108.5g*15只 / 2113g30件礼盒 / 2包*480g
   assertClose(x.yuan_per_jin, 32.0139)
 })
 
+check('v3.568-1 每斤价按 catename 顶层大类判定：食品饮料不限频道，更多须食品词，其余拒绝', () => {
+  const title = '沃隆坚果礼盒1.32kg 99.9元'
+  const shown = (catename) => Digest.renderItem(norm({ id: 6401, title, content: '', price: '', catename }))
+  // 正例：食品饮料不限频道；复合大类含食品饮料；更多配食品词
+  for (const catename of ['微博线报-食品饮料-京东', '微博线报-食品饮料-淘宝', '微博线报-更多-京东', '好单线报-食品饮料|生活服务-京东']) {
+    const html = shown(catename)
+    assert.ok(html.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), `${catename} 必须显示：${html}`)
+  }
+  // 更多是混合来源：非食品（解析器可算出 19 元/斤）仍不得显示
+  const nonFoodHtml = Digest.renderItem(norm({ id: 6402, title: '不锈钢盆500g 19元', content: '', price: '', catename: '微博线报-更多-京东' }))
+  assert.ok(!nonFoodHtml.includes('元/斤'), `更多分类非食品不得显示：${nonFoodHtml}`)
+  assert.ok(!nonFoodHtml.includes(Digest.STYLE.perJin), '更多分类非食品不得带入每斤价样式')
+  // 负例：非食品大类、不足 3 段（两段串/无分割）一律不显示
+  for (const catename of ['酷安', '微博超话', '微博线报-京东', '好单线报-生活服务-京东', '好单线报-家居日用-京东', '好单线报-电脑数码-京东', '好单线报-食品饮料']) {
+    const html = shown(catename)
+    assert.ok(!html.includes('元/斤'), `${catename} 不得显示每斤价：${html}`)
+    assert.ok(!html.includes(Digest.STYLE.perJin), `${catename} 不得带入每斤价样式`)
+  }
+  // 鱼饲料：非食品词拦截（宁可不显示）
+  const feed = PerJin.evaluate({ title: '鱼食饲料500g 19元', content: '' })
+  assert.strictEqual(feed.status, 'skip')
+  assert.strictEqual(feed.reason, 'non_food')
+})
+
+check('v3.568-2 旧队列 perJinText 为空的微博食品条目：renderItem 时重算并显示', () => {
+  const item = norm({ id: 6410, title: '沃隆坚果礼盒1.32kg 99.9元', content: '礼盒装', price: '', catename: '微博线报-食品饮料-京东' })
+  const legacy = { ...item, perJinText: '' }
+  const html = Digest.renderItem(legacy)
+  assert.ok(html.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), `旧队列空 perJinText 必须重算显示：${html}`)
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {
