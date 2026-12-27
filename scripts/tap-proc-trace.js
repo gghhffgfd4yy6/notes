@@ -5,11 +5,9 @@
 // 不改变任何进程控制语义：只在外层记录，然后原样调用原函数。
 const cp = require('child_process')
 
-const INSTALL_MARK = Symbol.for('xbk.tap.proc.trace')
-
 function install (role) {
-  if (globalThis[INSTALL_MARK] || !process.env.XBK_TAP_DIAG_LOG) return
-  globalThis[INSTALL_MARK] = { role, at: Date.now() }
+  if (globalThis.__xbkTapProcTrace || !process.env.XBK_TAP_DIAG_LOG) return
+  globalThis.__xbkTapProcTrace = { role, at: Date.now() }
   const append = require('./tap-shim-diag').appendTrace
 
   const stack = () => {
@@ -47,30 +45,34 @@ function install (role) {
     return `${name} cmd=${fmt(args[0])} argv=${fmt(JSON.stringify(args[1] || []))}`
   }
 
-  for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync', 'exec', 'execSync', 'fork']) {
-    const orig = cp[name]
-    if (typeof orig !== 'function') continue
-    cp[name] = function () {
-      const args = Array.prototype.slice.call(arguments)
+  const wrap = (name, orig) => function () {
+    const args = Array.prototype.slice.call(arguments)
+    try {
+      append(`SPAWN_CALL ${describe(name, args)}`)
+    } catch { /* 记录失败不影响原调用 */ }
+    const result = orig.apply(this, args)
+    const child = result && typeof result.on === 'function' ? result : null
+    if (child) {
       try {
-        append(`SPAWN_CALL ${describe(name, args)}`)
-      } catch { /* 记录失败不影响原调用 */ }
-      const result = orig.apply(this, args)
-      const child = result && typeof result.on === 'function' ? result : null
-      if (child) {
-        try {
-          append(`SPAWN pid=${fmt(child.pid)} ${describe(name, args)}`)
-          child.on('exit', (code, signal) => {
-            append(`CHILD_EXIT target=${fmt(child.pid)} code=${fmt(code)} signal=${fmt(signal || 'none')}`)
-          })
-          child.on('error', (err) => {
-            append(`CHILD_ERROR target=${fmt(child.pid)} error=${fmt(err && (err.code || err.message))}`)
-          })
-        } catch { /* 诊断失败不影响原调用 */ }
-      }
-      return result
+        append(`SPAWN pid=${fmt(child.pid)} ${describe(name, args)}`)
+        child.on('exit', (code, signal) => {
+          append(`CHILD_EXIT target=${fmt(child.pid)} code=${fmt(code)} signal=${fmt(signal || 'none')}`)
+        })
+        child.on('error', (err) => {
+          append(`CHILD_ERROR target=${fmt(child.pid)} error=${fmt(err && (err.code || err.message))}`)
+        })
+      } catch { /* 诊断失败不影响原调用 */ }
     }
+    return result
   }
+
+  if (typeof cp.spawn === 'function') cp.spawn = wrap('spawn', cp.spawn)
+  if (typeof cp.spawnSync === 'function') cp.spawnSync = wrap('spawnSync', cp.spawnSync)
+  if (typeof cp.execFile === 'function') cp.execFile = wrap('execFile', cp.execFile)
+  if (typeof cp.execFileSync === 'function') cp.execFileSync = wrap('execFileSync', cp.execFileSync)
+  if (typeof cp.exec === 'function') cp.exec = wrap('exec', cp.exec)
+  if (typeof cp.execSync === 'function') cp.execSync = wrap('execSync', cp.execSync)
+  if (typeof cp.fork === 'function') cp.fork = wrap('fork', cp.fork)
 
   process.on('warning', (w) => append(`WARNING name=${fmt(w && w.name)} message=${fmt(w && w.message)}`))
   process.on('uncaughtExceptionMonitor', (err, origin) => {
