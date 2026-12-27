@@ -477,25 +477,28 @@ function startFileWatchdog (ms) {
     '  }',
     // 先把 hook 本应落盘的 coverage JSON 写出来（SIGKILL 不触发 exit 钩子 ⇒ 否则 runFile 读它时 ENOENT）
     '  if (workerData.output) {',
-    "    try { fs.writeFileSync(workerData.output.file, workerData.output.payload); dlog('coverage_write ok') } catch (e) { dlog('coverage_write err=' + (e && e.code)) }",
+    "    try { fs.writeFileSync(workerData.output.file, workerData.output.payload); const st = fs.statSync(workerData.output.file); dlog('coverage_write ok size=' + st.size + ' mtimeMs=' + Math.round(st.mtimeMs)) } catch (e) { dlog('coverage_write err=' + ((e && e.code) || (e && e.message))) }",
     '  }',
     '  // stdout 是管道且可能非阻塞：写满时 writeSync 会抛 EAGAIN；直接吞掉会让 tap-runner 收不到 TAP 失败行，\n' +
     '  // 把看门狗击杀误记成 RuntimeError。这里对 EAGAIN/EINTR 短暂重试，最多 ~500ms。\n' +
+    '  let tapWritten = 0; let tapTries = 0; let tapErr = ""\n' +
     '  try {\n' +
     '    const buf = Buffer.from(lines)\n' +
-    '    let off = 0; let spins = 0\n' +
+    '    let off = 0\n' +
     '    const sleeper = new Int32Array(new SharedArrayBuffer(4))\n' +
-    '    while (off < buf.length && spins < 1000) {\n' +
+    '    while (off < buf.length && tapTries < 1000) {\n' +
     '      try {\n' +
     '        const n = fs.writeSync(1, buf, off, buf.length - off)\n' +
-    '        if (n > 0) { off += n; spins = 0 } else break\n' +
+    '        if (n > 0) { off += n; tapWritten = off; tapTries = 0 } else break\n' +
     '      } catch (e) {\n' +
-    '        if (e && (e.code === \'EAGAIN\' || e.code === \'EINTR\')) { Atomics.wait(sleeper, 0, 0, 1); spins++ } else break\n' +
+    '        tapErr = String((e && e.code) || (e && e.message) || e)\n' +
+    '        if (e && (e.code === \'EAGAIN\' || e.code === \'EINTR\')) { Atomics.wait(sleeper, 0, 0, 1); tapTries++ } else break\n' +
     '      }\n' +
     '    }\n' +
-    '  } catch {}',
+    '  } catch (e) { tapErr = String((e && e.code) || (e && e.message) || e) }',
+
     // 看门狗路径不经 exit handler（SIGKILL 前先清掉子进程覆盖私有目录，避免 /tmp 残留）
-    "  dlog('tap_write_done cleanupDir=' + (workerData.cleanupDir ? 1 : 0))",
+    "  dlog('tap_write bytes=' + tapWritten + '/' + Buffer.byteLength(lines) + ' tries=' + tapTries + ' err=' + tapErr + ' cleanupDir=' + (workerData.cleanupDir ? 1 : 0))",
     '  if (workerData.cleanupDir) { try { fs.rmSync(workerData.cleanupDir, { recursive: true, force: true }) } catch {} }',
     "  dlog('KILL target=' + workerData.pid + ' signal=SIGKILL')",
     "  try { process.kill(workerData.pid, 'SIGKILL') } catch {}",

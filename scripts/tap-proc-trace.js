@@ -5,19 +5,20 @@
 // 不改变任何进程控制语义：只在外层记录，然后原样调用原函数。
 const cp = require('child_process')
 
-let installed = false
+const INSTALL_MARK = Symbol.for('xbk.tap.proc.trace')
 
 function install (role) {
-  if (installed || !process.env.XBK_TAP_DIAG_LOG) return
-  installed = true
+  if (globalThis[INSTALL_MARK] || !process.env.XBK_TAP_DIAG_LOG) return
+  globalThis[INSTALL_MARK] = { role, at: Date.now() }
   const append = require('./tap-shim-diag').appendTrace
 
   const stack = () => {
     const lines = String((new Error().stack) || '').split('\n')
     return lines.slice(2, 7).map((s) => s.trim()).join(' <- ').slice(0, 600)
   }
+  const redact = (v) => String(v).replace(/((?:token|secret|password|passwd|authorization|bearer|api[_-]?key)[^\s"'=:]*\s*[:=]?\s*)[^\s"'&]+/gi, '$1[REDACTED]')
   const fmt = (v) => {
-    try { return String(v).slice(0, 800) } catch { return '?' }
+    try { return redact(String(v)).slice(0, 800) } catch { return '?' }
   }
 
   append(`BOOT role=${role || ''} ppid=${process.ppid} cwd=${process.cwd()} argv=${fmt(JSON.stringify(process.argv))} heapLimitMB=${Math.round(require('node:v8').getHeapStatistics().heap_size_limit / 1048576)}`)
@@ -52,7 +53,7 @@ function install (role) {
     cp[name] = function () {
       const args = Array.prototype.slice.call(arguments)
       try {
-        append(`SPAWN_CALL ${describe(name, args)} stack=${stack()}`)
+        append(`SPAWN_CALL ${describe(name, args)}`)
       } catch { /* 记录失败不影响原调用 */ }
       const result = orig.apply(this, args)
       const child = result && typeof result.on === 'function' ? result : null
@@ -81,4 +82,10 @@ function install (role) {
 module.exports = { install }
 
 // 通过 NODE_OPTIONS=--require 预加载时自动安装；stryker.tap.config.js 显式 require 时由它设标记避免重复。
-if (process.env.XBK_PROC_TRACE_BY_CONFIG !== '1') install('preload')
+if (process.env.XBK_PROC_TRACE_BY_CONFIG !== '1') {
+  try {
+    install('preload')
+  } catch (e) {
+    try { require('./tap-shim-diag').appendTrace(`INSTALL_ERROR ${e && (e.stack || e.message)}`) } catch {}
+  }
+}
