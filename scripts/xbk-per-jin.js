@@ -272,7 +272,7 @@ function parseNet (t) {
   // v3.563：区间净重 + 条数（“净重400g-500g*3条”）：取下限×条数（保守口径），
   // 不能只抓 400g（旧口径漏掉 ×3条）也不能取上限 500g 把每斤价压低估。
   let m = new RegExp('净\\s*重\\s*' + W_SRC + '\\s*[-~—–]\\s*' + W_SRC +
-    '(?:\\s*[*×xX＊]\\s*(\\d+)\\s*(条|只|个|袋|盒|包|瓶|罐|桶))').exec(t)
+    '(?:\\s*[*×xX＊]\\s*(\\d+)\\s*(条|只|个|袋|盒|包|瓶|罐|桶|棒|支|根))').exec(t)
   if (m) {
     const lower = num(m[1]) * UNIT_G[m[2]]
     const n = parseInt(m[5], 10)
@@ -311,6 +311,8 @@ function shouldMultiplyNoX (base, unit, cnt, title, tail) {
     return true
   }
   if (unit === '只' && cnt <= 4) return true
+  // 无×的 “W N支/根/条”（如 210g10支）是单件重量×件数，不是整单总重。
+  if (/^(支|根|条)$/.test(unit) && base < 1000 && cnt <= 20) return true
   return false
 }
 
@@ -364,12 +366,39 @@ function parseWeightCore (rawTitle) {
     }, extra || {}))
   }
 
+  // 2.545) “8根单根220-250g”：件数在前 + 单根描述 + 区间重量 -> 区间下限×件数。
+  //        必须先于 2.55 的通用区间扫描并标记已消费，否则会同时产生 8×下限 与 下限 两个候选。
+  {
+    const countBeforeRange = '(?<![\\d.])(\\d+)\\s*(支|根|条|只|个|枚|颗)\\s*单\\s*(?:支|根|条|只|个|枚|颗)\\s*'
+    const afterRange = '(?:\\s*(?:[*×xX＊]\\s*)?(\\d+)\\s*(条|只|个|袋|盒|包|瓶|罐|桶|棒|支|根)(?:\\s*装)?)?'
+    const fullRe = new RegExp(countBeforeRange + W_SRC + '\\s*[-~—–]\\s*' + W_SRC + afterRange, 'g')
+    let bm
+    while ((bm = fullRe.exec(t))) {
+      if (consumed[bm.index]) continue
+      const lower = num(bm[3]) * UNIT_G[bm[4]]
+      const n = parseInt(bm[1], 10) * (bm[7] ? parseInt(bm[7], 10) : 1)
+      addCandidate(lower, n, t.slice(bm.index, fullRe.lastIndex) + '（区间取下限×' + n + '）', { multUnit: bm[2] })
+      markConsumed(consumed, bm.index, fullRe.lastIndex)
+    }
+    const sharedRe = new RegExp(
+      countBeforeRange + '(?<![\\d.])(\\d+(?:\\.\\d+)?)\\s*[-~—–]\\s*(\\d+(?:\\.\\d+)?)\\s*(' + UNIT_ALT + ')' + afterRange, 'g'
+    )
+    while ((bm = sharedRe.exec(t))) {
+      if (consumed[bm.index]) continue
+      const lower = num(bm[3]) * UNIT_G[bm[5]]
+      const n = parseInt(bm[1], 10) * (bm[6] ? parseInt(bm[6], 10) : 1)
+      addCandidate(lower, n, t.slice(bm.index, sharedRe.lastIndex) + '（区间取下限×' + n + '）', { multUnit: bm[2] })
+      markConsumed(consumed, bm.index, sharedRe.lastIndex)
+    }
+  }
+
   // 2.55) 区间重量（“400g-500g×3条 / 750g-780g×2只 / 2.5斤-2.7斤 / 250-280g×10棒”）：
   //       一律取下限（保守口径）；有 ×N 条/只/袋 时再乘 N。旧口径只处理带 ×N 的
   //       “W1-W2×N”，普通区间会当多个重量 skip，或误取上限把每斤价压低。
   //       v3.564：无分隔符的两段单位（W1u-W2u）和共享单位（N1-N2u）都覆盖。
   {
-    const tail = '(?:\\s*[*×xX＊]\\s*(\\d+)\\s*(条|只|个|袋|盒|包|瓶|罐|桶|棒))?'
+    // 区间后跟 “/只N条装”（250-300g/只2条装）同样按下限×N；尾单位补支/根。
+    const tail = '(?:\\s*(?:\\/\\s*(?:只|条|根|支|个|枚|颗)\\s*(?:[*×xX＊]\\s*)?|[*×xX＊]\\s*)(\\d+)\\s*(条|只|个|袋|盒|包|瓶|罐|桶|棒|支|根)(?:\\s*装)?)?'
     const rangeRe = new RegExp(W_SRC + '\\s*[-~—–]\\s*' + W_SRC + tail, 'g')
     let rm
     while ((rm = rangeRe.exec(t))) {

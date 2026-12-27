@@ -2565,6 +2565,48 @@ check('v3.566-2 7868478 “需买4件”是门槛条件，250g×2 19.17元 仍�
   assertClose(x.yuan_per_jin, 19.17)
 })
 
+check('v3.566-3 每斤价规格数量/区间重量回归：紧邻数量/区间×N/N件在前/N条装', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+  // 标题紧邻 “210g10支”：单支重×10
+  x = r('伊钰白糯玉米210g10支 19.9元', '伊钰 白糯玉米 210g 10支折1.99/支！！拍下【19.9元】')
+  assert.strictEqual(x.total_weight_g, 2100, '210g10支 必须按 210g×10 计')
+  assertClose(x.yuan_per_jin, 4.7381)
+  // 区间 + “/只” + “2条装”：取下限×2
+  x = r('大黄花鱼新鲜冷冻250-300g/只2条装 26.9元', '购买 1 件 实付26.9元（单件26.9元）')
+  assert.strictEqual(x.total_weight_g, 500, '250-300g/只2条装 必须按 250g×2 计')
+  assert.strictEqual(x.yuan_per_jin, 26.9)
+  // 区间 + ×N 支
+  x = r('开源保丰东北黑糯玉米220-250g*8支 15.9元', '开源保丰 东北黑糯玉米 220-250g*8支')
+  assert.strictEqual(x.total_weight_g, 1760, '220-250g*8支 必须按 220g×8 计')
+  assertClose(x.yuan_per_jin, 4.517)
+  x = r('东北黑糯玉米220g-250g*8支 15.56元', '东北黑糯玉米 220g-250g*8支')
+  assert.strictEqual(x.total_weight_g, 1760, '220g-250g*8支 必须按 220g×8 计')
+  assertClose(x.yuan_per_jin, 4.4205)
+  // 数量在前 “8根单根220-250g”
+  x = r('正宗东北黑糯玉米8根单根220-250g 15.5元', '单根220-250g 正宗东北黑糯玉米8根')
+  assert.strictEqual(x.total_weight_g, 1760, '8根单根220-250g 必须按 220g×8 计')
+  assertClose(x.yuan_per_jin, 4.4034)
+
+  // 防回归：既有正确口径保持不变
+  x = r('娃哈哈桂圆莲子八宝粥360g×12罐 36.61元', '')
+  assert.strictEqual(x.total_weight_g, 4320)
+  assertClose(x.yuan_per_jin, 4.2373)
+  x = r('燕之屋精炖即食燕窝礼盒40g×30瓶 800.1元', '')
+  assert.strictEqual(x.total_weight_g, 1200)
+  assertClose(x.yuan_per_jin, 333.375)
+  x = r('京鲜生广西沃柑净重6斤 17.91元', '')
+  assert.strictEqual(x.total_weight_g, 3000)
+  assertClose(x.yuan_per_jin, 2.985)
+  x = r('连咖啡 20ml×20颗 18.9元', '')
+  assert.strictEqual(x.status, 'skip')
+  assert.strictEqual(x.reason, 'volume_only')
+  x = r('老金磨方黑芝麻糊礼盒800g/箱×2件 29.95元', '购买2件 实付59.9元（单件29.95元）')
+  assert.strictEqual(x.total_weight_g, 800, '800g/箱×2件 保持正文单件口径 800g')
+  assert.strictEqual(x.total_price, 29.95)
+  assertClose(x.yuan_per_jin, 18.7188)
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {
