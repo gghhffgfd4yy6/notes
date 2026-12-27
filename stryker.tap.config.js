@@ -1,6 +1,20 @@
 'use strict'
 require('./scripts/mutation-run-guard.js').assertLocalMutationAllowed()
 
+// 仅诊断轮（app 段注入 XBK_TAP_DIAG_LOG）启用进程级追踪：记录 spawn / kill / exit(signal)，
+// 并把 --require 追加进 NODE_OPTIONS，让 Stryker workers 与测试子进程也带上追踪器。
+// 未注入时不安装、不改 NODE_OPTIONS，普通本地/CI 行为不变。
+if (process.env.XBK_TAP_DIAG_LOG) {
+  try {
+    const tracePath = require('path').resolve(__dirname, 'scripts', 'tap-proc-trace.js')
+    process.env.XBK_PROC_TRACE_BY_CONFIG = '1'
+    require('./scripts/tap-proc-trace.js').install('config')
+    delete process.env.XBK_PROC_TRACE_BY_CONFIG
+    const opts = process.env.NODE_OPTIONS || ''
+    if (!opts.includes(tracePath)) process.env.NODE_OPTIONS = `${opts} --require ${tracePath}`.trim()
+  } catch { /* 追踪失败不影响变异执行 */ }
+}
+
 // ── C10-010：TAP 档的跳过集合**由本文件强制清空**，不再依赖「CI 的 step env 没设 SKIP_SUITES」这条假设。
 //   command 档的同源做法在 scripts/mutation-child.js：require run_unit_tests.js 之前写死
 //   `process.env.SKIP_SUITES = ''`。TAP 档不经该脚本（tap-runner 逐文件 spawn 测试文件），而 tap-runner 的

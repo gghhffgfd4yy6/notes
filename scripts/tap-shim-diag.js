@@ -57,4 +57,13 @@ function startExitDiag (logPath, fileName) {
   return fd
 }
 
-module.exports = { installTee, safeName, startExitDiag }
+// 追加一条通用的进程追踪行（tap-proc-trace.js 用）；路径来自 XBK_TAP_DIAG_LOG。
+function appendTrace (line) {
+  const logPath = process.env.XBK_TAP_DIAG_LOG
+  if (!logPath) return
+  try {
+    fs.appendFileSync(logPath, `${new Date().toISOString()} TRACE pid=${process.pid} ppid=${process.ppid} ${line}\n`)
+  } catch { /* 诊断失败不影响被测流程 */ }
+}
+
+module.exports = { installTee, safeName, startExitDiag, appendTrace }

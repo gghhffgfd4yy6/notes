@@ -109,11 +109,14 @@ const testFileName = path.basename(testFileArg)
 // 诊断（仅 XBK_TAP_DIAG_LOG 注入时）：记录进程 START / 周期 RSS / EXIT；被外部信号杀掉时
 // 不会留下 EXIT 行（SIGKILL 无法捕获），可直接与看门狗击杀（WATCHDOG）区分。
 let diagFd = null
+const diagMod = process.env.XBK_TAP_DIAG_LOG ? require('./tap-shim-diag') : null
+const diagLog = (line) => { try { if (diagMod) diagMod.appendTrace(line) } catch { /* 诊断失败不影响测试判定 */ } }
 if (process.env.XBK_TAP_DIAG_LOG) {
   try {
-    diagFd = require('./tap-shim-diag').startExitDiag(process.env.XBK_TAP_DIAG_LOG, testFileName)
+    diagFd = diagMod.startExitDiag(process.env.XBK_TAP_DIAG_LOG, testFileName)
   } catch { /* 诊断失败不影响测试判定 */ }
 }
+diagLog(`TAP_INIT argv=${JSON.stringify(process.argv.slice(1))} cwd=${process.cwd()} pid=${process.pid} ppid=${process.ppid} heapLimitMB=${Math.round(require('node:v8').getHeapStatistics().heap_size_limit / 1048576)}`)
 
 // 只统计、不改行为：正文里如果真出现 TAP 形状的行，退出时在 stderr 上留证据（供 canary 报告核对）。
 let foreignTapLines = 0
@@ -455,21 +458,26 @@ function startFileWatchdog (ms) {
     "const { workerData } = require('node:worker_threads')",
     "const fs = require('node:fs')",
     'let killed = false',
-    'function fatal (lines) {',
-    '  if (killed) return',
+    'function dlog (msg) {',
+    '  if (workerData.diagFd === null) return',
+    "  try { fs.writeSync(workerData.diagFd, new Date().toISOString() + ' pid=' + workerData.pid + ' WATCHDOG ' + msg + '\\n') } catch {}",
+    '}',
+    'function fatal (lines, why) {',
+    "  if (killed) { dlog('skip already-killed why=' + why); return }",
     '  killed = true',
+    "  dlog('TRIGGER why=' + why)",
     // 闸①：主线程已在 exit 流程（见 startFileWatchdog 的 prependListener）
-    '  if (workerData.exitFlag && Atomics.load(new Int32Array(workerData.exitFlag), 0) !== 0) return',
+    "  if (workerData.exitFlag && Atomics.load(new Int32Array(workerData.exitFlag), 0) !== 0) { dlog('skip exit-in-progress'); return }",
     // 闸②：hook 已落盘（能 parse 成对象）⇒ 不写、不强杀；否则可能覆盖成空（dry run 静默 NoCoverage）
     '  if (workerData.output) {',
     '    try {',
     "      const parsed = JSON.parse(fs.readFileSync(workerData.output.file, 'utf8'))",
-    "      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return",
+    "      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) { dlog('skip output-already-written'); return }",
     '    } catch {}',
     '  }',
     // 先把 hook 本应落盘的 coverage JSON 写出来（SIGKILL 不触发 exit 钩子 ⇒ 否则 runFile 读它时 ENOENT）
     '  if (workerData.output) {',
-    '    try { fs.writeFileSync(workerData.output.file, workerData.output.payload) } catch {}',
+    "    try { fs.writeFileSync(workerData.output.file, workerData.output.payload); dlog('coverage_write ok') } catch (e) { dlog('coverage_write err=' + (e && e.code)) }",
     '  }',
     '  // stdout 是管道且可能非阻塞：写满时 writeSync 会抛 EAGAIN；直接吞掉会让 tap-runner 收不到 TAP 失败行，\n' +
     '  // 把看门狗击杀误记成 RuntimeError。这里对 EAGAIN/EINTR 短暂重试，最多 ~500ms。\n' +
@@ -487,11 +495,12 @@ function startFileWatchdog (ms) {
     '    }\n' +
     '  } catch {}',
     // 看门狗路径不经 exit handler（SIGKILL 前先清掉子进程覆盖私有目录，避免 /tmp 残留）
-    '  if (workerData.diagFd !== null) { try { fs.writeSync(workerData.diagFd, new Date().toISOString() + \' pid=\' + workerData.pid + \' WATCHDOG \' + lines.split(\'\\n\')[1] + \'\\n\') } catch {} }',
+    "  dlog('tap_write_done cleanupDir=' + (workerData.cleanupDir ? 1 : 0))",
     '  if (workerData.cleanupDir) { try { fs.rmSync(workerData.cleanupDir, { recursive: true, force: true }) } catch {} }',
+    "  dlog('KILL target=' + workerData.pid + ' signal=SIGKILL')",
     "  try { process.kill(workerData.pid, 'SIGKILL') } catch {}",
     '}',
-    'setTimeout(() => fatal(workerData.lines), workerData.ms)',
+    'setTimeout(() => fatal(workerData.lines, "file-timeout " + workerData.ms + "ms"), workerData.ms)',
     'if (workerData.memory && workerData.memory.threshold > 0) {',
     "  const rssOf = typeof process.memoryUsage.rss === 'function' ? process.memoryUsage.rss : () => process.memoryUsage().rss",
     '  setInterval(() => {',
@@ -500,7 +509,7 @@ function startFileWatchdog (ms) {
     '    if (!rss || rss <= workerData.memory.threshold) return',
     '    const rssMB = Math.round(rss / 1048576)',
     '    const thresholdMB = Math.round(workerData.memory.threshold / 1048576)',
-    '    fatal("TAP version 13\\nnot ok 1 - " + workerData.fileName + " # TAP file memory limit reached (rss " + rssMB + "MB > " + thresholdMB + "MB)\\n1..1\\n")',
+    '    fatal("TAP version 13\\nnot ok 1 - " + workerData.fileName + " # TAP file memory limit reached (rss " + rssMB + "MB > " + thresholdMB + "MB)\\n1..1\\n", "memory-limit rss " + rssMB + "MB > " + thresholdMB + "MB")',
     '  }, workerData.memory.pollMs)',
     '}'
   ].join('\n')
@@ -537,7 +546,8 @@ function startFileWatchdog (ms) {
       }
     )
     worker.unref()
-    worker.on('error', () => { /* 看门狗自身故障不影响被测文件判定 */ })
+    worker.on('error', (err) => { diagLog(`WATCHDOG_ERROR ${err && (err.stack || err.message || err)}`) })
+    diagLog(`WATCHDOG_ARMED timeoutMs=${ms} memoryThresholdMB=${memoryThreshold === null ? 'off' : Math.round(memoryThreshold / 1048576)} pollMs=50`)
   } catch {
     return null
   }
@@ -547,20 +557,24 @@ function startFileWatchdog (ms) {
 const decision = resolveSkip(testFileName)
 
 if (!testFileName) {
+  diagLog('DECISION missing-test-file')
   // argv[1] 缺失，适配层没被 tap-runner 正确调用，必须响亮失败（否则静默变成「全绿」）。
   emitPoint(false, 'tap-shim 无法从 argv[1] 取到被测文件')
   process.exitCode = 1
 } else if (decision.fatal) {
+  diagLog(`DECISION fatal reason=${decision.fatal}`)
   // 适配层失效：not ok + 非 0 退出（tap-runner 记 RuntimeError ⇒ 响亮），且**不执行**被测文件——
   // 跳过集合无法与 command 档对齐时照跑，等于让 TAP 档的测试集与 command 档悄悄分叉。
   emitPoint(false, decision.fatal)
   process.exit(1)
 } else if (decision.skip) {
+  diagLog(`DECISION skip reason=${decision.skip}`)
   // 跳过点也必须真的投递出去：投递失败时不能用 process.exit(0) 把 say() 置的非零退出码盖掉
   // （C10-007：空 stdout + exit 0 会被 tap-parser 判 ok:true）。
   const delivered = emitPoint(true, `SKIP ${decision.skip}`)
   process.exit(delivered ? 0 : 1)
 } else {
+  diagLog(`DECISION run timeoutMs=${process.env.XBK_TAP_FILE_TIMEOUT_MS || 'off'}`)
   // 看门狗只在真正要执行被测文件时启用；skip/fatal 分支已同步退出，不需要它。
   const fileTimeoutMs = Number(process.env.XBK_TAP_FILE_TIMEOUT_MS || 0)
   // 子进程覆盖桥必须在被测文件开始执行前装好（NODE_OPTIONS 传给之后 spawn 的 node 子进程）。
