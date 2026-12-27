@@ -109,9 +109,12 @@ const testFileName = path.basename(testFileArg)
 // 诊断（仅 XBK_TAP_DIAG_LOG 注入时）：记录进程 START / 周期 RSS / EXIT；被外部信号杀掉时
 // 不会留下 EXIT 行（SIGKILL 无法捕获），可直接与看门狗击杀（WATCHDOG）区分。
 let diagFd = null
-const diagMod = process.env.XBK_TAP_DIAG_LOG ? require('./tap-shim-diag') : null
-const diagLog = (line) => { try { if (diagMod) diagMod.appendTrace(line) } catch { /* 诊断失败不影响测试判定 */ } }
+let diagMod = null
 if (process.env.XBK_TAP_DIAG_LOG) {
+  try { diagMod = require('./tap-shim-diag') } catch { diagMod = null }
+}
+const diagLog = (line) => { try { if (diagMod) diagMod.appendTrace(line) } catch { /* 诊断失败不影响测试判定 */ } }
+if (diagMod) {
   try {
     diagFd = diagMod.startExitDiag(process.env.XBK_TAP_DIAG_LOG, testFileName)
   } catch { /* 诊断失败不影响测试判定 */ }
