@@ -2601,10 +2601,27 @@ check('v3.566-3 每斤价规格数量/区间重量回归：紧邻数量/区间×
   x = r('连咖啡 20ml×20颗 18.9元', '')
   assert.strictEqual(x.status, 'skip')
   assert.strictEqual(x.reason, 'volume_only')
-  x = r('老金磨方黑芝麻糊礼盒800g/箱×2件 29.95元', '购买2件 实付59.9元（单件29.95元）')
-  assert.strictEqual(x.total_weight_g, 800, '800g/箱×2件 保持正文单件口径 800g')
+})
+
+check('v3.566-4 7858768 800g/箱×2件 规格倍率：1600g/件 → 9.36元/斤', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content })
+  const title = '老金磨方黑芝麻糊礼盒800g/箱×2件 29.95元'
+  let x = r(title, '商品面价59.95元；满119减60；购买 2 件；实付59.9元（单件29.95元）')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 1600, '800g/箱×2件 必须按 800g×2 计')
   assert.strictEqual(x.total_price, 29.95)
-  assertClose(x.yuan_per_jin, 18.7188)
+  assertClose(x.yuan_per_jin, 9.3594)
+  // 正文买2件59.9元与单件29.95元比例一致，仍为 9.36
+  x = r(title, '购买2件 实付59.9元（单件29.95元）')
+  assert.strictEqual(x.total_weight_g, 1600)
+  assertClose(x.yuan_per_jin, 9.3594)
+  const html = Digest.renderItem(foodNorm({
+    id: 7858768,
+    title,
+    content: '商品面价59.95元；满119减60；购买 2 件；实付59.9元（单件29.95元）',
+    price: ''
+  }))
+  assert.ok(html.includes(`${PER_JIN_OPEN}9.36元/斤</span>`), `应显示 9.36：${html}`)
 })
 
 // ==================== 汇总 ====================

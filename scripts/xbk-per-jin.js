@@ -492,7 +492,8 @@ function parseWeightCore (rawTitle) {
     let multUnit = null
     while (pos < t.length) {
       const rest = t.slice(pos)
-      const mm = /^\s*[*×xX＊]\s*(\d+)\s*(?:(袋|盒|包|瓶|罐|桶|箱|件|提|组|杯|串|支|根|条|枚|颗|只|个|片|对|粒|棒))?/.exec(rest)
+      // “800g/箱×2件”：重量与 × 之间带“/单位”（如 /箱）
+      const mm = /^\s*(?:\/\s*(?:袋|盒|包|瓶|罐|桶|箱|件|提|组|杯|串|支|根|条|枚|颗|只|个|片|对|粒|棒))?\s*[*×xX＊]\s*(\d+)\s*(?:(袋|盒|包|瓶|罐|桶|箱|件|提|组|杯|串|支|根|条|枚|颗|只|个|片|对|粒|棒))?/.exec(rest)
       if (!mm) break
       // 避免把 “* 3.5” 的小数拆开；(?!) 由 \d+ 后紧跟 '.' 判断
       if (mm[2] === undefined && /^\s*\./.test(rest.slice(mm[0].length))) break
@@ -740,6 +741,8 @@ function contentSaysPerUnit (content, price, titleMult, contentCountsList, title
       // 标题用“N件”表购买件数时（如 “298g*10件任选 6.8元”）按单件重量计；
       // 标题是容器包装规格时（如 “100g×2罐 单件7元”）保留包装倍率。
       if (titleMult <= 1) return true
+      // “800g/箱×2件”：×N件 是规格本身（W/单位×N），标题价覆盖整份规格，不是购买件数
+      if (/\d+(?:\.\d+)?\s*(?:kg|KG|Kg|g|G|克|斤|ml|mL|ML|l|L)\s*\/\s*(?:袋|盒|包|瓶|罐|桶|箱|件|提|组|杯|串|支|根|条|枚|颗|只|个|片|对|粒|棒)\s*[*×xX＊]\s*\d+\s*件/.test(title)) return false
       return /\d+\s*件/.test(title)
     }
   }
