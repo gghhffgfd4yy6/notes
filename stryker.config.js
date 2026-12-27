@@ -33,6 +33,8 @@ module.exports = {
   mutate: [
     'xbk_function_v3.js',
     'xbk_app.js',
+    // 日志截尾定位/计划（独立变异段 log-trim）：从 xbk_app.js 抽出，本地 mutate 全集与 CI 矩阵同步。
+    'xbk_log_trim.js',
     'xbk_filter.js',
     'xbk_formatter.js',
     'xbk_message_store.js',

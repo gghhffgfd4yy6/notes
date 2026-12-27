@@ -16,6 +16,7 @@ const { loadModel } = require('./test_support/source_model')
 // v3.403：日志上限在生产是 100MiB；本套件用桩 fs 造夹具，按 20MiB 注入即可覆盖同一套截尾逻辑
 process.env.XBK_LOG_LIMIT_BYTES = String(20 * 1024 * 1024)
 const { createApp, SIMILAR_WINDOW_MAX_BYTES, runLockPidLimit } = require('./xbk_app.js')
+const LogTrim = require('./xbk_log_trim.js')
 
 // FIFO 子进程探针的统一口径（与 test_filter_store.js 一致）：外部 timeout 15s 强杀判挂死，
 // 子进程内部「及时返回」判据 10 秒。硬杀含 node 启动 + require xbk_app.js 的成本，3~8 秒
@@ -1253,6 +1254,39 @@ check('_logTrimCut 跨块回退扫描：最后换行在 10MiB 窗口之外仍返
       assert.strictEqual(app._logTrimCut(fd, rfs.fstatSync(fd).size), head.length,
         '必须返回最后换行之后的字节偏移（旧实现只看尾部 10MiB，会误判为「无换行」）')
     } finally { rfs.closeSync(fd) }
+  } finally { rfs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+check('planLogTrim：abort/stream/atomic 三路径与 trimmedLen 口径', () => {
+  // cut < 0（整份无换行）：trimmedLen 仍为 -1，action 取 abort。
+  assert.deepStrictEqual(LogTrim.planLogTrim(-1, 100, 10), { cut: -1, trimmedLen: -1, action: 'abort' })
+  // cut = 0 是合法起点（真值边界，不能按 falsy 判）：trimmedLen = size，归入 stream。
+  assert.deepStrictEqual(LogTrim.planLogTrim(0, 100, 10), { cut: 0, trimmedLen: 100, action: 'stream' })
+  // 保留段严格大于 KEEP 才流式重写；恰等于 KEEP 仍走原子写路径。
+  assert.deepStrictEqual(LogTrim.planLogTrim(20, 100, 10), { cut: 20, trimmedLen: 80, action: 'stream' })
+  assert.deepStrictEqual(LogTrim.planLogTrim(90, 100, 10), { cut: 90, trimmedLen: 10, action: 'atomic' })
+  assert.deepStrictEqual(LogTrim.planLogTrim(95, 100, 10), { cut: 95, trimmedLen: 5, action: 'atomic' })
+})
+
+check('logTrimCut：整份无换行返回 -1，命中换行返回其后字节偏移', () => {
+  const rfs = require('fs')
+  const dir = rfs.mkdtempSync(path.join(os.tmpdir(), 'xbkunit-logtrimcut-'))
+  const p = path.join(dir, 'run.log')
+  try {
+    rfs.writeFileSync(p, 'A'.repeat(64) + '\n' + 'B'.repeat(32))
+    const fd = rfs.openSync(p, 'r')
+    try {
+      const app = makeApp({ fs: rfs })
+      assert.strictEqual(app._logTrimCut(fd, rfs.fstatSync(fd).size), 65,
+        '必须返回第一个换行之后的位置（65）')
+    } finally { rfs.closeSync(fd) }
+    const p2 = path.join(dir, 'nonl.log')
+    rfs.writeFileSync(p2, 'C'.repeat(64))
+    const fd2 = rfs.openSync(p2, 'r')
+    try {
+      const app = makeApp({ fs: rfs })
+      assert.strictEqual(app._logTrimCut(fd2, rfs.fstatSync(fd2).size), -1, '整份无换行必须返回 -1')
+    } finally { rfs.closeSync(fd2) }
   } finally { rfs.rmSync(dir, { recursive: true, force: true }) }
 })
 

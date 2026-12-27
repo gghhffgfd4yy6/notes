@@ -25,7 +25,7 @@ const DEFAULT_IDLE_MS = 180000
 // run_tests.js 的每套件默认上限同量级）：它只是「跑到天荒地老」的兜底，真正的挂死判据是静默线。
 const DEFAULT_TIMEOUT_MS = 600000
 const DEFAULT_FILES = [
-  'xbk_function_v3.js', 'xbk_app.js', 'xbk_filter.js', 'xbk_formatter.js',
+  'xbk_function_v3.js', 'xbk_app.js', 'xbk_log_trim.js', 'xbk_filter.js', 'xbk_formatter.js',
   'xbk_message_store.js', 'xbk_network.js', 'xbk_pusher.js', 'xbk_rules.js',
   'xbk_utils.js', 'xbk_agents.js', 'xbk_http.js', 'xbk_sendNotify_slim.js',
   'xbk_storage.js', 'xbk_loop.js', 'xbk_failure_policy.js', 'qinglong/xbk_push.js',

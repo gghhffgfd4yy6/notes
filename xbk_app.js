@@ -20,6 +20,9 @@ const {
 } = require('./xbk_state_schema')
 const Similar = require('./scripts/similar-dedupe.js')
 const LogArchive = require('./scripts/log-archive.js')
+// 日志截尾定位/计划（独立变异段 log-trim）：原本内联在 _logTrimCut 与 appendLog 的截尾判定。
+// 只做同步计算，fs 由 createApp 注入，行为与原内联实现逐字一致。
+const LogTrim = require('./xbk_log_trim')
 // v3.549（xbk-batch）：攒批推送。关闭（默认）时 _runBatchPush 直接返回 false，下面的逐条推送路径
 // 一字不改；打开后本模块接管「推送」阶段：先入队（落盘），到点（时间/条数/07:00 补发）再发一条合集。
 const Batch = require('./scripts/xbk-batch.js')
@@ -1007,49 +1010,10 @@ function createApp ({
       return this._writeTextAtomic(filePath, text)
     },
 
-    // 定位截尾后的保留段起点：从「size - keep」起**向后**找第一个换行，返回该换行之后的位置
-    // （保留最新 keep 字节、从行首对齐）。KEEP 窗口里一条换行都没有（单条超长行横跨整个窗口）时
-    // 回退到窗口之前最后一个换行之后——保留段会超过 keep，由调用方流式重写；整份文件连一个换行
-    // 都没有才返回 -1（任何位置写回都会得到半行，只能保留原文件并退避）。
-    // 「从 EOF 向前找最后一个换行」是 8b3bd07 的数据丢失回归：run.log 几乎总以 '\n' 结尾，
-    // 那样 cut == size、保留 0 字节，等于每次超限就把整份日志清空（Sourcery PRRT_kwDOT8kkjs61Mcxl
-    // 修的是「超长行不该让日志停在限额之上」，不该反过来丢掉整个文件）。
-    _logTrimCut (fd, size, keep = 10 * 1024 * 1024) {
-      const CHUNK = 4 * 1024 * 1024
-      const readChunk = (from, len) => {
-        const buf = Buffer.alloc(len)
-        let got = 0
-        while (got < len) {
-          const n = fs.readSync(fd, buf, got, len - got, from + got)
-          if (n <= 0) break
-          got += n
-        }
-        return got === len ? buf : null
-      }
-      const start = Math.max(0, size - keep)
-      // 1) 向后：KEEP 窗口里的第一个换行。换行正好是文件最后一个字节时不算——它之后没有内容，
-      //    保留段会是 0 字节；此时必须回退到前一个换行，绝不能把整份日志清空。
-      for (let pos = start; pos < size;) {
-        const len = Math.min(CHUNK, size - pos)
-        const buf = readChunk(pos, len)
-        if (!buf) return -1
-        const i = buf.indexOf(0x0a)
-        if (i >= 0) {
-          if (pos + i + 1 < size) return pos + i + 1
-          break
-        }
-        pos += len
-      }
-      // 2) 向前：窗口之前最后一个换行（超长行只能整行保留，保留段可能 > keep）。
-      for (let end = start; end > 0;) {
-        const from = Math.max(0, end - CHUNK)
-        const buf = readChunk(from, end - from)
-        if (!buf) return -1
-        const i = buf.lastIndexOf(0x0a)
-        if (i >= 0) return from + i + 1
-        end = from
-      }
-      return -1
+    // 截尾定位已抽到 xbk_log_trim.js（独立变异段 log-trim）；此处保留同名包装以维持现有调用点
+    // 与单测契约（test_app_unit.js 直接调 app._logTrimCut）。fs 仍是 createApp 注入的那个。
+    _logTrimCut (fd, size, keep) {
+      return LogTrim.logTrimCut(fs, fd, size, keep)
     },
 
     // 把 [from, EOF) 流式写进同目录临时文件再原子替换：保留段可能远超 10MiB（最后一个换行在
@@ -1253,13 +1217,14 @@ function createApp ({
             // 60s 退避后每追加一行又重复一次。现在从 size-KEEP 向后找第一个换行，保留其后的
             // 最新内容；窗口里没有换行才回退到窗口之前的最后一个换行（整行保留、流式重写）；
             // 只有整份文件连一个换行都没有（单条巨行）才放弃并告警。
-              const cut = this._logTrimCut(fd, st.size, KEEP)
-              const trimmedLen = cut >= 0 ? st.size - cut : -1
-              if (cut < 0) {
+              const plan = LogTrim.planLogTrim(this._logTrimCut(fd, st.size, KEEP), st.size, KEEP)
+              const cut = plan.cut
+              const trimmedLen = plan.trimmedLen
+              if (plan.action === 'abort') {
                 // 整份文件没有任何换行：无法在不写半行的前提下截断，保留原文件并退避。
                 this._logRotateBackoffByPath.set(logPath, Date.now() + 60 * 1000)
                 console.warn(`⚠️ 日志截尾放弃（整份文件无换行，原文件保留，暂停追加 60s）：${logPath}`)
-              } else if (trimmedLen > KEEP) {
+              } else if (plan.action === 'stream') {
                 // 保留段超过 10MiB（最后一个换行在窗口之外）：流式重写，避免把整段读进内存。
                 if (this._rewriteLogFrom(logPath, cut)) {
                   this._logRotateBackoffByPath.delete(logPath)

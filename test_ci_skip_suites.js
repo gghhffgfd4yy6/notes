@@ -3132,7 +3132,7 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
     assert.ok(cfg && typeof cfg === 'object', 'stryker.tap.config.js 必须导出配置对象')
     assert.strictEqual(cfg.testRunner, 'tap',
       'stryker.tap.config.js 的 testRunner 必须是 \'tap\'：退回 command runner 后 perTest 不可用、' +
-      '每个变异体都要跑整套件（实测 34-37× 的提速与 CI 墙钟前提一起消失），而矩阵里 34 段的 config: 仍指向它')
+      '每个变异体都要跑整套件（实测 34-37× 的提速与 CI 墙钟前提一起消失），而矩阵里 35 段的 config: 仍指向它')
     assert.strictEqual(cfg.coverageAnalysis, 'perTest',
       'stryker.tap.config.js 的 coverageAnalysis 必须是 \'perTest\'：command runner 只支持 \'off\'，' +
       '静默退化成「每个变异体跑整套件」；这一项坏掉不会立刻红，只会让 CI 墙钟暴涨（晚些时候才炸）')
@@ -3202,7 +3202,7 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
       'v3-entry 已由子进程覆盖桥迁回 TAP 档（不再在 command 档名单里）；见 mutation.yml matrix 注释与 AGENTS.md；其余段必须' +
       '走 TAP 档，否则回到「真全量跑不完 ⇒ 靠复用」的老问题')
     // (3b) 行段预算锁：storage（2 段）/ qinglong-push（4 段）/ check-deps（3 段）行段必须与实算拆法逐字一致，
-    // 且矩阵总段数 = 43（34 TAP + 9 command）。instrumenter 实算的逐段变异体计数锁在
+    // 且矩阵总段数 = 44（35 TAP + 9 command）。instrumenter 实算的逐段变异体计数锁在
     // test_check_mutation_ranges.js（改源文件后必须重算并同步这两处）。
     const rangeEntries = parseMatrixInclude(ymlText, { name: 'name', mutate: 'mutate' }, '逐段行段预算')
     const rangeOf = new Map(rangeEntries.map(e => [e.name, e.mutate]))
@@ -3221,8 +3221,8 @@ const parseMatrixTimeouts = (ymlText) => parseMatrixInclude(ymlText, MATRIX_FIEL
       assert.strictEqual(rangeOf.get(name), want,
         `command 段 ${name} 的 mutate 行段必须是 ${want}（拆分边界/预算锁；改源文件后重算变异体并同步）`)
     }
-    assert.strictEqual(entries.length, 43, '矩阵必须恰有 43 段（34 TAP + 9 command）')
-    assert.strictEqual(entries.filter(e => e.config === TAP_CONFIG).length, 34, 'TAP 档必须恰有 34 段')
+    assert.strictEqual(entries.length, 44, '矩阵必须恰有 44 段（35 TAP + 9 command）')
+    assert.strictEqual(entries.filter(e => e.config === TAP_CONFIG).length, 35, 'TAP 档必须恰有 35 段')
     const unknown = [...new Set(entries.map(e => e.config))].filter(c => c !== TAP_CONFIG && c !== COMMAND_CONFIG)
     assert.deepStrictEqual(unknown, [],
       '矩阵的 config 只允许 ' + TAP_CONFIG + '（TAP 档）或 ' + COMMAND_CONFIG + '（command 档）：多出第三档必须显式登记')
@@ -3430,7 +3430,7 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
 // 为什么必须锁：`timeoutMS` 只允许经 **CLI** 覆盖（`--timeoutMS ${{ matrix.timeout_ms || 300000 }}`），
 //   理由是 stryker core 的 config-reader 是 deepMerge(options, cliOptions)、而「恢复增量缓存」的 key 只
 //   hash 三份配置文件 ⇒ 走 CLI 不进缓存身份、不需要一次性全量重跑；反过来，谁把 timeout 值写进
-//   stryker.config.js / stryker.tap.config.js 或写进缓存 key，都会让 43 段再全量一次（或让日报失去
+//   stryker.config.js / stryker.tap.config.js 或写进缓存 key，都会让 44 段再全量一次（或让日报失去
 //   「本段生效上限」的判据）。这里把三条接线一起锁死，并各配一条靶向反例（改回旧形态立刻红）。
 {
   // 矩阵条目解析：与档位解析共用模块级的 parseMatrixInclude（单点实现，C4-020），
@@ -3446,7 +3446,7 @@ console.log('✅ stryker.tap.config.js：报告路径为 stryker 默认、runner
     assert.strictEqual(active.length, 1, 'mutation.yml 必须有且仅有一行活动 `run: npx stryker run …`')
     assert.match(active[0], RUN_LINE_RE,
       '变异测试 step 的 run 行必须以 `--timeoutMS $' + '{' + '{ matrix.timeout_ms || 300000 }}` 结尾：' +
-      'timeoutMS 只允许经 CLI 覆盖（配置文件的 hashFiles 在缓存 key 里，改配置会让 43 段全部失效）')
+      'timeoutMS 只允许经 CLI 覆盖（配置文件的 hashFiles 在缓存 key 里，改配置会让 44 段全部失效）')
     // (2) 矩阵：**恰** console-part1..13 带 timeout_ms: 60000，其余条目一个都不许有（含 9 段 command 档）。
     const entries = parseMatrixTimeouts(ymlText)
     const withTimeout = entries.filter(e => e.timeoutMs !== null)
