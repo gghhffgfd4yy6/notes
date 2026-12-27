@@ -820,6 +820,28 @@ function run (ymlText) {
     }
   }
 
+  // ===== log-trim / app 整文件段的 instrumenter 实算计数锁 =====
+  // log-trim（xbk_log_trim.js）是从 xbk_app.js 抽出的独立段：_logTrimCut 与 appendLog 截尾判定
+  // （含 10 个触发内存看门狗的循环/分配变异体）迁入新文件后，app 段整文件实算 5268、新段 86。
+  // 两段都按整文件变异，计数随源码增删变化 ⇒ 改这两个文件后必须用 instrumenter 重算并同步本处。
+  {
+    const { pathToFileURL } = require('url')
+    const { Instrumenter } = await import(pathToFileURL(path.join(ROOT, 'node_modules', '@stryker-mutator', 'instrumenter', 'dist', 'src', 'index.js')).href)
+    const instrumenter = new Instrumenter({ debug () {}, info () {}, warn () {}, error () {}, isDebugEnabled () { return false } })
+    for (const [file, expected] of [['xbk_log_trim.js', 86], ['xbk_app.js', 5268]]) {
+      const srcText = fs.readFileSync(path.join(ROOT, file), 'utf8')
+      const lines = srcText.split('\n').length - 1
+      const { mutants } = await instrumenter.instrument([{
+        name: file,
+        mutate: [{ start: { line: 0, column: 0 }, end: { line: lines - 1, column: Number.MAX_SAFE_INTEGER } }],
+        content: srcText
+      }], { excludedMutations: [], ignorers: [] })
+      assert.strictEqual(mutants.length, expected,
+        `${file} 整文件变异体数必须为 ${expected}（instrumenter 实算），actual=${mutants.length}`)
+      console.log(`✅ ${file} 整文件变异体实算计数：${mutants.length}`)
+    }
+  }
+
   // ===== C10-009 运行链候选集 ↔ mutate 清单双向核对（靶向反例）=====
   // 背景：productionFiles 是手写清单、与 mutate 只做单向比对，运行链上被顶层 require 的模块（本次实测
   // 3 个：filter-rules-paths / owner-only-mode / message-signature）既不在清单也不在 mutate 目标 ⇒

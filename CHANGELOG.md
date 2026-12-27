@@ -3456,3 +3456,10 @@ PR #462 的门禁收口（不改攒批行为，只修「慢机误红」与静态
 - **测试**：`test_digest.js` 143 → 145 例（v3.568-1…2：顶层大类正负例与旧队列空 `perJinText` 重算）；`test_batch.js` 164 例保持通过。
 - **文档**：`XBK_DIGEST.md` 第 11 条门槛与用例计数、`XBK_BATCH.md`、`README.md`、`SYSTEM_CONTRACT.md` 同步。
 - **版本**：`v3-entry` 行段 1-861 → 1-862（版本头新增一行）。
+
+## v3.569
+
+- **抽离日志截尾模块**：`xbk_app.js` 的 `_logTrimCut`（`CHUNK=4*1024*1024`、循环边界与返回值）及 `appendLog` 的截尾计划判断（`cut`/`trimmedLen`/`action`）迁入独立 `xbk_log_trim.js`；`_logTrimCut` 保留同名包装方法委托，行为与日志/退避路径不变。
+- **新增变异段**：矩阵新增 `log-trim`（TAP 档），段数 43 → 44（TAP 34 → 35）；`xbk_app.js` 变异体 5337 → 5268，`xbk_log_trim.js` 86；`EXPECTED_SEGMENTS`、矩阵测试与 `stryker.config.js` 本地入口同步。
+- **测试**：`test_app_unit.js` 补 `planLogTrim` 三条路径与 `logTrimCut` 换行/无换行边界；`test_app_unit` 403 通过，`test_mutation_report` 130 通过。
+- **版本**：`v3-entry` 行段 1-862 → 1-863（版本头新增一行）。

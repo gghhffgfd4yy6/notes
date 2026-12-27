@@ -13,7 +13,7 @@ const { readReportJson, writeStrippedReport, resolveMaxReportBytes } = require('
 
 // 必须与 mutation.yml 的矩阵名称保持一致；缺段时禁止把部分结果伪装成完整日报。
 const EXPECTED_SEGMENTS = Object.freeze([
-  'v3-entry', 'app', 'filter', 'formatter', 'message-store', 'network', 'pusher', 'rules', 'utils',
+  'v3-entry', 'app', 'log-trim', 'filter', 'formatter', 'message-store', 'network', 'pusher', 'rules', 'utils',
   'sendnotify-part1', 'sendnotify-part2',
   'failure-policy', 'storage-part1', 'storage-part2', 'agents', 'http', 'loop',
   'qinglong-push-part1', 'qinglong-push-part2', 'qinglong-push-part3', 'qinglong-push-part4',

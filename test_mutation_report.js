@@ -1331,7 +1331,7 @@ check('包含错误变异测试分段时拒绝发布不完整日报', () => {
 
 check('生产默认分段完整时允许生成日报', () => {
   const results = [
-    'v3-entry', 'app', 'filter', 'formatter', 'message-store', 'network', 'pusher', 'rules', 'utils',
+    'v3-entry', 'app', 'log-trim', 'filter', 'formatter', 'message-store', 'network', 'pusher', 'rules', 'utils',
     'sendnotify-part1', 'sendnotify-part2',
     'failure-policy', 'storage-part1', 'storage-part2', 'agents', 'http', 'loop',
     'qinglong-push-part1', 'qinglong-push-part2', 'qinglong-push-part3', 'qinglong-push-part4',
