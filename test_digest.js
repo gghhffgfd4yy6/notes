@@ -2565,6 +2565,155 @@ check('v3.566-2 7868478 “需买4件”是门槛条件，250g×2 19.17元 仍�
   assertClose(x.yuan_per_jin, 19.17)
 })
 
+check('v3.566-3 每斤价规格数量/区间重量回归：紧邻数量/区间×N/N件在前/N条装', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+  // 标题紧邻 “210g10支”：单支重×10
+  x = r('伊钰白糯玉米210g10支 19.9元', '伊钰 白糯玉米 210g 10支折1.99/支！！拍下【19.9元】')
+  assert.strictEqual(x.total_weight_g, 2100, '210g10支 必须按 210g×10 计')
+  assertClose(x.yuan_per_jin, 4.7381)
+  // 区间 + “/只” + “2条装”：取下限×2
+  x = r('大黄花鱼新鲜冷冻250-300g/只2条装 26.9元', '购买 1 件 实付26.9元（单件26.9元）')
+  assert.strictEqual(x.total_weight_g, 500, '250-300g/只2条装 必须按 250g×2 计')
+  assertClose(x.yuan_per_jin, 26.9)
+  // 区间 + ×N 支
+  x = r('开源保丰东北黑糯玉米220-250g*8支 15.9元', '开源保丰 东北黑糯玉米 220-250g*8支')
+  assert.strictEqual(x.total_weight_g, 1760, '220-250g*8支 必须按 220g×8 计')
+  assertClose(x.yuan_per_jin, 4.517)
+  x = r('东北黑糯玉米220g-250g*8支 15.56元', '东北黑糯玉米 220g-250g*8支')
+  assert.strictEqual(x.total_weight_g, 1760, '220g-250g*8支 必须按 220g×8 计')
+  assertClose(x.yuan_per_jin, 4.4205)
+  // 数量在前 “8根单根220-250g”
+  x = r('正宗东北黑糯玉米8根单根220-250g 15.5元', '单根220-250g 正宗东北黑糯玉米8根')
+  assert.strictEqual(x.total_weight_g, 1760, '8根单根220-250g 必须按 220g×8 计')
+  assertClose(x.yuan_per_jin, 4.4034)
+
+  // 防回归：既有正确口径保持不变
+  x = r('娃哈哈桂圆莲子八宝粥360g×12罐 36.61元', '')
+  assert.strictEqual(x.total_weight_g, 4320)
+  assertClose(x.yuan_per_jin, 4.2373)
+  x = r('燕之屋精炖即食燕窝礼盒40g×30瓶 800.1元', '')
+  assert.strictEqual(x.total_weight_g, 1200)
+  assertClose(x.yuan_per_jin, 333.375)
+  x = r('京鲜生广西沃柑净重6斤 17.91元', '')
+  assert.strictEqual(x.total_weight_g, 3000)
+  assertClose(x.yuan_per_jin, 2.985)
+  x = r('连咖啡 20ml×20颗 18.9元', '')
+  assert.strictEqual(x.status, 'skip')
+  assert.strictEqual(x.reason, 'volume_only')
+})
+
+check('v3.566-4 7858768 800g/箱×2件 规格倍率：1600g/件 → 9.36元/斤', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content })
+  const title = '老金磨方黑芝麻糊礼盒800g/箱×2件 29.95元'
+  let x = r(title, '商品面价59.95元；满119减60；购买 2 件；实付59.9元（单件29.95元）')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 1600, '800g/箱×2件 必须按 800g×2 计')
+  assertClose(x.total_price, 29.95)
+  assertClose(x.yuan_per_jin, 9.3594)
+  // 正文买2件59.9元与单件29.95元比例一致，仍为 9.36
+  x = r(title, '购买2件 实付59.9元（单件29.95元）')
+  assert.strictEqual(x.total_weight_g, 1600)
+  assertClose(x.yuan_per_jin, 9.3594)
+  const html = Digest.renderItem(foodNorm({
+    id: 7858768,
+    title,
+    content: '商品面价59.95元；满119减60；购买 2 件；实付59.9元（单件29.95元）',
+    price: ''
+  }))
+  assert.ok(html.includes(`${PER_JIN_OPEN}9.36元/斤</span>`), `应显示 9.36：${html}`)
+})
+
+check('v3.567-1 无×的 N支/根/条 按单件重×N；N条装/支装是袋内数量，不乘', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+  // 正例：210g10支/根/条 = 210g×10
+  for (const unit of ['支', '根', '条']) {
+    x = r(`伊钰白糯玉米210g10${unit} 19.9元`)
+    assert.strictEqual(x.status, 'computed', `210g10${unit} 应可计算`)
+    assert.strictEqual(x.total_weight_g, 2100, `210g10${unit} 必须按 210g×10 计`)
+    assertClose(x.yuan_per_jin, 4.7381)
+  }
+  // 反例：“N条装/支装/根装” 的 N 是袋内数量，W 是整袋总重
+  x = r('500g5条装 29.9元')
+  assert.strictEqual(x.total_weight_g, 500, '500g5条装 不得按 500g×5 计')
+  assertClose(x.yuan_per_jin, 29.9)
+  x = r('300g10支装 29元')
+  assert.strictEqual(x.total_weight_g, 300, '300g10支装 不得按 300g×10 计')
+  assertClose(x.yuan_per_jin, 48.3333)
+  x = r('500g5根装 29.9元')
+  assert.strictEqual(x.total_weight_g, 500, '500g5根装 不得按 500g×5 计')
+  assertClose(x.yuan_per_jin, 29.9)
+})
+
+check('v3.567-2 800g/箱×2件 正文三种单件价措辞都按整份规格计（9.36）', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content })
+  const title = '老金磨方黑芝麻糊礼盒800g/箱×2件 29.95元'
+  for (const content of ['单件29.95元', '29.95元/件', '每件29.95元']) {
+    const x = r(title, content)
+    assert.strictEqual(x.status, 'computed', `正文「${content}」应可计算`)
+    assert.strictEqual(x.total_weight_g, 1600, `正文「${content}」不得把规格倍率清零`)
+    assertClose(x.total_price, 29.95)
+    assertClose(x.yuan_per_jin, 9.3594)
+  }
+  // 普通“W 买N件”（非 /单位×N 规格）仍按原口径：正文“单件P元”时按单件重计，不误乘
+  const plain = r('老金磨方黑芝麻糊800g 买2件 29.95元', '单件29.95元')
+  assert.strictEqual(plain.total_weight_g, 800, '800g 买2件 配正文单件价不得误乘')
+  assertClose(plain.yuan_per_jin, 18.7188)
+})
+
+check('v3.567-3 边界口径回归：108.5g*15只 / 2113g30件礼盒 / 2包*480g / 720g×24个', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+  // 单件很小(只)通常是袋内只数，不乘 15
+  x = r('海乖乖鳕鱼肠108.5g*15只 29元')
+  assert.strictEqual(x.total_weight_g, 108.5, '108.5g*15只 按整包 108.5g 计')
+  assertClose(x.yuan_per_jin, 133.6406)
+  // 礼盒/组合装按整单总重
+  x = r('五谷磨房黑芝麻糊2113g30件礼盒 99元')
+  assert.strictEqual(x.total_weight_g, 2113, '2113g30件礼盒 按整单总重 2113g')
+  assertClose(x.yuan_per_jin, 23.4264)
+  // 大规格 “N包*W” 无规格描述：按整单总重（2包共 480g）
+  x = r('豆奶粉2包*480g 29元')
+  assert.strictEqual(x.total_weight_g, 480, '2包*480g 按整单总重 480g')
+  assertClose(x.yuan_per_jin, 30.2083)
+  // 大包装内个数：720g×24个 不乘 24
+  x = r('安井猪肉包720g×24个 46.1元')
+  assert.strictEqual(x.total_weight_g, 720, '720g×24个 按整包 720g 计')
+  assertClose(x.yuan_per_jin, 32.0139)
+})
+
+check('v3.568-1 每斤价按 catename 顶层大类判定：食品饮料不限频道，更多须食品词，其余拒绝', () => {
+  const title = '沃隆坚果礼盒1.32kg 99.9元'
+  const shown = (catename) => Digest.renderItem(norm({ id: 6401, title, content: '', price: '', catename }))
+  // 正例：食品饮料不限频道；复合大类含食品饮料；更多配食品词
+  for (const catename of ['微博线报-食品饮料-京东', '微博线报-食品饮料-淘宝', '微博线报-更多-京东', '好单线报-食品饮料|生活服务-京东']) {
+    const html = shown(catename)
+    assert.ok(html.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), `${catename} 必须显示：${html}`)
+  }
+  // 更多是混合来源：非食品（解析器可算出 19 元/斤）仍不得显示
+  const nonFoodHtml = Digest.renderItem(norm({ id: 6402, title: '不锈钢盆500g 19元', content: '', price: '', catename: '微博线报-更多-京东' }))
+  assert.ok(!nonFoodHtml.includes('元/斤'), `更多分类非食品不得显示：${nonFoodHtml}`)
+  assert.ok(!nonFoodHtml.includes(Digest.STYLE.perJin), '更多分类非食品不得带入每斤价样式')
+  // 负例：非食品大类、不足 3 段（两段串/无分割）一律不显示
+  for (const catename of ['酷安', '微博超话', '微博线报-京东', '好单线报-生活服务-京东', '好单线报-家居日用-京东', '好单线报-电脑数码-京东', '好单线报-食品饮料']) {
+    const html = shown(catename)
+    assert.ok(!html.includes('元/斤'), `${catename} 不得显示每斤价：${html}`)
+    assert.ok(!html.includes(Digest.STYLE.perJin), `${catename} 不得带入每斤价样式`)
+  }
+  // 鱼饲料：非食品词拦截（宁可不显示）
+  const feed = PerJin.evaluate({ title: '鱼食饲料500g 19元', content: '' })
+  assert.strictEqual(feed.status, 'skip')
+  assert.strictEqual(feed.reason, 'non_food')
+})
+
+check('v3.568-2 旧队列 perJinText 为空的微博食品条目：renderItem 时重算并显示', () => {
+  const item = norm({ id: 6410, title: '沃隆坚果礼盒1.32kg 99.9元', content: '礼盒装', price: '', catename: '微博线报-食品饮料-京东' })
+  const legacy = { ...item, perJinText: '' }
+  const html = Digest.renderItem(legacy)
+  assert.ok(html.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), `旧队列空 perJinText 必须重算显示：${html}`)
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {

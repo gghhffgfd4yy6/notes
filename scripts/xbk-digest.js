@@ -538,9 +538,12 @@ function noteBlock (note) {
 
 // v3.562：每斤价（元/500g）。解析器只在有把握（computed）时返回数值，其余（skip / 异常）
 // 一律返回空串——拿不准宁可不显示，绝不能推一个算错的价格。只输出数字，不参与 HTML 拼接。
-// 范围门槛：来源分类以“好单线报-食品饮料-”或“好单线报-更多-”开头的条目才显示（生活服务/微博/
-// 酷安/超话等即使解析成功也不展示），口径紧于解析器本身。2026-12-24：源站把部分食品归到“更多”
-// （如 7862715 牛胸肋条，解析成功 35.955 元/斤），允许“更多”来源显示；非食品标题仍由解析器 skip。
+// 范围门槛（v3.568）：按 catename 顶层大类判定——catename 形如「频道-大类(|大类)-平台」，
+// 少于 3 段视为无效（保持「好单线报-食品饮料」这类两段串不显示）；取第 2 段按「|」拆成顶层大类
+// 集合：含「食品饮料」即放行（不限频道：好单线报/微博线报等）；否则含「更多」仍须标题/正文命中
+// 食品词才放行；其余（生活服务/家居日用/电脑数码/酷安/超话等）一律拒绝。只做 split 与精确比较。
+// 2026-12-24：源站把部分食品归到“更多”（如 7862715 牛胸肋条，解析成功 35.955 元/斤），
+// 允许“更多”来源显示；非食品标题仍由解析器 skip。
 // 缓存只在同一对象且 title/body/catename 未变时命中；ensureSingleFits 的截断副本是每次新建的
 // 对象，不走缓存，而是通过 perJinText 显式携带原条目的每斤价（截断只影响展示，不重算价格）。
 const perJinCache = new WeakMap()
@@ -549,8 +552,11 @@ const PER_JIN_MORE_FOOD_RE = /(?:食|吃|牛|羊|猪|鸡|鸭|鹅|鱼|虾|蟹|肉
 
 function perJinEligible (item) {
   if (typeof item.catename !== 'string') return false
-  if (item.catename.startsWith('好单线报-食品饮料-')) return true
-  if (!item.catename.startsWith('好单线报-更多-')) return false
+  const segs = item.catename.split('-')
+  if (segs.length < 3) return false
+  const cats = segs[1].split('|')
+  if (cats.includes('食品饮料')) return true
+  if (!cats.includes('更多')) return false
   return PER_JIN_MORE_FOOD_RE.test(`${item.title || ''} ${item.body || item.content || ''}`)
 }
 
