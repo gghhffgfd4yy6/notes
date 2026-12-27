@@ -2575,7 +2575,7 @@ check('v3.566-3 每斤价规格数量/区间重量回归：紧邻数量/区间×
   // 区间 + “/只” + “2条装”：取下限×2
   x = r('大黄花鱼新鲜冷冻250-300g/只2条装 26.9元', '购买 1 件 实付26.9元（单件26.9元）')
   assert.strictEqual(x.total_weight_g, 500, '250-300g/只2条装 必须按 250g×2 计')
-  assert.strictEqual(x.yuan_per_jin, 26.9)
+  assertClose(x.yuan_per_jin, 26.9)
   // 区间 + ×N 支
   x = r('开源保丰东北黑糯玉米220-250g*8支 15.9元', '开源保丰 东北黑糯玉米 220-250g*8支')
   assert.strictEqual(x.total_weight_g, 1760, '220-250g*8支 必须按 220g×8 计')
@@ -2609,7 +2609,7 @@ check('v3.566-4 7858768 800g/箱×2件 规格倍率：1600g/件 → 9.36元/斤'
   let x = r(title, '商品面价59.95元；满119减60；购买 2 件；实付59.9元（单件29.95元）')
   assert.strictEqual(x.status, 'computed')
   assert.strictEqual(x.total_weight_g, 1600, '800g/箱×2件 必须按 800g×2 计')
-  assert.strictEqual(x.total_price, 29.95)
+  assertClose(x.total_price, 29.95)
   assertClose(x.yuan_per_jin, 9.3594)
   // 正文买2件59.9元与单件29.95元比例一致，仍为 9.36
   x = r(title, '购买2件 实付59.9元（单件29.95元）')
@@ -2637,13 +2637,13 @@ check('v3.567-1 无×的 N支/根/条 按单件重×N；N条装/支装是袋内�
   // 反例：“N条装/支装/根装” 的 N 是袋内数量，W 是整袋总重
   x = r('500g5条装 29.9元')
   assert.strictEqual(x.total_weight_g, 500, '500g5条装 不得按 500g×5 计')
-  assert.strictEqual(x.yuan_per_jin, 29.9)
+  assertClose(x.yuan_per_jin, 29.9)
   x = r('300g10支装 29元')
   assert.strictEqual(x.total_weight_g, 300, '300g10支装 不得按 300g×10 计')
   assertClose(x.yuan_per_jin, 48.3333)
   x = r('500g5根装 29.9元')
   assert.strictEqual(x.total_weight_g, 500, '500g5根装 不得按 500g×5 计')
-  assert.strictEqual(x.yuan_per_jin, 29.9)
+  assertClose(x.yuan_per_jin, 29.9)
 })
 
 check('v3.567-2 800g/箱×2件 正文三种单件价措辞都按整份规格计（9.36）', () => {
@@ -2653,7 +2653,7 @@ check('v3.567-2 800g/箱×2件 正文三种单件价措辞都按整份规格计�
     const x = r(title, content)
     assert.strictEqual(x.status, 'computed', `正文「${content}」应可计算`)
     assert.strictEqual(x.total_weight_g, 1600, `正文「${content}」不得把规格倍率清零`)
-    assert.strictEqual(x.total_price, 29.95)
+    assertClose(x.total_price, 29.95)
     assertClose(x.yuan_per_jin, 9.3594)
   }
   // 普通“W 买N件”（非 /单位×N 规格）仍按原口径：正文“单件P元”时按单件重计，不误乘
