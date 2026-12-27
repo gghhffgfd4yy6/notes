@@ -288,7 +288,7 @@ jobs:
           # V3 入口及拆分模块
           - name: v3-entry
             src: "xbk_function_v3.js"
-            mutate: "xbk_function_v3.js:1-862"
+            mutate: "xbk_function_v3.js:1-863"
             config: "stryker.tap.config.js"
           # app 不能按行段拆（Σparts=full 不可满足，已实测）：xbk_app.js 的 createApp 函数体
           # BlockStatement 变异体跨 106-4280 行、`const App = {` 的 ObjectLiteral 变异体跨 694-4278 行，
