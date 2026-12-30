@@ -75,7 +75,7 @@
   "private": true,
   "overrides": {
     "qs": "6.17.1",
-    "tar": "8.0.5"
+    "tar": "8.2.3"
   },
   "devDependencies": {
     "@stryker-mutator/core": "^10.0.0",
