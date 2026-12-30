@@ -2714,6 +2714,42 @@ check('v3.568-2 旧队列 perJinText 为空的微博食品条目：renderItem �
   assert.ok(html.includes(`${PER_JIN_OPEN}37.84元/斤</span>`), `旧队列空 perJinText 必须重算显示：${html}`)
 })
 
+check('v3.570-1 泡芙被按非食品处理，不显示每斤价', () => {
+  const r = PerJin.evaluate({
+    title: '胖东来神气小鹿云感泡芙被2×2.4米重5斤 89元',
+    content: '胖东来同款 神气小鹿A类冬款 云感零压裸感泡芙被2✘2.4米 重5.0斤💰89'
+  })
+  assert.strictEqual(r.status, 'skip')
+  assert.strictEqual(r.reason, 'non_food')
+})
+
+check('v3.570-2 每斤价：单件价按件数、返超市卡净价', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x
+
+  x = r('湾仔码头水饺1000g48只任选4件 22.97元', '湾仔码头 水饺合集到手22.97元/件（1000g/件），任选4件')
+  assert.strictEqual(x.total_weight_g, 4000)
+  assertClose(x.total_price, 91.88)
+  assertClose(x.yuan_per_jin, 11.485)
+
+  x = r('十月稻田血糯米2斤买2件 41.72元', '十月稻田 血糯米 2斤，买2件41.72，共返32超市卡')
+  assertClose(x.total_price, 9.72)
+  assert.strictEqual(x.total_weight_g, 2000)
+  assertClose(x.yuan_per_jin, 2.43)
+
+  x = r('十月稻田血糯米2斤 4.86元', '拍2件，每件20.86返16卡')
+  assertClose(x.total_price, 4.86)
+  assertClose(x.yuan_per_jin, 2.43)
+
+  x = r('五芳斋真空特级广式烤肉肠共500g袋装×2 17.95元', '五芳斋 真空特级广式烤肉肠 共500g 袋装×2 17.95元（需买2件，需用券）')
+  assert.strictEqual(x.total_weight_g, 500)
+  assertClose(x.yuan_per_jin, 17.95)
+
+  x = r('白象汤好喝招牌猪骨汤面107.5g×5袋 9.49元', '实付9.49元（实付单件9.49元）满3.01减3')
+  assert.strictEqual(x.total_weight_g, 537.5)
+  assertClose(x.yuan_per_jin, 8.8279)
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {
