@@ -6868,6 +6868,59 @@ async function reworkRegressionTests () {
     assert.ok(!fns.ttDeletePreviewText({ available: true, capped: false, reEvalCount: 5 }).includes('命中'), '文案不得再用「命中」误导方向')
   })
 
+  await aok('行为: 临时屏蔽词适用字段摘要显示中文，添加时按选项顺序提交字段名数组', async () => {
+    const { runInSandbox } = require('./test/_vm-sandbox')
+    const pages = loadModel(path.join(CONSOLE_ASSET_DIR, 'pages.js'))
+    const constants = new Set(['FILTER_GROUPS', 'TTL_FIELD_OPTIONS', 'TTL_DEFAULT_FIELDS', 'TTL_EXPIRY_PILLS'])
+    const code = pages.ast.body.filter(n => n.type === 'VariableDeclaration'
+      ? n.declarations.some(d => constants.has(d.id.name))
+      : n.type === 'FunctionDeclaration' && ['ttlExpiryLabel', 'FilterTtlSection'].includes(n.id.name)
+    ).map(n => pages.code.slice(n.start, n.end)).join('\n')
+    // 用实际 htm 模板生成虚拟节点；按 hook 调用顺序保存状态，让复选框的 onChange 驱动下一次渲染。
+    const state = new Map()
+    let cursor = 0
+    const section = runInSandbox(`${code}\n;FilterTtlSection`, {
+      ...await import('./scripts/console-assets/pure.mjs'),
+      fmtTime: require('./scripts/console-assets/format.js').fmtTime,
+      html: require('./scripts/console-assets/htm-preact.module.js').html,
+      Button: 'button',
+      useEffect () {},
+      useState (initial) {
+        const slot = cursor++
+        if (!state.has(slot)) state.set(slot, initial)
+        return [state.get(slot), next => state.set(slot, typeof next === 'function' ? next(state.get(slot)) : next)]
+      }
+    })
+    const nodes = node => {
+      if (Array.isArray(node)) return node.flatMap(nodes)
+      return node?.props ? [node, ...nodes(node.props.children)] : []
+    }
+    const render = onAdd => {
+      cursor = 0
+      return nodes(section({ entries: [], serverNow: Date.now(), onAdd }))
+    }
+    const toggle = key => {
+      const label = render().find(n => n.type === 'label' && n.key === key)
+      nodes(label).find(n => n.props.type === 'checkbox').props.onChange()
+    }
+    const check = (summary, fields) => {
+      const submitted = []
+      const view = render(input => { submitted.push(input.fields) })
+      assert.strictEqual(view.find(n => n.props.class === 'fr-chosen-fields').props.children, summary)
+      view.find(n => n.props.children === '添加并保存').props.onClick()
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(submitted)), [fields])
+    }
+    render().find(n => n.props.id === 'fr-ttl-pattern').props.onInput({ target: { value: '测试词' } })
+    check('屏蔽标题、屏蔽内容', ['pingbibiaoti', 'pingbineirong'])
+    toggle('pingbibiaoti')
+    check('屏蔽内容', ['pingbineirong'])
+    toggle('pingbineirong')
+    check('尚未选择适用字段', [])
+    toggle('pingbineirong')
+    toggle('pingbilouzhu')
+    check('屏蔽楼主、屏蔽内容', ['pingbilouzhu', 'pingbineirong'])
+  })
+
   await aok('控制台临时屏蔽词 UI 接线 AST: 11 字段默认/控件/批量续期/过期禁用/草稿剥 serverNow 省略 null/宽匹配与损坏复用确认/删除预览+baseRevision/删除计数/CSS 44px', () => {
     const pages = loadModel(path.join(CONSOLE_ASSET_DIR, 'pages.js'))
     const pureBinds = importBindings(pages, './pure.mjs')
@@ -12918,8 +12971,8 @@ async function main () {
     // 首屏必须有失败横幅；状态卡必须消费 stats 并显示成功率。
     const banner = markup.functionNodeOf(components, 'AlertBanner')
     assert.ok(banner, '首屏必须有失败横幅（AlertBanner）')
-    const statusCards = markup.functionNodeOf(components, 'StatusCards')
-    assert.ok(statusCards, '必须有状态卡组件（StatusCards）')
+    const statusCards = markup.functionNodeOf(components, 'StatusCardsHtml')
+    assert.ok(statusCards, '必须有状态卡组件（StatusCardsHtml）')
     assert.ok(findAll(statusCards, (n) => n.type === 'BinaryExpression' &&
       exprLabel(n) === 'state.stats.status === "ok"').length >= 1, '状态卡必须消费 stats（status === ok 分支）')
     assert.ok(stringValuesOf(statusCards).some((value) => value.includes('成功率')), '状态卡必须显示成功率')
@@ -13087,7 +13140,7 @@ async function main () {
     const container = overview.children.filter((child) => child.type === 'element')[0]
     assert.ok(container, '概览区块必须有一个包裹容器')
     const order = container.children.filter((child) => child.type === 'element').map((child) => child.name)
-    assert.deepStrictEqual(order, ['AlertBanner', 'TideHero', 'RecentMessages', 'TriggerBar', 'StatusCards', 'RunsPanel', 'TrendsPanel',
+    assert.deepStrictEqual(order, ['AlertBanner', 'TideHeroHtml', 'RecentMessages', 'TriggerBar', 'StatusCardsHtml', 'RunsPanel', 'TrendsPanel',
       'RunHistoryPanel', 'CacheHealthPanel'],
     `概览必须按「异常 → 灯塔状态 → 最近推送 → 操作 → 统计 → 触发历史 → 趋势 → 逐轮历史 → 缓存健康」排列（实际 ${JSON.stringify(order)}）`)
     // 触发历史须常驻概览（空态显示暂无记录），不得随任务结束消失。
@@ -13124,16 +13177,16 @@ async function main () {
       '每张占位卡的明细行数必须固定（行数变了卡片就会变高/变矮）')
     assert.deepStrictEqual(cards.map((node) => linesOf(node).elements.every((el) => el.type === 'Literal')).filter((ok) => !ok),
       [], '占位明细必须是字面量（动态值会让首帧再变一次）')
-    // 占位分支必须是 StatusCards 的第一个语句：之前任何 return null 都会让首帧没有卡片。
-    const statusCards = markup.functionNodeOf(components, 'StatusCards')
-    assert.ok(statusCards, '必须有 StatusCards 组件')
+    // 占位分支必须是 StatusCardsHtml 的第一个语句：之前任何 return null 都会让首帧没有卡片。
+    const statusCards = markup.functionNodeOf(components, 'StatusCardsHtml')
+    assert.ok(statusCards, '必须有 StatusCardsHtml 组件')
     const first = statusCards.body.body[0]
     assert.ok(first && first.type === 'IfStatement' && exprLabel(first.test) === '!state',
-      'StatusCards 的第一个分支必须是 !state 占位分支（之前不得有 return null）')
+      'StatusCardsHtml 的第一个分支必须是 !state 占位分支（之前不得有 return null）')
     const placeholderReturn = first.consequent.body.find((stmt) => stmt.type === 'ReturnStatement')
     assert.ok(placeholderReturn, '占位分支必须返回占位网格')
     const gridEl = markup.allElements(markup.markupOf(placeholderReturn.argument, { expandTemplates: true }))[0]
-    assert.strictEqual(gridEl && gridEl.name, 'CardsGrid', 'StatusCards 的占位分支必须直接返回卡片网格')
+    assert.strictEqual(gridEl && gridEl.name, 'CardsGridHtml', 'StatusCardsHtml 的占位分支必须直接返回卡片网格')
     assert.strictEqual(exprLabel(markup.attrExpr(gridEl, 'busy')), '!err', '占位态必须把 !err 传给 busy（失败时不再转圈）')
     // 占位文案由 err 决定：失败时写「读取失败」，加载中写「正在读取…」。
     const hintDecl = findFirst(first.consequent, (n) => n.type === 'VariableDeclarator' && n.id.name === 'hint')
@@ -13160,14 +13213,14 @@ async function main () {
     }
     // App 必须把状态接口的失败传给状态卡。
     const statusEl = templateRootsOf(markup.functionNodeOf(ui, 'App')).flatMap((root) => markup.allElements(root))
-      .find((el) => el.name === 'StatusCards')
-    assert.ok(statusEl, 'App 必须渲染 StatusCards')
+      .find((el) => el.name === 'StatusCardsHtml')
+    assert.ok(statusEl, 'App 必须渲染 StatusCardsHtml')
     assert.strictEqual(exprLabel(markup.attrExpr(statusEl, 'err')), 'statusFailed', 'App 必须把状态接口的失败传给状态卡')
   })
 
   await aok('结构红线: 304 跳过轮必须显示「未修改跳过」（reused 透传后的两处渲染）', () => {
     const components = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
-    const statusCards = markup.functionNodeOf(components, 'StatusCards')
+    const statusCards = markup.functionNodeOf(components, 'StatusCardsHtml')
     const reusedBranches = findAll(statusCards, (n) => n.type === 'ConditionalExpression' &&
       exprLabel(n.test) === 'runReused')
     assert.ok(reusedBranches.some((node) => exprLabel(node.consequent) === '"未修改跳过"'),
@@ -13184,11 +13237,11 @@ async function main () {
   })
 
   await aok('结构红线: 部件 invalid/tooLarge 不得渲染成「暂无数据」（损坏 ≠ 缺失）', async () => {
-    // C7-033：readStatus 对 invalid/tooLarge 不给 value，StatusCards 的 rep/run 都变成 null，
+    // C7-033：readStatus 对 invalid/tooLarge 不给 value，StatusCardsHtml 的 rep/run 都变成 null，
     // 与 missing 走同一条 !rep / !run 分支 ⇒ 卡片写「暂无数据」、徽标写「—」；标题状态点也
     // 只读 value 里的 failed/interrupted ⇒ 还是绿的。损坏被伪装成缺失/健康。
     const components = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
-    const statusCards = markup.functionNodeOf(components, 'StatusCards')
+    const statusCards = markup.functionNodeOf(components, 'StatusCardsHtml')
     // 状态卡必须先判定部件是「损坏」还是「还没生成」（缺这一层 ⇒ 损坏落进「暂无数据」）。
     assert.deepStrictEqual(callSites(statusCards, 'partBroken').map((call) => exprLabel(call.arguments[0])).sort(),
       ['state.report', 'state.run'], '状态卡必须同时判定 run / report 是否损坏')
@@ -15834,7 +15887,7 @@ async function main () {
     const enterOpts = new Map(enterCall.arguments[1].properties.map((prop) => [prop.key.name, prop.value]))
     assert.deepStrictEqual([enterOpts.get('transform').value, memberPath(enterOpts.get('duration'))],
       [false, 'MOTION.fast'], '切页入场不做位移（transform: false）且用 fast 档')
-    assert.ok(callSites(markup.functionNodeOf(componentsModel, 'CardsGrid'), 'useRevealWhen')
+    assert.ok(callSites(markup.functionNodeOf(componentsModel, 'CardsGridHtml'), 'useRevealWhen')
       .some((call) => sameShapeOf(call.arguments[1], '!busy && cards.length > 0')),
     '状态卡片必须在数据到齐后入场（useRevealWhen(ref, !busy && cards.length > 0, …)）')
     // J. 层叠与素材：motion 层注册在 utilities 之前，抖动关键帧与主题过渡都在。
@@ -19950,8 +20003,8 @@ async function main () {
     assert.strictEqual(pure.statsTailNote(null), '', '没有 stats 时不得报截断')
     // 接线：今日卡必须走这个判定（不能只给周卡加标注），hint 里必须带上 note。
     const componentsModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
-    const cardsFn = markup.functionNodeOf(componentsModel, 'StatusCards')
-    assert.ok(cardsFn, 'components.js 必须有 StatusCards（今日卡的宿主）')
+    const cardsFn = markup.functionNodeOf(componentsModel, 'StatusCardsHtml')
+    assert.ok(cardsFn, 'components.js 必须有 StatusCardsHtml（今日卡的宿主）')
     const todayDecl = findFirst(cardsFn, (n) => n.type === 'VariableDeclarator' && n.id.type === 'Identifier' &&
       n.id.name === 'todayCard')
     assert.ok(todayDecl && todayDecl.init.type === 'CallExpression' && exprLabel(todayDecl.init.callee) === 'todayCardView',

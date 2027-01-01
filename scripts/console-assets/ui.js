@@ -1,7 +1,7 @@
 // scripts/console-assets/ui.js —— 控制台外壳层（v3.367 从 app.js 拆出，v3.369 再拆出 pages.js）。
 // 这里只剩：App 组件、主题切换、首屏快照、回到顶部；各页面面板在 pages.js（顺序在前）。
 // 入口 app.js 只 import App。依赖方向单向，无循环引用。
-import { AUTO_DEFAULT_S, AlertBanner, AutoRefreshText, Badge, Button, LeaveGuardDialog, StatusCards, TapTip, TideHero, TriggerBar, clampAutoSeconds, fmtWeekday, stickyPad } from './components.js'
+import { AUTO_DEFAULT_S, AlertBanner, AutoRefreshText, Badge, Button, LeaveGuardDialog, StatusCardsHtml, TapTip, TideHeroHtml, TriggerBar, clampAutoSeconds, fmtWeekday, stickyPad } from './components.js'
 import { BOOT, apiGetAuto, apiGetConsoleSettings, apiGetLogs, apiGetRuns, apiGetStatus, apiGetSys, apiSetAuto } from './api.js'
 import { BUSY_FALLBACK_MS, AUTO_POLL_MS, POLL_BUSY_MS, POLL_MS, SSE_HEARTBEAT_MS, TZ_LABEL, VERSION_CHECK_MS } from './constants.js'
 import { MOTION, enter, motionOK, panIn, useTabSwipe } from './motion.js'
@@ -103,6 +103,7 @@ const TAB_LABELS = {
   sys: '系统',
   more: '更多'
 }
+const TAB_LABEL_BY_KEY = new Map(Object.entries(TAB_LABELS))
 
 // ── 主题（v3.323）──────────────────────────────────────────────────────────
 // 4 套配色只换 token（见 app.css 的 data-theme 块），不动布局。首帧由服务端把
@@ -116,7 +117,7 @@ const THEMES = [
 ]
 const THEME_COOKIE = 'xbk_theme'
 // 图标沿用试样的细线笔触。仅有装饰作用，按钮的文字始终可见。
-const ICONS = {
+const ICONS = new Map(Object.entries({
   overview: 'M5 3h4q1 0 1 1v6H3V5q0-2 2-2ZM15 3h4q2 0 2 2v5h-7V4q0-1 1-1ZM3 14h7v7H5q-2 0-2-2ZM14 14h7v5q0 2-2 2h-5Z',
   messages: 'M2.5 13 5 5a2 2 0 0 1 2-1.5h10A2 2 0 0 1 19 5l2.5 8v5a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2ZM3 13h5a4 4 0 0 0 8 0h5',
   search: 'M18 10.5A7.5 7.5 0 1 1 3 10.5a7.5 7.5 0 1 1 15 0Zm-2.2 5.3L21 21',
@@ -129,24 +130,24 @@ const ICONS = {
   moon: 'M20.5 14.2A9 9 0 0 1 9.8 3.5a9.1 9.1 0 1 0 10.7 10.7ZM17 3v5m-2.5-2.5h5',
   sun: 'M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
   palette: 'M12 3a9 9 0 1 0 0 18c4 0-2-5 2-5h3a4 4 0 0 0 4-4 9 9 0 0 0-9-9ZM7 12h.2M9 8h.2m4.8 0h.2m2.8 3h.2'
+}))
+
+function TideIconHtml ({ name }) {
+  return html`<svg class="tide-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d=${ICONS.get(name)} /></svg>`
 }
 
-function TideIcon ({ name }) {
-  return html`<svg class="tide-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d=${ICONS[name]} /></svg>`
-}
-
-const MORE_HINTS = {
+const MORE_HINTS = new Map(Object.entries({
   config: '运行参数与推送渠道',
   filter: '编辑、预览与版本回滚',
   sys: '设置、备份与登录安全'
-}
+}))
 
-function MorePage ({ onSelect }) {
+function MorePageHtml ({ onSelect }) {
   return html`<div class="more-list">
-    ${moreKeys.map((key) => html`<button key=${key} type="button" class="more-link" aria-label=${TAB_LABELS[key]} aria-describedby=${'more-' + key} onClick=${() => onSelect(key)}>
-      <span class="more-art"><${TideIcon} name=${key} /></span>
-      <span><strong>${TAB_LABELS[key]}</strong><small id=${'more-' + key}>${MORE_HINTS[key]}</small></span>
-      <${TideIcon} name="next" />
+    ${moreKeys.map((key) => html`<button key=${key} type="button" class="more-link" aria-label=${TAB_LABEL_BY_KEY.get(key)} aria-describedby=${'more-' + key} onClick=${() => onSelect(key)}>
+      <span class="more-art"><${TideIconHtml} name=${key} /></span>
+      <span><strong>${TAB_LABEL_BY_KEY.get(key)}</strong><small id=${'more-' + key}>${MORE_HINTS.get(key)}</small></span>
+      <${TideIconHtml} name="next" />
     </button>`)}
   </div>`
 }
@@ -1336,7 +1337,7 @@ function App () {
   return html`<div class="wrap" ref=${wrapRef}>
     <header class="topbar">
       <div class="sync" ref=${syncRef} role="group" aria-label="状态与刷新" tabindex="0">
-        ${(tab === 'overview' || tab === 'more') && html`<h1 class="tide-heading">${TAB_LABELS[tab]}</h1>`}
+        ${(tab === 'overview' || tab === 'more') && html`<h1 class="tide-heading">${TAB_LABEL_BY_KEY.get(tab)}</h1>`}
         <${Badge} tone=${authExpired ? 'bad' : locking ? 'run' : 'ok'}>${badgeText}<//>
         <span class="sync-meta">
           ${pull.state !== 'idle'
@@ -1348,7 +1349,7 @@ function App () {
         <button type="button" class="sync-toggle theme-btn" onClick=${cycleTheme}
           aria-label=${'切换主题（当前 ' + themeLabel + '，下一套 ' + nextThemeLabel + '）'}
           title=${'主题：' + themeLabel + ' → ' + nextThemeLabel}>
-          <${TideIcon} name=${theme === 'light' ? 'moon' : nextThemeLabel === '明亮' ? 'sun' : 'palette'} />
+          <${TideIconHtml} name=${theme === 'light' ? 'moon' : nextThemeLabel === '明亮' ? 'sun' : 'palette'} />
         </button>
       </div>
       ${syncErr ? html`<div class="sync-fail" role="status">${syncErr}</div>` : ''}
@@ -1376,7 +1377,7 @@ function App () {
     <nav class="tabs" aria-label="主导航" ref=${tabsRef} data-edge=${tabEdge || undefined} onScroll=${syncTabEdge}>
       ${TABS.filter((t) => t.key !== 'more').map((t) => html`<button type="button" key=${t.key} class=${'tab-btn' + (tab === t.key ? ' active' : '')}
         aria-current=${tab === t.key ? 'page' : undefined}
-        onClick=${() => switchTab(t.key)}><${TideIcon} name=${t.key} />${t.label}</button>`)}
+        onClick=${() => switchTab(t.key)}><${TideIconHtml} name=${t.key} />${t.label}</button>`)}
     </nav>
 
     <main class="main" id="main" ref=${mainRef}>
@@ -1384,7 +1385,7 @@ function App () {
     ${!authExpired && visited.has('overview') && html`<section class="page" hidden=${tab !== 'overview'}>
       <div>
       <${AlertBanner} state=${state} onOpenLog=${openLog} />
-      <${TideHero} state=${state} err=${statusFailed} autoState=${autoState} onMessages=${() => switchTab('messages')} />
+      <${TideHeroHtml} state=${state} err=${statusFailed} autoState=${autoState} onMessages=${() => switchTab('messages')} />
       <${RecentMessages} active=${tab === 'overview'} pollTick=${pollTick} onMessages=${() => switchTab('messages')} />
       <${TriggerBar} onTriggered=${handleTriggered} locking=${locking} setBusy=${setBusy} runs=${runs} active=${tab === 'overview'}
         auto=${{
@@ -1401,7 +1402,7 @@ function App () {
           stop: stopAuto,
           save: saveAutoInterval
         }} />
-      <${StatusCards} state=${state} err=${statusFailed} />
+      <${StatusCardsHtml} state=${state} err=${statusFailed} />
       <${RunsPanel} runs=${runs} status=${runsState} active=${tab === 'overview'} pollMs=${autoRefresh && tab === 'overview' ? pollMs : 0} onRefresh=${refreshSplit} />
       <${TrendsPanel} active=${tab === 'overview'} />
       <${RunHistoryPanel} onOpenLog=${openLog} active=${tab === 'overview'} />
@@ -1442,14 +1443,14 @@ function App () {
     </section>`}
 
     ${!authExpired && visited.has('more') && html`<section class="page" hidden=${tab !== 'more'}>
-      <${MorePage} onSelect=${switchTab} />
+      <${MorePageHtml} onSelect=${switchTab} />
     </section>`}
     </main>
 
     ${!authExpired && html`<nav class="tide-dock" aria-label="主导航">
       ${dockKeys.map((key) => html`<button key=${key} type="button"
         aria-current=${key === tab ? 'page' : (key === 'more' && moreKeys.includes(tab) ? 'location' : undefined)}
-        onClick=${() => switchTab(key)}><${TideIcon} name=${key} /><span>${TAB_LABELS[key]}</span></button>`)}
+        onClick=${() => switchTab(key)}><${TideIconHtml} name=${key} /><span>${TAB_LABEL_BY_KEY.get(key)}</span></button>`)}
     </nav>`}
     <footer class="foot">
       正式运行会在确认后推送，试运行只抓取。<br />每次只能运行一个任务。

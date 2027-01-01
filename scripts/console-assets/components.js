@@ -704,7 +704,7 @@ function channelInfo (state) {
 // （{status, value}），此前 SPA 从未渲染——无脚本降级版有此信息，JS 版反而丢失。
 // 口径与 formatStatus 一致：missing=中性暂无；invalid=红；ok 时展示最近时间与原因分布。
 // C7-058：诊断只解析一次。旧实现返回单元素数组（调用方还得 `[0] || null`），
-// 而 StatusCards 又把 value.byReason 自己算了一遍——同一份原因分布两处格式还不一样
+// 而 StatusCardsHtml 又把 value.byReason 自己算了一遍——同一份原因分布两处格式还不一样
 // （这里 `k=n`，卡片里 `k n`），合计条数也只在一个地方算。现在返回一个对象，
 // 原因文案 / 合计条数 / 最近时间一次算好，卡片只负责拼两行文本。
 function diagInfo (state) {
@@ -790,7 +790,7 @@ function AlertBanner ({ state, onOpenLog }) {
 
 // ── 概览：海岸与排程 ─────────────────────────────────────────────────────────
 // 只挂载一份；渐变、鸟群等 SVG 内部引用使用独立前缀，不与页面锚点冲突。
-function TideCoast () {
+function TideCoastHtml () {
   return html`
     <svg aria-hidden="true" class="coast" viewBox="0 0 360 180" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
     <defs>
@@ -841,7 +841,7 @@ function TideCoast () {
 
 // 今日统计来自 run.log 的上海日界；自动开关和排程仅取 /api/auto，
 // 不能从「最近一轮成功」、前端刷新间隔或开关的缺省值推断服务器在运行。
-function TideHero ({ state, err, autoState, onMessages }) {
+function TideHeroHtml ({ state, err, autoState, onMessages }) {
   const stats = state && state.stats && state.stats.status === 'ok' ? state.stats.value : null
   const today = stats && stats.today
   const count = today && validCounter(today.pushed) ? String(today.pushed) : '—'
@@ -869,7 +869,7 @@ function TideHero ({ state, err, autoState, onMessages }) {
   }
   return html`<section class="tide-hero" aria-label="推送与运行" aria-busy=${busy ? 'true' : undefined}>
     <button type="button" class="tide-cover" onClick=${onMessages}>
-      <${TideCoast} />
+      <${TideCoastHtml} />
       <span class="tide-label">今日推送
         <svg aria-hidden="true" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3 5 5-5 5" /></svg>
       </span>
@@ -900,7 +900,7 @@ const CARD_PLACEHOLDERS = [
   { title: '通道与过滤', tone: 'run', badge: '—', main: { num: '—', unit: '条被过滤', hint: '正在读取…' }, lines: ['最近过滤 —', '原因 —'] }
 ]
 
-function CardsGrid ({ cards, busy }) {
+function CardsGridHtml ({ cards, busy }) {
   const ref = useRef(null)
   // 占位卡也算 .card：等真实数据（busy 结束）再播，别把入场浪费在「正在读取…」上。
   useRevealWhen(ref, !busy && cards.length > 0, '.card', { y: 18, step: 0.05, cap: 5 })
@@ -915,12 +915,12 @@ function CardsGrid ({ cards, busy }) {
   </section>`
 }
 
-function StatusCards ({ state, err }) {
+function StatusCardsHtml ({ state, err }) {
   // 占位文案只区分「正在读」与「读取失败」两种，都是一行，不改变预留高度。
   if (!state) {
     const hint = err ? '读取失败' : '正在读取…'
     const cards = CARD_PLACEHOLDERS.map((c) => ({ ...c, main: { ...c.main, hint } }))
-    return html`<${CardsGrid} cards=${cards} busy=${!err} />`
+    return html`<${CardsGridHtml} cards=${cards} busy=${!err} />`
   }
   const rep = state.report && state.report.value ? state.report.value : null
   const repTone = partTone(state.report, repIsOk(state))
@@ -1033,7 +1033,7 @@ function StatusCards ({ state, err }) {
         : ['最近过滤 —', '原因 —']
     }
   ]
-  return html`<${CardsGrid} cards=${cards} />`
+  return html`<${CardsGridHtml} cards=${cards} />`
 }
 
 // ── 组件：触发按钮 ──────────────────────────────────────────────────────────
@@ -1690,9 +1690,9 @@ export {
   PanelSkeleton,
   RUN_LOG_WAIT_MS,
   Reveal,
-  StatusCards,
+  StatusCardsHtml,
   TapTip,
-  TideHero,
+  TideHeroHtml,
   TriggerBar,
   channelLabel,
   clampAutoSeconds,

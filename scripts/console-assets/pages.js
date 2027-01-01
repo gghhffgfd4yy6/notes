@@ -5025,7 +5025,7 @@ function FilterTtlSection ({ entries, serverNow, receivedAtLocal, active, dirty,
   const [renewDays, setRenewDays] = useState('')
   const [renewDate, setRenewDate] = useState('')
 
-  const selectedFields = TTL_FIELD_OPTIONS.filter((f) => selected.includes(f.name)).map((f) => f.name)
+  const selectedFields = TTL_FIELD_OPTIONS.filter((f) => selected.includes(f.name))
   const toggleField = (name) => {
     setSelected((cur) => (cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name]))
   }
@@ -5063,7 +5063,7 @@ function FilterTtlSection ({ entries, serverNow, receivedAtLocal, active, dirty,
         expiresAt = ttlExpiryFromDays(clickNow, Number(expiryMode)) || 0
       }
     }
-    const ok = await onAdd({ fields: selectedFields, line: pattern, expiresAt })
+    const ok = await onAdd({ fields: selectedFields.map((f) => f.name), line: pattern, expiresAt })
     if (ok) setPattern('')
   }
   // 中文输入法组字期间的回车只是确认候选词，绝不提交（keyCode 229 是 Safari/部分安卓的 composing 标记）。
