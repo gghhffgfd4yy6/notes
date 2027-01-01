@@ -2750,6 +2750,18 @@ check('v3.570-2 每斤价：单件价按件数、返超市卡净价', () => {
   assertClose(x.yuan_per_jin, 8.8279)
 })
 
+check('v3.570-3 无分隔符 140g20包 按整单总重（7g×20 小包，不按 140g×20）', () => {
+  const r = (title, content) => PerJin.evaluate({ title, content: content || '' })
+  let x = r('星仔岛香辣味小鱼仔140g20包 4.9元', '')
+  assert.strictEqual(x.status, 'computed')
+  assert.strictEqual(x.total_weight_g, 140, '140g20包=整单140g（7g×20小包），不得乘20')
+  assertClose(x.yuan_per_jin, 17.5)
+  // 小包装零食（单包10g）仍按每包重×件数
+  x = r('力诚手撕加钙蟹柳10g40包 20.56元', '')
+  assert.strictEqual(x.total_weight_g, 400, '10g40包 仍按 40 包计')
+  assertClose(x.yuan_per_jin, 25.7)
+})
+
 // ==================== 汇总 ====================
 // 异步用例串行跑完再汇总；挂 .catch 是为了「连汇总本身都抛」时不留下未处理的拒绝（S9383）。
 ;(async () => {
