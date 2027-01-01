@@ -190,7 +190,7 @@ const NONFOOD_TERMS = [
 ]
 // 追加：纸品/宠物/床品/服务等
 const NONFOOD_TERMS_EXTRA = [
-  '按摩', '泡脚', '足浴', '药包', '枕头', '枕芯', '枕套', '枕巾', '复合枕', '中枕', '定型枕', '肚皮枕', '头枕', '腰靠', '靠枕', '抱枕', '乳胶枕', '艺术枕', 'U型枕', '颈托', '颈椎枕', '卷纸', '抽纸', '纸巾', '面巾纸', '卫生纸', '纸品', '纸尿裤', '拉拉裤', '卫生巾', '安睡裤', '护垫', '湿巾', '棉柔巾', '洗脸巾', '床笠', '床盖', '凉被', '夏凉被', '毛毯', '盖毯', '毯子', '毛巾被', '衣领净', '领净', 'kimpets', 'KimPets', 'Kimpets', '海洋之星', '鲜朗', '妙冠', '宠尚拾光', '狗狗', '猫咪', '护臀膏', '护臀', '裂可宁', '米桶', '乳胶剂', '扶他林', '深睡被', '棉被', '夏被', '空调被', '羽绒被', '蚕丝被', '羊毛被', '被褥', '缓释颗粒', '充电桩', '充电枪', '新能源', '主食汤罐', '犬软粮', '猫软粮', '犬零食', '猫湿粮', '猫罐头', '狗罐头', '券纸', '小柴胡', '柴胡颗粒', '猫主食罐', '主食罐', '舔舔']
+  '按摩', '泡脚', '足浴', '药包', '枕头', '枕芯', '枕套', '枕巾', '复合枕', '中枕', '定型枕', '肚皮枕', '头枕', '腰靠', '靠枕', '抱枕', '乳胶枕', '艺术枕', 'U型枕', '颈托', '颈椎枕', '卷纸', '抽纸', '纸巾', '面巾纸', '卫生纸', '纸品', '纸尿裤', '拉拉裤', '卫生巾', '安睡裤', '护垫', '湿巾', '棉柔巾', '洗脸巾', '床笠', '床盖', '凉被', '夏凉被', '毛毯', '盖毯', '毯子', '毛巾被', '衣领净', '领净', 'kimpets', 'KimPets', 'Kimpets', '海洋之星', '鲜朗', '妙冠', '宠尚拾光', '狗狗', '猫咪', '护臀膏', '护臀', '裂可宁', '米桶', '乳胶剂', '扶他林', '深睡被', '泡芙被', '棉被', '夏被', '空调被', '羽绒被', '蚕丝被', '羊毛被', '被褥', '缓释颗粒', '充电桩', '充电枪', '新能源', '主食汤罐', '犬软粮', '猫软粮', '犬零食', '猫湿粮', '猫罐头', '狗罐头', '券纸', '小柴胡', '柴胡颗粒', '猫主食罐', '主食罐', '舔舔']
 NONFOOD_TERMS.push(...NONFOOD_TERMS_EXTRA)
 const NONFOOD_RE = new RegExp(NONFOOD_TERMS.join('|'))
 
@@ -1362,6 +1362,38 @@ function evaluate (input) {
       return rn >= 2 && rn <= 12 && near(n, rn, 0.03)
     })
     if (T) effPrice = T
+  }
+
+  // v3.569：标题按件卖、正文明确“P元/件（每件）”时，标题价是单件价；
+  // 若重量按购买件数放大（mult/baseMult=N），总价也要同步 ×N。
+  // 例：湾仔码头 1000g/件 任选4件，正文“到手22.97元/件” → 总价 91.88、总重 4kg。
+  if (effPrice === price && baseMult > 0 && mult > baseMult) {
+    const p = escNum(price)
+    const perPiece = new RegExp('(?:^|[^0-9.])' + p + '\\s*元?\\s*/\\s*(?:件|袋|盒|包|瓶|罐|个|只)').test(content) ||
+      new RegExp('(?:每件|单件|一件)\\s*[^0-9]{0,4}' + p + '(?![0-9.])').test(content)
+    if (perPiece) {
+      const n = mult / baseMult
+      if (Number.isFinite(n) && n > 1 && Math.abs(n - Math.round(n)) < 1e-9) {
+        effPrice = Math.round(price * n * 100) / 100
+      }
+    }
+  }
+
+  // v3.569：“买2件41.72，共返32超市卡”的标题价是返卡前总价，按净价扣返卡。
+  // 若标题/正文已是单件净价（如“每件20.86返16卡”对应标题 4.86），不重复扣。
+  if (effPrice === price && content) {
+    const rebM = /返\s*(?:¥|￥)?\s*(\d+(?:\.\d+)?)\s*元?\s*(?:超市卡|购物卡|京东卡|京豆|卡)/.exec(content)
+    if (rebM) {
+      const reb = num(rebM[1])
+      const p = escNum(price)
+      const perUnit = new RegExp('(?:^|[^0-9.])' + p + '\\s*元?\\s*/\\s*(?:件|袋|盒|包|瓶|罐|个|只)').test(content)
+      const perUnitReb = /(?:每件|单件|一件)?\s*(\d+(?:\.\d+)?)\s*元?\s*[^。；;\n]{0,8}?返\s*(\d+(?:\.\d+)?)\s*元?\s*(?:超市卡|购物卡|京东卡|京豆|卡)/.exec(content)
+      const alreadyNet = perUnit || !!(perUnitReb && near(num(perUnitReb[1]) - num(perUnitReb[2]), price, 0.05))
+      const orderTotal = /(?:买|拍|下单|购买)\s*\d+\s*件/.test(content) && /(?:共返|返)\s*\d/.test(content)
+      if (!alreadyNet && orderTotal && reb > 0 && reb < effPrice) {
+        effPrice = Math.round((effPrice - reb) * 100) / 100
+      }
+    }
   }
 
   const totalWeight = w.baseG * mult + (w.giftG || 0)
