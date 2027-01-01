@@ -890,7 +890,24 @@ export function snapshotOk (v, version) {
 // 标签页哈希（v3.307）：刷新/后退不丢当前页。只认白名单，非法 hash 回概览。
 // v3.370 加 search（线报搜索）；v3.371/C7-031 补 filter（过滤规则）——此前 filter 不在
 // 白名单里，ui.js 只能自己加一条 /^#\/filter$/ 正则补丁，页签清单于是有了三处真源。
-export const TAB_KEYS = ['overview', 'messages', 'search', 'logs', 'config', 'filter', 'sys']
+// 「更多」是路由而非新业务面板。手势与底栏从同一个顺序派生，二级页右滑退回目录。
+export const TAB_KEYS = ['overview', 'messages', 'search', 'logs', 'config', 'filter', 'sys', 'more']
+export const moreKeys = TAB_KEYS.slice(4, -1)
+export const dockKeys = TAB_KEYS.filter((key) => !moreKeys.includes(key))
+
+export function swipeDestination (tab, direction) {
+  if (moreKeys.includes(tab)) return direction > 0 ? 'more' : null
+  const at = dockKeys.indexOf(tab)
+  if (at < 0 || !direction) return null
+  return dockKeys[at - Math.sign(direction)] || null
+}
+
+// 同一手感用于横向翻页和下拖关闭。距离有上限，短而快的甩动也可以完成。
+export function dragCommitted (distance, across, size, elapsed) {
+  return distance > 1.35 * Math.abs(across) &&
+    (distance > Math.min(size * 0.24, 94) || (distance > 34 && distance / Math.max(1, elapsed) > 0.52))
+}
+
 export function tabFromHash (hash) {
   const m = /^#\/([a-z]+)$/.exec(typeof hash === 'string' ? hash : '')
   return m && TAB_KEYS.includes(m[1]) ? m[1] : 'overview'

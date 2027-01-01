@@ -1519,7 +1519,7 @@ const THEMES = ['deep', 'material', 'nord', 'light']
 // 主题底色（与 app.css 里各 data-theme 的 --bg 一一对应）：写进 <meta name="theme-color">，
 // 让 Android Chrome 的地址栏/状态栏跟着页面底色走。缺了它，系统栏是浅色的，切页或重绘时
 // 顶部会先闪一下白——和根快照透明是同一类「漏白」，只是漏在浏览器 UI 上。
-const THEME_BG = Object.freeze({ deep: '#0b0f17', material: '#100e14', nord: '#1a1f27', light: '#f3f5f9' })
+const THEME_BG = Object.freeze({ deep: '#0b0f17', material: '#100e14', nord: '#1a1f27', light: '#f4f7fb' })
 function themeCookieValue (cookieHeader) {
   const value = rawCookieValue(cookieHeader, THEME_COOKIE)
   return THEMES.includes(value) ? value : THEMES[0]

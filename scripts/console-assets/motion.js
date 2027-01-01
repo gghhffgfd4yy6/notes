@@ -12,7 +12,7 @@
 /* global IntersectionObserver */
 import { useCallback, useLayoutEffect, useRef, useState } from './htm-preact.module.js'
 import { animate } from './motion-lib.module.js'
-import { morphFrom, motionAllowed } from './pure.mjs'
+import { dragCommitted, morphFrom, motionAllowed, swipeDestination } from './pure.mjs'
 
 // 时长与曲线集中在这里。曲线是 easeOutQuint 的近似：起步快、收尾软，不弹、不生硬。
 export const MOTION = Object.freeze({
@@ -76,6 +76,144 @@ export function enter (el, opts = {}) {
   return play(el, frames, { duration, delay, ease: EASE })
 }
 
+// 只有主内容跟手，顶栏、底栏不会移动。横向表格、输入、多指缩放、浏览器边缘返回和
+// 弹层都拥有自己的手势；不在公共祖先设置 touch-action，否则内层横向滚动会失效。
+function ownsGesture (target, root) {
+  if (target.closest('input, textarea, select, [contenteditable], [role="slider"], [role="scrollbar"], .auto-step, dialog, .logpre')) return true
+  if (document.querySelector('dialog[open], .cate-backdrop, .mini-pop, .flatpickr-calendar.open')) return true
+  for (let el = target; el && el !== root; el = el.parentElement) {
+    if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(window.getComputedStyle(el).overflowX)) return true
+  }
+  return false
+}
+
+export function useTabSwipe (ref, tab, navigate, enabled) {
+  const latest = useRef(navigate)
+  latest.current = navigate
+  useLayoutEffect(() => {
+    const el = ref.current
+    if (!el || !enabled) return undefined
+    let drag = null
+    let animation = null
+    let suppressUntil = 0
+    const reset = (snap) => {
+      const x = drag && drag.x
+      drag = null
+      el.style.removeProperty('transform')
+      if (snap && x && motionOK() && el.animate) {
+        animation = el.animate([{ transform: `translate3d(${x}px,0,0)` }, { transform: 'none' }], { duration: 165, easing: 'ease-out' })
+      }
+    }
+    const start = (e) => {
+      if (animation) animation.cancel()
+      suppressUntil = 0
+      if (drag || e.touches.length !== 1) { reset(true); return }
+      const t = e.touches[0]
+      if (window.innerWidth > 760 || t.clientX < 24 || t.clientX > window.innerWidth - 24 || ownsGesture(e.target, el)) return
+      drag = { start: t.clientX, top: t.clientY, id: t.identifier, time: performance.now(), x: 0, locked: false }
+    }
+    const move = (e) => {
+      if (!drag) return
+      const t = e.touches[0]
+      if (e.touches.length !== 1 || t.identifier !== drag.id) { reset(true); return }
+      const dx = t.clientX - drag.start
+      const dy = t.clientY - drag.top
+      if (!drag.locked) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < 9) return
+        if (Math.abs(dx) <= Math.abs(dy) * 1.35) { reset(false); return }
+        drag.locked = true
+      }
+      if (e.cancelable) e.preventDefault()
+      if (!motionOK()) return
+      drag.x = Math.sign(dx) * Math.min(80, Math.abs(dx) * (swipeDestination(tab, dx) ? 0.42 : 0.1))
+      el.style.transform = `translate3d(${drag.x}px,0,0)`
+    }
+    const finish = (e) => {
+      if (!drag) return
+      if (drag.locked) suppressUntil = performance.now() + 400
+      const t = e.changedTouches[0]
+      if (e.type !== 'touchend' || !drag.locked || !t || t.identifier !== drag.id) { reset(true); return }
+      const dx = t.clientX - drag.start
+      const next = swipeDestination(tab, dx)
+      const commit = next && dragCommitted(Math.abs(dx), t.clientY - drag.top, el.clientWidth, performance.now() - drag.time)
+      reset(!commit)
+      if (commit) latest.current(next)
+    }
+    const blockTap = (e) => {
+      if (e.detail && performance.now() < suppressUntil) { e.preventDefault(); e.stopPropagation() }
+    }
+    el.addEventListener('touchstart', start, { passive: true })
+    el.addEventListener('touchmove', move, { passive: false })
+    el.addEventListener('touchend', finish, { passive: true })
+    el.addEventListener('touchcancel', finish, { passive: true })
+    el.addEventListener('click', blockTap, true)
+    return () => {
+      reset(false)
+      if (animation) animation.cancel()
+      el.removeEventListener('touchstart', start)
+      el.removeEventListener('touchmove', move)
+      el.removeEventListener('touchend', finish)
+      el.removeEventListener('touchcancel', finish)
+      el.removeEventListener('click', blockTap, true)
+    }
+  }, [tab, enabled])
+}
+
+// 使用独立于页面的短暂轨道；手势结束不留 transform（否则会改变 fixed 弹层的定位基准）。
+export function panIn (el, direction) {
+  if (!el || !direction || !motionOK() || !el.animate) return undefined
+  const effect = el.animate([{ transform: `translate3d(${direction * 54}px,0,0)` }, { transform: 'none' }], {
+    duration: 260, easing: 'cubic-bezier(.22,.74,.24,1)'
+  })
+  const cancel = () => effect.cancel()
+  el.addEventListener('pointerdown', cancel, { capture: true, once: true })
+  return () => { el.removeEventListener('pointerdown', cancel, true); cancel() }
+}
+
+// 下拉只从面板标题开始，正文仍是系统滚动。取消或拖动不足时回弹，不触发外层下拉刷新。
+export function useSheetDrag (ref, open, onCloseRef) {
+  useLayoutEffect(() => {
+    const dialog = ref.current
+    if (!open || !dialog) return undefined
+    const head = dialog.querySelector('.drawer-head')
+    const sheet = dialog.querySelector('.drawer')
+    let drag = null
+    const start = (e) => {
+      if (!e.isPrimary || e.button !== 0 || e.target.closest('button, a') || window.innerWidth > 760) return
+      drag = { top: e.clientY, left: e.clientX, time: performance.now(), id: e.pointerId }
+      head.setPointerCapture(e.pointerId)
+    }
+    const move = (e) => {
+      if (!drag || drag.id !== e.pointerId || !motionOK()) return
+      const distance = Math.max(0, e.clientY - drag.top)
+      sheet.style.transform = `translate3d(0,${distance}px,0)`
+    }
+    const end = (e) => {
+      if (!drag || drag.id !== e.pointerId || (e.type === 'lostpointercapture' && e.target !== head)) return
+      const { top, left, time } = drag
+      drag = null
+      const y = e.clientY - top
+      const commit = e.type === 'pointerup' && dragCommitted(y, e.clientX - left, sheet.offsetHeight, performance.now() - time)
+      const offset = sheet.style.transform
+      sheet.style.removeProperty('transform')
+      if (commit && onCloseRef.current()) {
+        sheet.style.setProperty('--sheet-start', offset || 'none')
+      } else if (offset && motionOK() && sheet.animate) {
+        sheet.animate([{ transform: offset }, { transform: 'none' }], { duration: 170, easing: 'ease-out' })
+      }
+    }
+    head.addEventListener('pointerdown', start)
+    head.addEventListener('pointermove', move)
+    const stops = ['pointerup', 'pointercancel', 'lostpointercapture']
+    for (const type of stops) head.addEventListener(type, end)
+    return () => {
+      head.removeEventListener('pointerdown', start)
+      head.removeEventListener('pointermove', move)
+      for (const type of stops) head.removeEventListener(type, end)
+    }
+  }, [open])
+}
+
 // 列表位移补间（FLIP 的后半段）：从旧位置滑回原位，只动 transform。
 function slide (el, dx, dy, duration) {
   return play(el, {
@@ -135,6 +273,8 @@ export function useRevealWhen (ref, ready, selector, opts = {}) {
   const fired = useRef(false)
   useLayoutEffect(() => {
     if (!ready || fired.current) return undefined
+    // 触屏已用主内容横移切页，数据返回时再让整组表单淡入会短暂清空内容。
+    if (window.matchMedia && window.matchMedia('(any-pointer: coarse)').matches) return undefined
     const root = ref.current
     if (!root) return undefined
     const tryPlay = () => {
@@ -168,20 +308,24 @@ export function useFlipList (ref, deps) {
     }
     const prev = flipRects.get(root) || new Map()
     const next = new Map()
+    // 只比较列表内部的位移。手势平移或上下滚动时，整页坐标都在变。
+    // 首次加载和整页替换不逐行从透明开始，只有插入已有列表的条目做入场。
+    const animateInsert = prev.size > 0 && Array.from(root.children).some(el => prev.has(el.getAttribute('data-mk')))
     let i = 0
     for (const el of root.children) {
       const idx = i++
       const key = el.getAttribute('data-mk') || `#${idx}`
       const r = el.getBoundingClientRect()
       if (r.width === 0 && r.height === 0) continue
-      next.set(key, r)
+      const pos = { left: r.left - box.left, top: r.top - box.top }
+      next.set(key, pos)
       const old = prev.get(key)
       if (!old) {
-        enter(el, { y: 6, duration: MOTION.fast, delay: Math.min(idx, 5) * 0.02 })
+        if (animateInsert) enter(el, { y: 6, duration: MOTION.fast, delay: Math.min(idx, 5) * 0.02 })
         continue
       }
-      const dx = old.left - r.left
-      const dy = old.top - r.top
+      const dx = old.left - pos.left
+      const dy = old.top - pos.top
       if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue
       slide(el, dx, dy, MOTION.fast)
     }

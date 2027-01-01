@@ -1,23 +1,24 @@
 // scripts/console-assets/ui.js —— 控制台外壳层（v3.367 从 app.js 拆出，v3.369 再拆出 pages.js）。
 // 这里只剩：App 组件、主题切换、首屏快照、回到顶部；各页面面板在 pages.js（顺序在前）。
 // 入口 app.js 只 import App。依赖方向单向，无循环引用。
-import { AUTO_DEFAULT_S, AlertBanner, AutoRefreshText, Badge, Button, LeaveGuardDialog, StatusCards, TapTip, TriggerBar, clampAutoSeconds, fmtWeekday, stickyPad } from './components.js'
+import { AUTO_DEFAULT_S, AlertBanner, AutoRefreshText, Badge, Button, LeaveGuardDialog, StatusCards, TapTip, TideHero, TriggerBar, clampAutoSeconds, fmtWeekday, stickyPad } from './components.js'
 import { BOOT, apiGetAuto, apiGetConsoleSettings, apiGetLogs, apiGetRuns, apiGetStatus, apiGetSys, apiSetAuto } from './api.js'
 import { BUSY_FALLBACK_MS, AUTO_POLL_MS, POLL_BUSY_MS, POLL_MS, SSE_HEARTBEAT_MS, TZ_LABEL, VERSION_CHECK_MS } from './constants.js'
-import { MOTION, enter, motionOK } from './motion.js'
-import { backToTopBehavior, createAutoTickGate, createLiveChannel, partBroken, pollIntervalFor, runViewTransition, snapshotOk, TAB_KEYS, tabFromHash } from './pure.mjs'
+import { MOTION, enter, motionOK, panIn, useTabSwipe } from './motion.js'
+import { backToTopBehavior, createAutoTickGate, createLiveChannel, dockKeys, moreKeys, partBroken, pollIntervalFor, runViewTransition, snapshotOk, TAB_KEYS, tabFromHash } from './pure.mjs'
 import { fmtLocalTime } from './format.js'
 import { Component, html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from './htm-preact.module.js'
 // 页面面板（pages.js）
-import { CacheHealthPanel, ConfigPanel, FilesPanel, FilterRulesPanel, LOG_SCROLLER, LogsPanel, MessagesPanel, PULL_EVENT, PullRefreshStatus, RunHistoryPanel, RunsPanel, SearchPanel, SysPanel, TOP_SHOW_INNER, TOP_SHOW_Y, TrendsPanel, VISIBLE_REFRESH_GAP_MS, usePullToRefresh } from './pages.js'
+import { CacheHealthPanel, ConfigPanel, FilesPanel, FilterRulesPanel, LOG_SCROLLER, LogsPanel, MessagesPanel, PULL_EVENT, PullRefreshStatus, RecentMessages, RunHistoryPanel, RunsPanel, SearchPanel, SysPanel, TOP_SHOW_INNER, TOP_SHOW_Y, TrendsPanel, VISIBLE_REFRESH_GAP_MS, usePullToRefresh } from './pages.js'
 
-function BackToTop () {
+function BackToTop ({ tab }) {
   const [show, setShow] = useState(false)
   const rafRef = useRef(0)
-  useEffect(() => {
+  // 切换保活页面不一定触发 scroll；不能把日志框的滚动状态带进其它栏目。
+  useLayoutEffect(() => {
     const read = () => {
       rafRef.current = 0
-      const box = document.querySelector(LOG_SCROLLER)
+      const box = tab === 'logs' && document.querySelector(LOG_SCROLLER)
       const next = (window.scrollY || 0) > TOP_SHOW_Y || Boolean(box && box.scrollTop > TOP_SHOW_INNER)
       setShow((prev) => (prev === next ? prev : next))
     }
@@ -32,14 +33,17 @@ function BackToTop () {
     return () => {
       document.removeEventListener('scroll', onScroll, { capture: true })
       if (rafRef.current) window.cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
     }
-  }, [])
+  }, [tab])
   const toTop = () => {
     // 回顶后按钮自己隐藏：先把焦点交给当前页签，否则键盘/读屏用户的焦点会掉到 body。
-    const activeTab = document.querySelector('.tab-btn.active')
+    const activeTab = window.innerWidth <= 760
+      ? document.querySelector('.tide-dock [aria-current]')
+      : document.querySelector('.tab-btn.active')
     if (activeTab && typeof activeTab.focus === 'function') activeTab.focus({ preventScroll: true })
     // 日志页：内层日志框一起回到第一行，只滚整页的话用户仍停在日志末尾。
-    const box = document.querySelector(LOG_SCROLLER)
+    const box = tab === 'logs' && document.querySelector(LOG_SCROLLER)
     if (box) box.scrollTop = 0
     const reduce = Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
     // 老 Safari 没有 scrollBehavior，传 options 会被当成 (x, y) 静默失败。
@@ -96,7 +100,8 @@ const TAB_LABELS = {
   logs: '运行日志',
   config: '配置',
   filter: '过滤规则',
-  sys: '系统'
+  sys: '系统',
+  more: '更多'
 }
 
 // ── 主题（v3.323）──────────────────────────────────────────────────────────
@@ -110,12 +115,51 @@ const THEMES = [
   { key: 'light', label: '明亮' }
 ]
 const THEME_COOKIE = 'xbk_theme'
+// 图标沿用试样的细线笔触。仅有装饰作用，按钮的文字始终可见。
+const ICONS = {
+  overview: 'M5 3h4q1 0 1 1v6H3V5q0-2 2-2ZM15 3h4q2 0 2 2v5h-7V4q0-1 1-1ZM3 14h7v7H5q-2 0-2-2ZM14 14h7v5q0 2-2 2h-5Z',
+  messages: 'M2.5 13 5 5a2 2 0 0 1 2-1.5h10A2 2 0 0 1 19 5l2.5 8v5a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2ZM3 13h5a4 4 0 0 0 8 0h5',
+  search: 'M18 10.5A7.5 7.5 0 1 1 3 10.5a7.5 7.5 0 1 1 15 0Zm-2.2 5.3L21 21',
+  logs: 'M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm2 5h8m-8 4h8m-8 4h4',
+  more: 'M6 12a1 1 0 1 1-2 0 1 1 0 1 1 2 0Zm7 0a1 1 0 1 1-2 0 1 1 0 1 1 2 0Zm7 0a1 1 0 1 1-2 0 1 1 0 1 1 2 0Z',
+  config: 'M3 7h3m5 0h10M3 17h10m5 0h3M11 7a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Zm7 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0Z',
+  filter: 'M4 4h16l-6 9v6l-4 2v-8L3 4Z',
+  sys: 'M12 2.5l8 3v6c0 5-4 8.5-8 10-4-1.5-8-5-8-10v-6Zm-3.5 9.2 2.4 2.4 4.8-5',
+  next: 'm9 6 6 6-6 6',
+  moon: 'M20.5 14.2A9 9 0 0 1 9.8 3.5a9.1 9.1 0 1 0 10.7 10.7ZM17 3v5m-2.5-2.5h5',
+  sun: 'M16.5 12a4.5 4.5 0 1 1-9 0 4.5 4.5 0 1 1 9 0ZM12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5',
+  palette: 'M12 3a9 9 0 1 0 0 18c4 0-2-5 2-5h3a4 4 0 0 0 4-4 9 9 0 0 0-9-9ZM7 12h.2M9 8h.2m4.8 0h.2m2.8 3h.2'
+}
+
+function TideIcon ({ name }) {
+  return html`<svg class="tide-icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d=${ICONS[name]} /></svg>`
+}
+
+const MORE_HINTS = {
+  config: '运行参数与推送渠道',
+  filter: '编辑、预览与版本回滚',
+  sys: '设置、备份与登录安全'
+}
+
+function MorePage ({ onSelect }) {
+  return html`<div class="more-list">
+    ${moreKeys.map((key) => html`<button key=${key} type="button" class="more-link" aria-label=${TAB_LABELS[key]} aria-describedby=${'more-' + key} onClick=${() => onSelect(key)}>
+      <span class="more-art"><${TideIcon} name=${key} /></span>
+      <span><strong>${TAB_LABELS[key]}</strong><small id=${'more-' + key}>${MORE_HINTS[key]}</small></span>
+      <${TideIcon} name="next" />
+    </button>`)}
+  </div>`
+}
+
 function currentThemeKey () {
   const t = document.documentElement.getAttribute('data-theme')
   return THEMES.some((x) => x.key === t) ? t : 'deep'
 }
 function readThemeCookie () {
-  const hit = document.cookie.split('; ').find((c) => c.startsWith(THEME_COOKIE + '='))
+  // 沙箱或禁用站点存储的浏览器可能连读取 cookie 都拒绝，仍可切换当前页面的主题。
+  let cookies
+  try { cookies = document.cookie } catch { return '' }
+  const hit = cookies.split('; ').find((c) => c.startsWith(THEME_COOKIE + '='))
   const value = hit ? hit.slice(THEME_COOKIE.length + 1) : ''
   return THEMES.some((x) => x.key === value) ? value : ''
 }
@@ -208,6 +252,8 @@ function App () {
   // v3.374：能上原生 View Transitions 时由浏览器做整页交叉淡入淡出，这一帧的页面级
   // 入场要让位（vtDrivenRef），否则两套淡入叠加会先淡到发白再回来。
   const wrapRef = useRef(null)
+  const mainRef = useRef(null)
+  const previousTab = useRef(tab)
   const vtDrivenRef = useRef(false)
   // 切页渲染出口（renderTab）定义在下方，hash 监听是挂载期注册的一次性 effect，
   // 走 ref 取最新闭包（与 prepareScrollRef 同一套办法）。
@@ -217,10 +263,18 @@ function App () {
     // 先取值再清零：本次渲染是否由过渡驱动，只对这一帧有效。
     const viaTransition = vtDrivenRef.current
     vtDrivenRef.current = false
+    const last = previousTab.current
+    previousTab.current = tab
     if (!root || viaTransition) return
-    // 只淡入、完全不加 transform：页面里可能有 position:fixed 的弹层（分类选择器/
-    // 提示气泡），祖先一旦有 transform 就会改成按它定位，弹层会跳位。
+    if (last === tab) return
+    if (window.innerWidth <= 760) {
+      const rank = (key) => moreKeys.includes(key) ? dockKeys.length : dockKeys.indexOf(key)
+      return panIn(mainRef.current, Math.sign(rank(tab) - rank(last)))
+    }
+    // 宽屏触控设备也不用屏幕快照或全页淡入。
+    if (window.matchMedia('(any-pointer: coarse)').matches) return undefined
     enter(root.querySelector('.page:not([hidden])'), { transform: false, duration: MOTION.fast })
+    return undefined
   }, [tab])
   // 主题切换的临时过渡类：只在这 320ms 内让颜色属性走 transition，避免常驻 transition
   // 让所有 hover/选中态变慢。
@@ -365,9 +419,8 @@ function App () {
   const syncMemRef = useRef({})
 
   // 切页的滚动策略（修 #260 的二次跳动）：
-  // 1) 每个页签记住自己的 scrollY；第一次进入的页签沿用当前视口位置（#260 的初衷：
-  //    切页不把整页拽回顶部），只有「查看日志」才强制回顶。
-  // 2) 返回已来过的页签时，切页前先给 #app 垫一个 min-height = y + innerHeight。
+  // 1) 分页签记忆 scrollY。桌面首访保留当前视口，手机首访、更多目录、查看日志从顶部开始。
+  // 2) 首访且需要保留偏移时，切页前先给 #app 垫一个 min-height = y + innerHeight。
   //    旧面板卸载、新面板还在 loading 的那一帧文档不会塌陷，scrollY 也就不会被
   //    浏览器夹到 0；随后在 useLayoutEffect（绘制前）同步 scrollTo(y)。垫高一直
   //    留到新面板真正撑到目标高度（ResizeObserver 盯着内容增长，慢加载也不提前撤），
@@ -475,8 +528,10 @@ function App () {
     if (from && from !== next) scrollMemRef.current[from] = y
     const firstVisit = !enteredRef.current.has(next)
     enteredRef.current.add(next)
+    // 目录必须从第一项开始。手机首访独立栏目时也不能继承上一页深处的偏移。
+    if (next === 'more' || (firstVisit && window.innerWidth <= 760)) forceTop = true
     const mem = scrollMemRef.current[next]
-    // 第一次进入沿用当前视口；只有 forceTop（查看日志）才回 0。
+    // 返回已访问的业务页优先取各自的记忆位置。
     const target = forceTop ? 0 : (typeof mem === 'number' ? mem : y)
     pendingScrollRef.current = target
     pendingFirstVisitRef.current = firstVisit
@@ -509,7 +564,8 @@ function App () {
           const line = document.querySelector('.logline-focus')
           if (line) {
             const bottomAfter = line.getBoundingClientRect().bottom - (y - startY)
-            const vh = window.innerHeight || document.documentElement.clientHeight
+            const dock = document.querySelector('.tide-dock')
+            const vh = (window.innerHeight || document.documentElement.clientHeight) - (dock ? dock.getBoundingClientRect().height : 0)
             if (bottomAfter > vh - 12) y += bottomAfter - (vh - 12)
           }
         }
@@ -731,7 +787,7 @@ function App () {
     //   ② 15 s 下限：稳态 3600 / 15 = 240 次/h（旧实现实测 720 次/h）。
     if (!tickGateRef.current.accept()) return
     refreshSplit()
-    if (tab !== 'overview' && tab !== 'logs') setPollTick((t) => t + 1)
+    if (tab !== 'logs' && tab !== 'more') setPollTick((t) => t + 1)
     if (markRef.current) markRef.current()
   }, [refreshSplit, tab])
   // SSE 回调挂在 effect 上，不能随每次渲染换身份——否则连一次 tick 就要重建连接。用 ref 解引用。
@@ -1128,7 +1184,7 @@ function App () {
     logJumpSeqRef.current++
     if (next === 'sys') sysReadyRef.current = null
     // 统一走 prepareScroll：保存出发页位置、决定目标页位置、首访时先垫高。
-    // 第一次进入沿用当前视口，不把整页拽回顶部；只有「查看日志」走 forceTop。
+    // 手机首访与目录的回顶规则由 prepareScroll 统一处理。
     prepareScroll(next)
     renderTab(next)
     if (replace) {
@@ -1152,6 +1208,8 @@ function App () {
     }
     doSwitchTab(next)
   }
+  useTabSwipe(mainRef, tab, switchTab, !authExpired && !leaveRequest)
+
   // history 来源的「不保存并离开」：后退一次可能只退到另一条同地址过滤记录
   // （取消时 restoreHistory 会再压 sentinel），继续退到真正离开过滤页为止；最多 5 步。
   const leaveHistory = () => {
@@ -1240,7 +1298,7 @@ function App () {
       }
     )
   }, [markVisited])
-  // 循环切主题：一次点击换下一套，按钮上直接显示当前主题名（不弹菜单，手机少一次点按）。
+  // 循环切主题：一次点击换下一套，图标按钮用可访问名称说明当前和下一套主题。
   const cycleTheme = () => {
     // 多标签页：cookie 才是共享偏好——先读它再算下一位，别拿本标签页的旧 state
     // 把另一个标签页刚改的主题覆盖回去（Sourcery #286）。
@@ -1274,10 +1332,11 @@ function App () {
     ? (bootBroken ? '启动数据损坏' : '凭证失效')
     : locking ? '任务运行中' : '空闲'
   // 顶栏状态行：所有页同一套词，只有时间来源不同（概览看最近刷新，其它页看本页拉到数据的时间）。
-  const syncAt = tab === 'overview' ? lastSync : panelSync
+  const syncAt = tab === 'overview' || tab === 'more' ? lastSync : panelSync
   return html`<div class="wrap" ref=${wrapRef}>
     <header class="topbar">
       <div class="sync" ref=${syncRef} role="group" aria-label="状态与刷新" tabindex="0">
+        ${(tab === 'overview' || tab === 'more') && html`<h1 class="tide-heading">${TAB_LABELS[tab]}</h1>`}
         <${Badge} tone=${authExpired ? 'bad' : locking ? 'run' : 'ok'}>${badgeText}<//>
         <span class="sync-meta">
           ${pull.state !== 'idle'
@@ -1288,7 +1347,9 @@ function App () {
           onClick=${() => { setAutoRefresh((v) => !v) }}>${autoRefresh ? '暂停' : '继续'}</button>
         <button type="button" class="sync-toggle theme-btn" onClick=${cycleTheme}
           aria-label=${'切换主题（当前 ' + themeLabel + '，下一套 ' + nextThemeLabel + '）'}
-          title=${'主题：' + themeLabel + ' → ' + nextThemeLabel}>◐ ${themeLabel}</button>
+          title=${'主题：' + themeLabel + ' → ' + nextThemeLabel}>
+          <${TideIcon} name=${theme === 'light' ? 'moon' : nextThemeLabel === '明亮' ? 'sun' : 'palette'} />
+        </button>
       </div>
       ${syncErr ? html`<div class="sync-fail" role="status">${syncErr}</div>` : ''}
       ${quietErrs.length > 0 && html`<div class="sync-fail sync-fail-quiet" role="status">后台刷新异常：${quietErrs.join(' / ')}（自动重试中）</div>`}
@@ -1312,20 +1373,35 @@ function App () {
       <a class="alert-action" href="/">重新登录</a>
     </div>`}
 
-    <nav class="tabs" ref=${tabsRef} data-edge=${tabEdge || undefined} onScroll=${syncTabEdge}>
-      ${TABS.map((t) => html`<button key=${t.key} class=${'tab-btn' + (tab === t.key ? ' active' : '')}
+    <nav class="tabs" aria-label="主导航" ref=${tabsRef} data-edge=${tabEdge || undefined} onScroll=${syncTabEdge}>
+      ${TABS.filter((t) => t.key !== 'more').map((t) => html`<button type="button" key=${t.key} class=${'tab-btn' + (tab === t.key ? ' active' : '')}
         aria-current=${tab === t.key ? 'page' : undefined}
-        onClick=${() => switchTab(t.key)}>${t.label}</button>`)}
+        onClick=${() => switchTab(t.key)}><${TideIcon} name=${t.key} />${t.label}</button>`)}
     </nav>
 
-    <main class="main" id="main">
+    <main class="main" id="main" ref=${mainRef}>
 
     ${!authExpired && visited.has('overview') && html`<section class="page" hidden=${tab !== 'overview'}>
       <div>
       <${AlertBanner} state=${state} onOpenLog=${openLog} />
-      <${StatusCards} state=${state} err=${statusFailed} />
+      <${TideHero} state=${state} err=${statusFailed} autoState=${autoState} onMessages=${() => switchTab('messages')} />
+      <${RecentMessages} active=${tab === 'overview'} pollTick=${pollTick} onMessages=${() => switchTab('messages')} />
       <${TriggerBar} onTriggered=${handleTriggered} locking=${locking} setBusy=${setBusy} runs=${runs} active=${tab === 'overview'}
-        auto=${{ on: autoOn, interval: autoState && Number.isInteger(autoState.interval) ? autoState.interval : AUTO_DEFAULT_S, schedule: autoState && Array.isArray(autoState.schedule) ? autoState.schedule : [], saveSchedule: saveAutoSchedule, runs: autoState && autoState.runs ? autoState.runs : 0, err: autoState && autoState.lastError ? autoState.lastError : '', nextAt: autoState && autoState.nextAt ? autoState.nextAt : 0, now: autoNow, start: startAuto, stop: stopAuto, save: saveAutoInterval }} />
+        auto=${{
+          on: autoOn,
+          degraded: !!(autoState && autoState.degraded),
+          interval: autoState && Number.isInteger(autoState.interval) ? autoState.interval : AUTO_DEFAULT_S,
+          schedule: autoState && Array.isArray(autoState.schedule) ? autoState.schedule : [],
+          saveSchedule: saveAutoSchedule,
+          runs: autoState && autoState.runs ? autoState.runs : 0,
+          err: autoState && autoState.lastError ? autoState.lastError : '',
+          nextAt: autoState && autoState.nextAt ? autoState.nextAt : 0,
+          now: autoNow,
+          start: startAuto,
+          stop: stopAuto,
+          save: saveAutoInterval
+        }} />
+      <${StatusCards} state=${state} err=${statusFailed} />
       <${RunsPanel} runs=${runs} status=${runsState} active=${tab === 'overview'} pollMs=${autoRefresh && tab === 'overview' ? pollMs : 0} onRefresh=${refreshSplit} />
       <${TrendsPanel} active=${tab === 'overview'} />
       <${RunHistoryPanel} onOpenLog=${openLog} active=${tab === 'overview'} />
@@ -1365,12 +1441,20 @@ function App () {
       </div>
     </section>`}
 
+    ${!authExpired && visited.has('more') && html`<section class="page" hidden=${tab !== 'more'}>
+      <${MorePage} onSelect=${switchTab} />
+    </section>`}
     </main>
 
+    ${!authExpired && html`<nav class="tide-dock" aria-label="主导航">
+      ${dockKeys.map((key) => html`<button key=${key} type="button"
+        aria-current=${key === tab ? 'page' : (key === 'more' && moreKeys.includes(tab) ? 'location' : undefined)}
+        onClick=${() => switchTab(key)}><${TideIcon} name=${key} /><span>${TAB_LABELS[key]}</span></button>`)}
+    </nav>`}
     <footer class="foot">
-      ⚠️ 「正式运行一轮」会真实推送，触发前二次确认 · 试运行只抓取不推送 · 同一时刻只能有一个触发任务
+      正式运行会在确认后推送，试运行只抓取。<br />每次只能运行一个任务。
     </footer>
-    ${!authExpired && html`<${BackToTop} />`}
+    ${!authExpired && html`<${BackToTop} tab=${tab} />`}
     ${leaveRequest && html`<${LeaveGuardDialog} open=${true}
       count=${filterGuardRef.current && filterGuardRef.current.count ? filterGuardRef.current.count : 1}
       busy=${!!(filterGuardRef.current && filterGuardRef.current.busy)}
