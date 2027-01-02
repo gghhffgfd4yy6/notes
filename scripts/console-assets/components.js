@@ -7,7 +7,7 @@ import { ageFromStamp, dateRangeLabel, partBroken, relDay, statsTailNote, todayC
 import flatpickr from './flatpickr.js'
 // 定位引擎（vendored 单文件 ESM，MIT）：只导出 computePosition/offset/flip/shift/size。
 import { computePosition, flip, offset, shift, size } from './floating-ui.module.js'
-import { MOTION, useMorphDialog, useMountReveal, useRevealWhen } from './motion.js'
+import { MOTION, motionOK, useMorphDialog, useMountReveal, useRevealWhen, useSheetDrag } from './motion.js'
 import { SHANGHAI_OFFSET_MS, TZ_LABEL } from './constants.js'
 import { fmtClock, fmtDuration, fmtLocalTime, fmtNum } from './format.js'
 import { DAY_KEY_RE, apiGetConfig, trigger, triggerNotifyTest } from './api.js'
@@ -49,10 +49,10 @@ function AutoRefreshText ({ nextAt, pollMs, lastSync, showDate = true, paused = 
   const colon = at.lastIndexOf(':')
   const atMain = colon > 0 ? at.slice(0, colon) : at
   const atSec = colon > 0 ? at.slice(colon) : ''
-  if (paused) return html`已暂停 · <span class="sync-label">数据截至 ${TZ_LABEL} </span>${atMain}<span class="sync-sec">${atSec}</span>`
+  if (paused) return html`已暂停<span class="sync-stamp"><span class="sync-label"> · 数据截至 ${TZ_LABEL} </span>${atMain}<span class="sync-sec">${atSec}</span></span>`
   const sec = Math.max(1, Math.round(pollMs / 1000))
   const remain = live ? Math.max(0, Math.min(sec, Math.ceil(((nextAt || (Date.now() + pollMs)) - nowMs) / 1000))) : sec
-  return html`${remain} 秒后刷新 · <span class="sync-label">数据截至 ${TZ_LABEL} </span>${atMain}<span class="sync-sec">${atSec}</span>`
+  return html`${remain} 秒后刷新<span class="sync-stamp"><span class="sync-label"> · 数据截至 ${TZ_LABEL} </span>${atMain}<span class="sync-sec">${atSec}</span></span>`
 }
 
 // 星期几也只按北京时间取：本地 getDay() 在北京时间跨零点时会差一天，和上面的时间对不上。
@@ -704,7 +704,7 @@ function channelInfo (state) {
 // （{status, value}），此前 SPA 从未渲染——无脚本降级版有此信息，JS 版反而丢失。
 // 口径与 formatStatus 一致：missing=中性暂无；invalid=红；ok 时展示最近时间与原因分布。
 // C7-058：诊断只解析一次。旧实现返回单元素数组（调用方还得 `[0] || null`），
-// 而 StatusCards 又把 value.byReason 自己算了一遍——同一份原因分布两处格式还不一样
+// 而 StatusCardsHtml 又把 value.byReason 自己算了一遍——同一份原因分布两处格式还不一样
 // （这里 `k=n`，卡片里 `k n`），合计条数也只在一个地方算。现在返回一个对象，
 // 原因文案 / 合计条数 / 最近时间一次算好，卡片只负责拼两行文本。
 function diagInfo (state) {
@@ -788,6 +788,103 @@ function AlertBanner ({ state, onOpenLog }) {
   </div>`
 }
 
+// ── 概览：海岸与排程 ─────────────────────────────────────────────────────────
+// 只挂载一份；渐变、鸟群等 SVG 内部引用使用独立前缀，不与页面锚点冲突。
+function TideCoastHtml () {
+  return html`
+    <svg aria-hidden="true" class="coast" viewBox="0 0 360 180" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <linearGradient id="tide-sky" x2=".95" y2=".55"><stop stop-color="var(--skyA)"/><stop offset=".8" stop-color="var(--skyB)"/><stop offset="1" stop-color="var(--skyC)"/></linearGradient>
+      <linearGradient id="tide-mist" x2="0" y2="1"><stop offset=".25" stop-color="var(--haze)" stop-opacity="0"/><stop offset=".71" stop-color="var(--haze)" stop-opacity=".84"/></linearGradient>
+      <linearGradient id="tide-water" x2=".15" y2="1"><stop stop-color="var(--waterA)"/><stop offset="1" stop-color="var(--waterB)"/></linearGradient>
+      <linearGradient id="tide-beam"><stop stop-color="#ffdf91" stop-opacity="0"/><stop offset="1" stop-color="#fff5b0" stop-opacity=".9"/></linearGradient>
+      <linearGradient id="tide-fade"><stop offset="0" stop-color="var(--skyA)"/><stop offset=".25" stop-color="var(--skyA)" stop-opacity=".94"/><stop offset=".61" stop-color="var(--skyA)" stop-opacity="0"/></linearGradient>
+      <radialGradient id="tide-halo"><stop stop-color="#ffeda6" stop-opacity=".78"/><stop offset="1" stop-color="#ffeac0" stop-opacity="0"/></radialGradient>
+      <g id="tide-gull" fill="none" stroke="var(--birds)" stroke-linecap="round" stroke-width="1.65"><path d="M0 0Q5-1 7 3Q9-2 14-2"/></g>
+    </defs>
+    <path fill="url(#tide-sky)" d="M0 0H360V180H0Z"/><path fill="url(#tide-mist)" d="M0 0H360V180H0Z"/>
+    <g class="daylight"><circle cx="224" cy="79" r="58" fill="url(#tide-halo)"/><circle cx="224" cy="79" r="21" fill="#ffdc8c"/><circle cx="224" cy="79" r="19" fill="#fff0b0"/>
+    <g fill="#fff" opacity=".8"><path d="M133 53q3-5 15-5c1-8 9-12 17-11 0-5 7-13 18-12 10 0 18 7 19 14 5-2 12 0 15 6 6 0 14 2 18 5h-59l8 3Z"/><path d="M301 84q3-4 13-5c2-7 11-11 17-9 5-10 14-16 29-14v28Z"/><path d="M181 86q5-4 19-4 5-3 15-1l6 1h11l7 3Z"/></g></g>
+    <g class="nightlight" fill="#fff4ce"><path d="M224 27a17 17 0 1 0 17 23 19 19 0 0 1-17-23"/><circle cx="164" cy="22" r="1.2"/><circle cx="190" cy="47" r="1.5"/><circle cx="246" cy="15" r=".9"/><circle cx="257" cy="64" r="1"/><circle cx="323" cy="37" r="1.2"/><circle cx="334" cy="74" r="1.4"/><circle cx="338" cy="20" r=".8"/><path d="m175 64 1.1 3.5 3.6 1.1-3.6 1-1.1 3.6-1-3.6-3.6-1 3.6-1.1zm131-53 1.1 3.5 3.5 1-3.5 1-1.1 3.6-1-3.6-3.5-1 3.5-1Z"/></g>
+    <path fill="var(--far)" d="m70 119 35-12 13 3 19-9 10 2 24-11 17 7 13-5 11 4 14-5 12 4 15-8 28 8 20-5 20 1 23-10 16 6v41H70Z"/>
+    <path fill="var(--near)" d="M96 124q24-18 50-16c14 0 22-10 38-5l22 4 23-5 7 5 13-3 25-7 52 4 34-7v30Z"/>
+    <path fill="url(#tide-water)" d="M0 114H360V180H0Z"/>
+    <g fill="none" stroke="#fff" stroke-linecap="round"><path opacity=".66" stroke-width="1.4" d="M124 114h127m-88 4h28m-13 7h-43m55-4h14m-25 16h-7m-50 13h39m14 0h9m-64 8h26m31 7h6m-36 6h37m40-12h14m-12-25h10m-3-7h23m-49 14h13m-33 12h26"/><path opacity=".36" stroke-width="2.5" d="M124 132h30m2 38h8m-38-25h44m47 23h18m-14-19h12m-32-20h17m-73 32h23m11-21h7m30-21h25"/></g>
+    <path fill="var(--foam)" opacity=".5" d="M0 157q64-8 89-3t67 0q24-4 55 0l-37 1q-42 9-85 4t-89 5Z"/>
+    <path fill="url(#tide-fade)" d="M0 0H360V180H0Z"/>
+    <g class="daylight"><use href="#tide-gull" transform="translate(180 65) rotate(-12) scale(.8)"/><use href="#tide-gull" transform="translate(196 57) scale(.57)"/><use href="#tide-gull" transform="translate(324 51) rotate(6) scale(.62)"/></g>
+    <g transform="translate(192 143)"><path fill="#fff" d="M-36 2h53l-3 1h-33l-4 1Z" opacity=".88"/><path fill="#274572" d="M-10-3H9L5 1H-6Z"/><path d="M0-22v19" stroke="#35516e" stroke-width=".8"/><path fill="#fff8dd" d="M-1-21-9-5h8z"/><path fill="#f7845f" d="M1-17v12h6Z"/></g>
+    <path fill="var(--stone)" d="m205 175 18-19 10-1 10-19 17-9 4-10 31-4 15-6 24 6 26-9v76H205Z"/>
+    <path fill="var(--shade)" d="m237 180 5-15 14-11 11-24 17-8 30 1 18-1 28-11v69Z"/>
+    <path fill="var(--rock)" d="m221 180 17-18 10-3-9 21Zm24 0 23-19 14-24 13-2-9 35 9 10Zm76 0 2-23 13-19 24-8v50Z"/>
+    <path fill="var(--cliff)" d="m265 180 12-10 9-24 8-7-5 29 8 12zm48 0 11-27 4 1 10 26Zm-102-11 11-11-3 8-10 6Z"/>
+    <path fill="var(--grass)" d="m229 159 14-26 14-8 5-10 17-4 43-6 11 5 27-9v22l-30 6-8 11-22-6-27 8-4-8-12 7-8-1-7 12Z"/>
+    <path fill="var(--sunlit)" d="m241 137 16-13 3-8 14-4 48-5-5 9-28 1-17 8-14 3Z"/>
+    <g transform="translate(285 0)">
+    <path class="nightlight" fill="url(#tide-beam)" d="M-151 10-6 44v7l-157 44Z"/>
+    <path stroke="#243859" stroke-width="1.5" d="M0 21v13"/><path fill="#ef604b" d="M-1 21q6-3 13 1L0 26Z"/>
+    <path d="m-15.5 116 6-57h19l6 57Z" fill="#fffaf0"/><path fill="#ed5844" d="m-10.7 69 21.4 0 1.4 13h-24.2zM-14 96h28l1.5 13h-31Z"/>
+    <path fill="#223d67" opacity=".24" d="M2 59h7.6l6 57H4Z"/>
+    <path fill="#162f54" d="M-3.7 116v-9a3.7 3.7 0 0 1 7.4 0v9zm2-31h3.4v7h-3.4zm.3-22h2.8v4h-2.8z"/>
+    <path fill="#233d60" d="M-14 54h28v3l-5 5H-9l-5-5zM-9 42h18v12H-9z"/><path fill="#ffda74" d="M-6.5 43H6.5v10h-13z"/><path fill="#fff6c3" d="M-6 43h6v10h-6Z"/>
+    <path d="M-13 54v-5h26v5M-10 49v5M10 49v5M-2 43v11M2 43v11" stroke="#233d60" stroke-width="1" fill="none"/><path fill="#e95340" d="M-11 41v-1L0 31l11 9v1z"/><path fill="#ab3d39" d="M1 32 11 40v1H3Z"/><path stroke="#233d60" stroke-width="1.8" d="M-11 41H11M-15 55h30"/>
+    <ellipse cx="0" cy="48" rx="33" ry="31" fill="url(#tide-halo)" class="nightlight"/>
+    </g>
+    <path fill="#fcf3df" d="M304 98h29v13l-29 3Z"/><path fill="#d5d9de" d="m324 98 7-8 7 8v14h-14Z"/><path fill="#e65a43" d="m301 99 6-10h24l-7 10Z"/><path fill="#244260" d="M309 102h4v5h-4zm8 0h4v5h-4zm12 1h5v9h-5Z"/>
+    <path fill="var(--trees)" d="m336 116 5-22 2 3 4-12 4 17 4-10 5 11v13zm-86 13 2-12 3 3 4-17 3 9 2-4 3 13Z"/>
+    <path fill="#f7cb8f" opacity=".94" d="M284 116q-11 5 16 6t31 13q3 10-25 18 30-12 17-20-4-3-30-6t-9-11Z"/>
+    <path fill="var(--trees)" d="m303 180 8-13q5-9 18-10l11-12 12 2 8-9v42Zm-122 0 17-9 23 2 8-4 8 11Z"/>
+    <path d="m321 166 4-6m3 1 2-4m14-2 1-7m-5 9-1-3m-92-15 2-4m4-1 3-4m-19 23 3-3" fill="none" stroke="var(--sunlit)" stroke-width="2" stroke-linecap="round"/>
+    </svg>
+  `
+}
+
+// 今日统计来自 run.log 的上海日界；自动开关和排程仅取 /api/auto，
+// 不能从「最近一轮成功」、前端刷新间隔或开关的缺省值推断服务器在运行。
+function TideHeroHtml ({ state, err, autoState, onMessages }) {
+  const stats = state && state.stats && state.stats.status === 'ok' ? state.stats.value : null
+  const today = stats && stats.today
+  const count = today && validCounter(today.pushed) ? String(today.pushed) : '—'
+  const rounds = today && validCounter(today.rounds) ? today.rounds : null
+  const run = state && state.run && state.run.status === 'ok' ? state.run.value : null
+  const last = run && ageFromStamp(run.at) ? run.at : ''
+  const on = autoState && autoState.on
+  const nextAt = on === true && validCounter(autoState.nextAt) ? autoState.nextAt : 0
+  const next = nextAt > Date.now() && Number.isFinite(new Date(nextAt).getTime()) ? fmtClock(nextAt) : '—'
+  const busy = !state && !err
+  let note = '自动状态未知'
+  let ready = false
+  if (err) note = state ? '刷新失败 · 上次数据' : '读取失败'
+  else if (busy) note = '正在读取…'
+  else if (partBroken(state.stats)) note = '统计异常'
+  else if (count === '—') note = '暂无统计'
+  else if (on === false) note = '自动运行未开启'
+  else if (on === true) {
+    if (autoState.degraded) note = '自动运行重试中'
+    else if (autoState.lastError) note = '自动运行有异常'
+    else {
+      note = '自动运行已开启'
+      ready = true
+    }
+  }
+  return html`<section class="tide-hero" aria-label="推送与运行" aria-busy=${busy ? 'true' : undefined}>
+    <button type="button" class="tide-cover" onClick=${onMessages}>
+      <${TideCoastHtml} />
+      <span class="tide-label">今日推送
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 3 5 5-5 5" /></svg>
+      </span>
+      <span class="tide-total"><b data-compact=${count.length > 4 ? 'true' : undefined}>${count}</b>条</span>
+      <span class="tide-health" data-on=${ready ? 'true' : undefined}><i aria-hidden="true"></i>${note}</span>
+    </button>
+    <dl class="tide-schedule">
+      <div><dt>最近运行</dt><dd title=${last || undefined}>${last ? last.slice(11) : '—'}</dd></div>
+      <div><dt>下次运行</dt><dd title=${next !== '—' ? fmtLocalTime(nextAt) : undefined}>${next}</dd></div>
+      <div><dt>今日运行</dt><dd>${rounds === null ? '—' : html`${rounds}<small>轮</small>`}</dd></div>
+    </dl>
+    ${stats && stats.truncated && html`<div class="tide-scope">日志不完整，今日数据仅统计尾部</div>`}
+  </section>`
+}
+
 // ── 组件：状态卡片区 ────────────────────────────────────────────────────────
 // v3.307 信息层级：今日 / 近 7 天 / 最近一轮 / 通道与过滤。旧版「最近日报」与「最近一轮」
 // 两张卡都在讲最近一次，缺「今天怎么样、成功率多少」；现在日报压成今日卡的一行，
@@ -803,24 +900,27 @@ const CARD_PLACEHOLDERS = [
   { title: '通道与过滤', tone: 'run', badge: '—', main: { num: '—', unit: '条被过滤', hint: '正在读取…' }, lines: ['最近过滤 —', '原因 —'] }
 ]
 
-function CardsGrid ({ cards, busy }) {
+function CardsGridHtml ({ cards, busy }) {
   const ref = useRef(null)
   // 占位卡也算 .card：等真实数据（busy 结束）再播，别把入场浪费在「正在读取…」上。
   useRevealWhen(ref, !busy && cards.length > 0, '.card', { y: 18, step: 0.05, cap: 5 })
-  return html`<div class="cards" ref=${ref} aria-busy=${busy ? 'true' : undefined}>
-    ${cards.map((c) => html`<${Card} key=${c.title} title=${c.title} main=${c.main}
-      badge=${html`<${Badge} tone=${c.tone}>${c.badge}<//>`}>
-      ${c.lines.map((l) => html`<div key=${l}>${l}</div>`)}
-    <//>`)}
-  </div>`
+  return html`<section class="panel tide-stats">
+    <${PanelHead} title="运行统计" sub="按北京时间汇总" />
+    <div class="cards" ref=${ref} aria-busy=${busy ? 'true' : undefined}>
+      ${cards.map((c) => html`<${Card} key=${c.title} title=${c.title} main=${c.main}
+        badge=${html`<${Badge} tone=${c.tone}>${c.badge}<//>`}>
+        ${c.lines.map((l) => html`<div key=${l}>${l}</div>`)}
+      <//>`)}
+    </div>
+  </section>`
 }
 
-function StatusCards ({ state, err }) {
+function StatusCardsHtml ({ state, err }) {
   // 占位文案只区分「正在读」与「读取失败」两种，都是一行，不改变预留高度。
   if (!state) {
     const hint = err ? '读取失败' : '正在读取…'
     const cards = CARD_PLACEHOLDERS.map((c) => ({ ...c, main: { ...c.main, hint } }))
-    return html`<${CardsGrid} cards=${cards} busy=${!err} />`
+    return html`<${CardsGridHtml} cards=${cards} busy=${!err} />`
   }
   const rep = state.report && state.report.value ? state.report.value : null
   const repTone = partTone(state.report, repIsOk(state))
@@ -858,7 +958,7 @@ function StatusCards ({ state, err }) {
     truncated: !!(stats && stats.truncated)
   })
   // 周失败用琥珀色而非红色：它仍是「过去 7 天」的事实，但不应让三天前的故障长期染红首屏。
-  const weekTone = !week ? 'run' : (week.failed > 0 ? 'warn' : (week.rounds > 0 ? 'ok' : 'run'))
+  const weekTone = !week ? 'run' : (week.failed > 0 || statsTailNote(stats) ? 'warn' : (week.rounds > 0 ? 'ok' : 'run'))
   const chanTone = (chan.tone === 'bad' || diagTone === 'bad') ? 'bad' : (chan.tone === 'ok' ? 'ok' : 'run')
   const runAge = run ? ageFromStamp(run.at) : ''
   const cards = [
@@ -869,9 +969,9 @@ function StatusCards ({ state, err }) {
       main: today
         ? { num: fmtNum(today.pushed), unit: '条推送', hint: `轮次 ${today.rounds} · 成功率 ${rateText(today)}${todayCard.note}` }
         : { num: '—', unit: '', hint: '暂无 run.log 数据' },
-      lines: today
+      lines: today || rep || repBroken
         ? [
-            `失败 ${fmtNum(today.failed)}${today.failed > 0 ? ' ⚠️' : ''}`,
+            today ? `失败 ${fmtNum(today.failed)}${today.failed > 0 ? ' ⚠️' : ''}` : '失败 —',
             // 「正常」不再重复写在日报行：右上角状态点已经表达，重复反而每次都要读两遍。
             `日报 ${rep ? `${rep.date || '—'}${repRel ? `（${repRel}）` : ''}${repTone === 'ok' ? '' : repTone === 'bad' ? ' · 异常' : ' · 暂无'}` : (repBroken ? '数据损坏' : '暂无')}`
           ]
@@ -882,7 +982,7 @@ function StatusCards ({ state, err }) {
     {
       title: '近 7 天',
       tone: weekTone,
-      badge: !week ? '—' : (week.failed > 0 ? '有失败' : (week.rounds > 0 ? '正常' : '—')),
+      badge: !week ? '—' : (week.failed > 0 ? '有失败' : (weekTone === 'warn' ? '仅尾部' : week.rounds > 0 ? '正常' : '—')),
       main: week
         ? { num: fmtNum(week.pushed), unit: '条推送', hint: `轮次 ${week.rounds}${statsTailNote(stats)}` }
         : { num: '—', unit: '', hint: '暂无数据' },
@@ -895,7 +995,7 @@ function StatusCards ({ state, err }) {
     },
     {
       title: '最近一轮',
-      tone: runReused ? 'run' : (runDry ? (runBad ? 'bad' : 'warn') : runTone),
+      tone: run && run.cancelled === true ? 'warn' : runReused ? 'run' : (runDry ? (runBad ? 'bad' : 'warn') : runTone),
       badge: !run
         ? (runBroken ? '异常' : '—')
         : (run.cancelled === true
@@ -924,14 +1024,16 @@ function StatusCards ({ state, err }) {
       main: {
         num: diag && diag.filtered !== null ? fmtNum(diag.filtered) : '—',
         unit: '条被过滤',
-        hint: `${chan.entries.length > 0 ? chan.entries.map((e) => e.name).join('、') : (chan.note || '暂无记录')}${chanMax > 0 ? ` · 连续失败 ${chanMax}` : ' · 连续失败 0'}`
+        hint: chan.entries.length > 0
+          ? `${chan.entries.map((e) => e.name).join('、')} · 连续失败 ${chanMax}${chan.note ? ` · ${chan.note}` : ''}`
+          : chan.note || '暂无记录'
       },
       lines: diag
-        ? [`最近过滤 ${fmtNum(diag.at)}`, `原因 ${diag.reasons || '无'}`]
+        ? [`最近过滤 ${fmtNum(diag.at)}`, `原因 ${diag.tone === 'bad' ? '数据异常' : diag.reasons || '无'}`]
         : ['最近过滤 —', '原因 —']
     }
   ]
-  return html`<${CardsGrid} cards=${cards} />`
+  return html`<${CardsGridHtml} cards=${cards} />`
 }
 
 // ── 组件：触发按钮 ──────────────────────────────────────────────────────────
@@ -1122,36 +1224,101 @@ function LeaveGuardDialog ({ open, count, busy, onCancel, onSave, onDiscard }) {
   </dialog>`
 }
 
+// 抽屉关闭后仍需响应「前进」，所以快照和监听跟随保活的列表，而不是随抽屉卸载。
+// 每个列表仅记最后一次打开的条目。历史只带不含业务内容的标识，不持久化正文、ID、链接。
+function useDrawerHistory (active, scope, restore) {
+  const last = useRef(null)
+  const restoreRef = useRef(restore)
+  restoreRef.current = restore
+  useLayoutEffect(() => {
+    if (!active) return undefined
+    const history = window.history
+    const resume = () => {
+      const key = history.state && history.state.xbkSheet
+      if (typeof key !== 'string' || !key.startsWith(scope + ':')) return
+      if (last.current && last.current.key === key) {
+        restoreRef.current(last.current.value, key)
+      } else {
+        // 整页刷新会清掉内存，但浏览器仍保留详情哨位。回到打开前的同页记录。
+        history.replaceState({ ...history.state, xbkSheet: null }, '')
+        if (history.length > 1) history.back()
+      }
+    }
+    resume()
+    window.addEventListener('popstate', resume)
+    return () => window.removeEventListener('popstate', resume)
+  }, [active, scope])
+  return (value) => {
+    const key = `${scope}:${Date.now()}:${++dialogSeq}`
+    last.current = { key, value }
+    return key
+  }
+}
+
 // ── 组件：右侧抽屉（v3.378）──────────────────────────────────────────────
 // 用法边界（按「内容少用弹窗 / 要留住背后上下文用抽屉 / 彻底换流程用整页」）：
 //   列表点开一条、改完还要接着看下一条 ⇒ 抽屉（背后列表保持不动，滚动位置不跳）；
 //   短确认、二选一 ⇒ ConfirmDialog；长表单、深流程 ⇒ 整页。
 // 宽度 520 起步：桌面从右侧占 520px，左侧列表原地不动但被遮罩压暗、不能并排对照；
-// ≤640px 铺满（手机上没有并排对照的余地）。
+// 手机（≤760px）从底部滑出并占满屏宽，按住题头下拉收起，正文区域留给原生滚动。
 // 与弹窗共用 useDialogChrome：打开时焦点落在关闭按钮；Esc、点遮罩、关闭按钮三条路径都走
 // requestClose。焦点陷阱与「关闭后焦点回到触发元素」由原生 <dialog> 负责。
-function Drawer ({ open, title, sub = '', width = 520, busy = false, onClose, children, footer = null }) {
+function Drawer ({ open, title, sub = '', width = 520, busy = false, onClose, children, footer = null, historyKey = '' }) {
   const backRef = useRef(null)
   const closeRef = useRef(null)
   const [titleId] = useState(() => `drawer-title-${++dialogSeq}`)
   const [closing, setClosing] = useState(false)
   const closeTimer = useRef(null)
   const closeNative = useNativeDialog(backRef, open)
+  const closingRef = useRef(false)
   // 关闭动画期间禁止重复触发；父级 busy（例如保存中）时直接忽略关闭请求，避免半截状态。
   // 滑出动画（.drawer-closing）播完才 close()：close 会立刻把面板抽出顶层，先关就没有滑出。
   const requestClose = useCallback(() => {
     if (busy) return
+    if (closingRef.current) return false
+    closingRef.current = true
     setClosing(true)
-    if (closeTimer.current) clearTimeout(closeTimer.current)
-    closeTimer.current = setTimeout(() => { closeNative(); setClosing(false); if (typeof onClose === 'function') onClose() }, 170)
-  }, [busy, onClose, closeNative])
+    if (historyKey && window.history.state && window.history.state.xbkSheet === historyKey) {
+      window.history.back()
+    }
+    closeTimer.current = setTimeout(() => {
+      closeNative()
+      setClosing(false)
+      closingRef.current = false
+      if (typeof onClose === 'function') onClose()
+    }, motionOK() ? 170 : 0)
+    return true
+  }, [busy, onClose, closeNative, historyKey])
   const onCloseRef = useRef(requestClose)
   onCloseRef.current = requestClose
+  useSheetDrag(backRef, open, onCloseRef)
+  // 详情只把本次打开的标识写入历史，不写标题、正文或 URL。系统返回与按钮走同一个出口。
+  // 编辑、确认和备份不占用历史哨位，避免与过滤草稿的离开保护争抢 popstate。
+  useLayoutEffect(() => {
+    if (!open || !historyKey) return undefined
+    const current = () => window.history.state && window.history.state.xbkSheet === historyKey
+    if (!current()) {
+      try {
+        window.history.pushState({ ...window.history.state, xbkSheet: historyKey }, '')
+      } catch { return undefined }
+    }
+    const navigate = () => {
+      if (!current()) onCloseRef.current()
+      else if (closingRef.current) {
+        // 返回动画未结束就点了前进，不能等旧计时器把刚恢复的抽屉再关掉。
+        clearTimeout(closeTimer.current)
+        closingRef.current = false
+        setClosing(false)
+      }
+    }
+    window.addEventListener('popstate', navigate)
+    return () => window.removeEventListener('popstate', navigate)
+  }, [open, historyKey])
   useEffect(() => () => { if (closeTimer.current) clearTimeout(closeTimer.current) }, [])
   useEffect(() => {
     if (!open) return undefined
     // Escape 走原生 dialog 的 cancel 事件（见模板里的 oncancel），不再手写 document keydown。
-    const t = setTimeout(() => { if (closeRef.current) closeRef.current.focus() }, 0)
+    const t = setTimeout(() => { if (closeRef.current) closeRef.current.focus({ preventScroll: true }) }, 0)
     // 抽屉打开时锁住页面滚动：背后列表还在，滚动会带着抽屉一起动。原生 dialog 只管顶层与
     // 背景 inert，不负责锁滚动（iOS Safari 尤其不锁），所以这一层必须留。
     const root = document.documentElement
@@ -1170,6 +1337,7 @@ function Drawer ({ open, title, sub = '', width = 520, busy = false, onClose, ch
       onClick=${(e) => { if (e.target === e.currentTarget) onCloseRef.current() }}>
     <section class=${'drawer' + (closing ? ' drawer-closing' : '')} style=${{ '--drawer-w': `${width}px` }}>
       <header class="drawer-head">
+        <span class="tide-grip" aria-hidden="true"></span>
         <div class="drawer-head-text">
           <h2 class="drawer-title" id=${titleId}>${title}</h2>
           ${sub ? html`<div class="drawer-sub">${sub}</div>` : null}
@@ -1269,7 +1437,7 @@ function TriggerBar ({ onTriggered, locking, setBusy, auto, runs = [], active = 
   const channelText = Array.isArray(pendingNames)
     ? (pendingNames.length > 0 ? pendingNames.join('、') : '未配置任何渠道')
     : '所有已配置渠道（以「配置」页为准）'
-  // 自动间隔草稿：输入框可自由键入，保存/开始时统一夹到 3–20；运行状态由 App 持有。
+  // 自动间隔只允许用步进按钮调整，保存/开始时统一夹到 3–20；运行状态由 App 持有。
   const [autoDraft, setAutoDraft] = useState(String(auto.interval))
   const [autoSaved, setAutoSaved] = useState(false)
   // 分时段间隔（v3.401）：服务器返回已校验的窗口列表，这里只做本地编辑，保存时再交给后端校验。
@@ -1413,10 +1581,10 @@ function TriggerBar ({ onTriggered, locking, setBusy, auto, runs = [], active = 
     if (action) doTrigger(action)
   }
   return html`<div class="panel trigger-panel">
-    <${PanelHead} title="手动触发" level=${1}
+    <${PanelHead} title="手动触发"
       right=${locking && html`<span class="trigger-busy" role="status" aria-live="polite"
         aria-label="任务进行中，完成后自动解锁" title="任务进行中，完成后自动解锁"><span class="spin"></span><span class="trigger-busy-text">任务进行中…</span></span>`} />
-    <div class="btn-row">
+    <div class="btn-row tide-actions">
       ${ACTION_DEFS.map((a) => html`<div class="btn-item" key=${a.key}>
         <${Button} variant=${a.cls.replace(/^btn-/, '')} disabled=${locking} onClick=${() => ask(a.key)}>${a.label}<//>
         <span class="btn-desc">${a.desc}</span>
@@ -1428,10 +1596,10 @@ function TriggerBar ({ onTriggered, locking, setBusy, auto, runs = [], active = 
       onClick=${() => setErr('')}>${err}</div>`}
     <div class="auto-run">
       <div class="auto-run-head">
-        <span class="auto-run-title">自动正式运行</span>
+        <h2 class="auto-run-title">自动正式运行</h2>
         <span class="auto-run-tag">真实推送</span>
         <span class="auto-run-tag">服务器调度</span>
-        ${auto.on && html`<span class="auto-run-live">运行中</span>`}
+        ${auto.on && html`<span class="auto-run-live" data-retry=${auto.degraded || auto.err ? 'true' : undefined}>${auto.degraded ? '重试中' : auto.err ? '有异常' : '已开启'}</span>`}
       </div>
       ${/* 隐藏页签不生成工具条 DOM（L4）：概览保活挂载时，这一排 date-btn/auto-run-row
            会以 hidden 副本留在其它页的 DOM 里；只在 active 时渲染，切走即移除，
@@ -1453,9 +1621,15 @@ function TriggerBar ({ onTriggered, locking, setBusy, auto, runs = [], active = 
           ? html`<${Button} variant="danger" onClick=${stopAuto}>停止<//>`
           : html`<${Button} variant="danger-solid" onClick=${askAuto}>开始<//>`}
       </div>`}
-      <div class="auto-run-note">每轮结束后等待 ${auto.interval} 秒；可调 ${AUTO_MIN_S}–${AUTO_MAX_S} 秒（输入框已锁，长按加减可快速调整）；由服务器常驻运行，关闭页面、切后台、锁屏都不影响，点「停止」才停；连续失败 ${AUTO_MAX_FAILS} 次会转入每 10 秒重试，不会停机${auto.degraded ? '（当前源站异常，正在每 10 秒重试）' : ''}。</div>
+      ${auto.on && html`<div class="auto-run-status">${auto.nextAt > 0 ? `下一轮 ${Math.max(0, Math.ceil((auto.nextAt - auto.now) / 1000))} 秒` : '等待下次排程'} · 已自动运行 ${auto.runs} 轮</div>`}
+      ${!auto.on && html`<div class="auto-run-status" role="status">${autoSaved ? '间隔已保存' : ''}</div>`}
+      ${auto.err && html`<${Hint} tone="error">${auto.err}<//>`}
+      <div class="auto-run-note">
+        <p>每轮结束后默认等待 ${auto.interval} 秒，可调 ${AUTO_MIN_S}–${AUTO_MAX_S} 秒。输入框已锁，长按加减可快速调整。</p>
+        <p>关闭页面、切后台或锁屏都不会暂停推送。要结束调度，请点「停止」。连续 ${AUTO_MAX_FAILS} 轮运行失败后每 10 秒重试，启动或锁异常可能停机。</p>
+      </div>
       <div class="auto-sched">
-        <div class="auto-sched-title">分时段间隔<span class="auto-sched-sub">窗口内按下面的秒数跑，其余时间用上面的 ${auto.interval} 秒；可加多条，跨午夜（如 23:00–07:00）也支持</span></div>
+        <div class="auto-sched-title">分时段间隔<span class="auto-sched-sub">按北京时间，可跨午夜（如 23:00–07:00）。时段内使用指定间隔，其他时间用 ${auto.interval} 秒。</span></div>
         ${schedDraft.length === 0
           ? html`<div class="auto-sched-empty">还没有分时段，全天都用上面的间隔。</div>`
           : schedDraft.map((r, i) => html`<div class="auto-sched-row" key=${i}>
@@ -1479,9 +1653,6 @@ function TriggerBar ({ onTriggered, locking, setBusy, auto, runs = [], active = 
           ${schedSaved && html`<span class="auto-saved">已保存</span>`}
         </div>
       </div>
-      ${auto.on && html`<div class="auto-run-status">${auto.nextAt > 0 ? `下一轮 ${Math.max(0, Math.ceil((auto.nextAt - auto.now) / 1000))} 秒` : '本轮进行中'} · 已自动运行 ${auto.runs} 轮</div>`}
-      ${!auto.on && html`<div class="auto-run-status">${autoSaved ? '间隔已保存' : ''}</div>`}
-      ${auto.err && html`<${Hint} tone="error">${auto.err}<//>`}
     </div>
     <${ConfirmDialog} open=${pending !== null && active}
       title=${pending === 'run' ? '确认正式运行一轮？' : pending === 'auto' ? '确认开启自动正式运行？' : '确认发送通知自检？'}
@@ -1490,7 +1661,7 @@ function TriggerBar ({ onTriggered, locking, setBusy, auto, runs = [], active = 
       ${pending === 'run'
         ? html`<div>将抓取线报并<b>真实推送</b>到：${channelText}。</div><div class="modal-note">推送发出后无法撤回；只想验证抓取流程请用「试运行」（不推送）。</div>`
         : pending === 'auto'
-          ? html`<div>将每轮结束后等待 <b>${clampAutoSeconds(autoDraft)} 秒</b>，自动再次<b>正式运行</b>（真实推送）到：${channelText}。</div><div class="modal-note">最低 3 秒、最高 20 秒；运行在服务器上，关闭页面/切后台/锁屏都不影响；点「停止」才停；连续失败 ${AUTO_MAX_FAILS} 次后转为每 10 秒重试，不会停机。</div>`
+          ? html`<div>将按默认间隔 <b>${clampAutoSeconds(autoDraft)} 秒</b> 自动再次<b>正式运行</b>（真实推送）到：${channelText}。已保存的分时段间隔优先。</div><div class="modal-note">默认间隔最低 3 秒、最高 20 秒。服务器调度，关闭页面、切后台或锁屏都不会暂停，请点「停止」结束。连续 ${AUTO_MAX_FAILS} 轮运行失败后每 10 秒重试，启动或锁异常可能停机。</div>`
           : html`<div>将向全部渠道发送一条<b>真实测试消息</b>：${channelText}。</div><div class="modal-note">这条消息会出现在你的微信/推送客户端里。</div>`}
     <//>
   </div>`
@@ -1519,8 +1690,9 @@ export {
   PanelSkeleton,
   RUN_LOG_WAIT_MS,
   Reveal,
-  StatusCards,
+  StatusCardsHtml,
   TapTip,
+  TideHeroHtml,
   TriggerBar,
   channelLabel,
   clampAutoSeconds,
@@ -1529,5 +1701,6 @@ export {
   placeAt,
   scrollIntoBox,
   stickyPad,
+  useDrawerHistory,
   useHoldRepeat
 }

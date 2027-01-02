@@ -4,7 +4,7 @@
 // 顺序在 ui.js 之前（App 在 ui.js 里 import 这些面板）。
 import { BACKUP_FILE_MAX_BYTES, NOTIFY_WINDOW_MAX_S, NOTIFY_WINDOW_MIN_S, OBJECT_URL_REVOKE_MS, PANEL_FRESH_MS, SAVED_HINT_MS, SHANGHAI_OFFSET_MS, SNAP_INFLIGHT_MS, VERSION_TIP_MS } from './constants.js'
 import { BOOT, DAY_KEY_RE, apiCancelRun, apiDeleteFilterDraft, apiGetAccessLog, apiGetCacheHealth, apiGetConfig, apiGetConsoleSettings, apiGetFiles, apiGetFilter, apiGetFilterDraft, apiGetLineWatch, apiGetLogs, apiGetLogFiles, apiGetLogPage, apiGetMessages, apiGetRunDetail, apiGetRunHistory, apiGetSys, apiGetTrends, apiGetTwoFactorStatus, apiPostBackupExport, apiPostBackupImport, apiPostConsoleSettings, apiPostDevicesRevoke, apiPostFilterDraft, apiPostFilterPreview, apiPostFilterRestore, apiPostFilterSave, apiPostFilterValidate, apiPostLineWatch, apiPostTwoFactorDisable, apiPostTwoFactorEnable, apiPostTwoFactorSetup, apiSearchLines, AUTH_HEADER, timedRequest } from './api.js'
-import { Badge, Button, ConfirmDialog, DateRange, Drawer, EMPTY_RANGE, Hint, LoadError, MiniSelect, PanelHead, PanelSkeleton, RUN_LOG_WAIT_MS, Reveal, channelLabel, inDayRange, placeAt, scrollIntoBox, stickyPad, useHoldRepeat } from './components.js'
+import { Badge, Button, ConfirmDialog, DateRange, Drawer, EMPTY_RANGE, Hint, LoadError, MiniSelect, PanelHead, PanelSkeleton, RUN_LOG_WAIT_MS, Reveal, channelLabel, inDayRange, placeAt, scrollIntoBox, stickyPad, useDrawerHistory, useHoldRepeat } from './components.js'
 import { MOTION, flash, useFlipList, useRevealWhen } from './motion.js'
 import { FILTER_FIELD_PAGE_LINES, addRuleLineToValue, backupImportProblem, backupPasswordProblem, buildSaveCandidate as buildSaveCandidateOf, cacheWriteInfo, decryptBackup, effectiveFilterRows, encryptBackup, fieldPageOf, filterCorruptNotice, filterDraftPatch, filterLogLines, filterOverrideFrom, filterRunItems, filterSourceNote, fmtAge, isEncryptedBackup, isNewerThan, isTimeoutError, logLineCounts, logLineTone, mergeFilterDraft, searchBodyView, searchRefreshError, shouldPageField, splitHits, ttlAddPlan, ttlDeletePlan, ttlDraftEntriesPayload, ttlDropGroupEntries, ttlExpiryFromDays, ttlExpiryProblem, ttlGroupEntries, ttlPruneExpiredLines, ttlRemainingDays, ttlRenewEntriesForGroup, ttlRenewTargetByDays, ttlRenewTargetFromDate, ttlResolveCustomExpiry, ttlServerNow } from './pure.mjs'
 import { fmtBytes, fmtIsoStamp, fmtLocalTime, fmtNum, fmtTime } from './format.js'
@@ -288,24 +288,25 @@ function RunsPanel ({ runs, status = 'ok', pollMs, onRefresh, active = true }) {
     onRefresh()
   }
 
-  return html`<div class="panel">
+  return html`<div class="panel tide-runs">
     <${PanelHead} title="触发历史" sub="最多 20 条 · 本进程内存" />
     ${cancelErr && html`<${Hint} tone="error">${cancelErr}<//>`}
+    ${status === 'error' && runs.length > 0 && html`<${Hint} tone="error">触发历史刷新失败，以下为上次记录。<//>`}
     ${status === 'loading'
       ? html`<div class="empty">触发历史加载中…</div>`
       : status === 'error' && runs.length === 0
         ? html`<div class="empty">触发历史暂不可用，请稍后刷新</div>`
         : runs.length === 0
           ? html`<div class="empty">暂无触发记录</div>`
-          : html`<div class="runs-scroll" ref=${listRef}><table class="runs-table">
-        <thead><tr><th>#</th><th>动作</th><th>开始时间</th><th>结果</th><th></th></tr></thead>
-        <tbody>
-          ${runs.map((r) => html`<tr key=${r.id} class=${openId === r.id ? 'row-open' : ''}>
-            <td class="mono">#${r.id}</td>
-            <td>${r.label}</td>
-            <td class="mono">${fmtTime(r.startedAt)}</td>
-            <td>${statusOf(r)}</td>
-            <td>
+          : html`<div class="runs-scroll" ref=${listRef}><table class="runs-table" aria-label="触发历史" role="table">
+        <thead role="rowgroup"><tr role="row"><th scope="col">#</th><th scope="col">动作</th><th scope="col">开始时间</th><th scope="col">结果</th><th scope="col" aria-label="操作"></th></tr></thead>
+        <tbody role="rowgroup">
+          ${runs.map((r) => html`<tr role="row" key=${r.id} class=${openId === r.id ? 'row-open' : ''}>
+            <td role="cell" class="mono tide-run-id">#${r.id}</td>
+            <td role="cell" class="tide-run-label">${r.label}</td>
+            <td role="cell" class="mono tide-run-start">${fmtTime(r.startedAt)}</td>
+            <td role="cell" class="tide-run-outcome">${statusOf(r)}</td>
+            <td role="cell" class="tide-run-buttons">
               ${!r.finishedAt && html`<${Button} variant=${'ghost btn-danger' + (cancelPending === r.id ? ' btn-busy' : '')} disabled=${cancelPending === r.id}
                 onClick=${() => { setCancelAsk(r.id) }} title="停止该任务（SIGTERM，3 秒后强杀；已发送但未记录的通知下轮会重推）">停止<//>`}
               <${Button} variant="ghost" onClick=${() => openLog(r.id)}>
@@ -642,12 +643,12 @@ function RunHistoryPanel ({ onOpenLog, active = true }) {
         setJumpBusy('')
       })
   }
-  return html`<div class="panel">
+  return html`<div class="panel tide-history">
     <${PanelHead} title="逐轮运行历史"
       sub=${err
         ? 'run.log 读取失败'
         : (data
-            ? `run.log 摘要逐轮 · 最近 ${all.length} 轮` + (data.truncated ? ' · 日志已轮转/超窗，更早轮次已丢失' : '') +
+            ? `run.log 摘要逐轮 · 最近 ${all.length} 轮` + (data.truncated ? ' · 日志已轮转或超窗，未含更早轮次' : '') +
               (runRangeActive ? ` · 日期 ${runRange.from} ~ ${runRange.to}（${filtered.length} 轮）` : '')
             : 'run.log 摘要逐轮 · 加载中…')}
       right=${html`<div class="toolbar">
@@ -677,23 +678,25 @@ function RunHistoryPanel ({ onOpenLog, active = true }) {
     ${!data && !err && html`<div class="empty">加载中…</div>`}
     ${data && data.status === 'ok' && html`<div class="runs-scroll" ref=${listRef}>
       ${shown.length > 0
-        ? html`<table class="runs-table run-history-table">
+        ? html`<table class="runs-table run-history-table" aria-label="逐轮运行历史" role="table">
       <colgroup>
         <col class="rh-time" /><col class="rh-get" /><col class="rh-dedup" />
         <col class="rh-filter" /><col class="rh-push" /><col class="rh-fail" />
         <col class="rh-elapsed" /><col class="rh-action" />
       </colgroup>
-      <thead><tr><th>时间</th><th>获取</th><th>去重</th><th>过滤</th><th>推送</th><th>失败</th><th>耗时</th><th aria-label="操作"></th></tr></thead>
-      <tbody>
-        ${shown.map((r, i) => html`<tr key=${`${r.at}-${r.lineNo}-${i}`}>
-          <td class="mono">${r.cancelled === true ? `${r.at || '—'} ⏹已取消` : r.interrupted ? `${r.at || '—'} ⚠️中断` : (r.at || '—')}</td>
-          <td>${r.total == null ? '—' : r.total}</td>
-          <td>${r.dedup == null ? '—' : r.dedup}</td>
-          <td>${r.filtered == null ? '—' : r.filtered}</td>
-          <td>${r.dryRun != null ? `试跑 ${r.dryRun}` : (r.pushed == null ? '—' : r.pushed)}</td>
-          <td>${r.failed == null ? '—' : (r.failed > 0 ? html`<span class="sync-err">${r.failed}</span>` : r.failed)}</td>
-          <td class="mono">${r.elapsed || '—'}</td>
-          <td class="run-actions">${r.reused > 0 ? html`<span class="run-note">未修改跳过</span>` : ''}${r.cachesaved === 0 ? html`<span class="run-note">未落盘</span>` : ''}
+      <thead role="rowgroup"><tr role="row"><th scope="col">时间</th><th scope="col">获取</th><th scope="col">去重</th><th scope="col">过滤</th><th scope="col">推送</th><th scope="col">失败</th><th scope="col">耗时</th><th scope="col" aria-label="操作"></th></tr></thead>
+      <tbody role="rowgroup">
+        ${shown.map((r, i) => html`<tr role="row" key=${`${r.at}-${r.lineNo}-${i}`}>
+          <td role="cell" class="mono tide-run-at">${r.cancelled === true ? `${r.at || '—'} ⏹已取消` : r.interrupted ? `${r.at || '—'} ⚠️中断` : (r.at || '—')}
+            ${r.reused > 0 ? html`<span class="run-note">未修改跳过</span>` : ''}${r.cachesaved === 0 ? html`<span class="run-note">未落盘</span>` : ''}
+          </td>
+          <td role="cell"><span class="tide-field" aria-hidden="true">获取</span>${r.total == null ? '—' : r.total}</td>
+          <td role="cell"><span class="tide-field" aria-hidden="true">去重</span>${r.dedup == null ? '—' : r.dedup}</td>
+          <td role="cell"><span class="tide-field" aria-hidden="true">过滤</span>${r.filtered == null ? '—' : r.filtered}</td>
+          <td role="cell"><span class="tide-field" aria-hidden="true">推送</span>${r.dryRun != null ? `试跑 ${r.dryRun}` : (r.pushed == null ? '—' : r.pushed)}</td>
+          <td role="cell"><span class="tide-field" aria-hidden="true">失败</span>${r.failed == null ? '—' : (r.failed > 0 ? html`<span class="sync-err">${r.failed}</span>` : r.failed)}</td>
+          <td role="cell" class="mono"><span class="tide-field" aria-hidden="true">耗时</span>${r.elapsed || '—'}</td>
+          <td role="cell" class="run-actions">
             <button type="button" class="row-link" disabled=${!r.at}
               aria-busy=${jumpBusy === `${r.at}-${r.lineNo}` ? 'true' : 'false'}
               aria-label=${jumpBusy === `${r.at}-${r.lineNo}` ? '日志加载中' : '查看该日日志'}
@@ -912,6 +915,7 @@ function usePullToRefresh (onRefresh, enabled = true) {
     const onStart = (e) => {
       const t = e.touches
       if (ref.current.busy || !t || t.length !== 1 || window.scrollY > 0 || inScrolled(t[0])) return
+      if (e.target.closest('dialog, .flatpickr-calendar, .cate-pop, .mini-pop, .tide-dock')) return
       ref.current.y0 = t[0].clientY
       ref.current.x0 = t[0].clientX
       ref.current.dy = 0
@@ -1081,7 +1085,7 @@ function TrendsPanel ({ active = true }) {
       else window.removeEventListener('resize', schedule)
     }
   }, [alignKey])
-  return html`<div class="panel">
+  return html`<div class="panel tide-trends">
     <${PanelHead} title=${shownRange ? `运行趋势（${shownRange}）` : (shownDays ? `近 ${shownDays} 日运行趋势` : '运行趋势')}
       afterTitle=${html`<div class="toolbar">
         <${MiniSelect} value=${rangeActive ? '__range' : String(days)} ariaLabel="趋势窗口天数"
@@ -1093,14 +1097,18 @@ function TrendsPanel ({ active = true }) {
         ${active && html`<${DateRange} value=${range} label="趋势日期区间"
           onChange=${(r) => setRange(r)} />`}
       </div>`}
-      sub=${'run.log 摘要按日聚合' + (trends && trends.truncated ? '（日志超限，仅统计尾部 1 MiB）' : '')}
+      sub=${'run.log 摘要按日聚合' + (trends && trends.truncated ? '（日志轮转或超限，仅统计当前日志尾部 1 MiB）' : '')}
       right=${html`<${Button} variant="ghost" onClick=${load}>刷新<//>`} />
     ${err && html`<${Hint} tone="error">${err}<//>`}
+    ${!trends && !err && html`<div class="empty">正在读取趋势…</div>`}
     ${trends && trends.status !== 'ok' && html`<div class="empty">日志${trends.status === 'missing' ? '尚未生成（跑一轮后这里就有数据）' : `不可读（${trends.status}）`}</div>`}
-    ${trends && trends.status === 'ok' && html`<div>
+    ${trends && trends.status === 'ok' && byDay.length === 0 && html`<div class="empty">所选区间暂无可统计的日期</div>`}
+    ${trends && trends.status === 'ok' && byDay.length > 0 && html`<div>
+      <div class="tide-trend-count">${shownDays ? `${shownDays} 日` : '区间'}共推送 <b>${totalAll}</b> 条 · 失败 ${failAll} 条</div>
       <div class="trend-scroll" ref=${scrollRef}>
         <div class="trend">
           ${byDay.map((d) => html`<div class="trend-col" key=${d.date} role="button" tabindex="0"
+            aria-pressed=${selDay === d.date ? 'true' : 'false'}
             aria-label=${`${d.date}：轮次 ${d.rounds} · 抓取 ${d.total} · 推送 ${d.pushed} · 失败 ${d.failed}`}
             title=${`${d.date}：轮次 ${d.rounds} · 抓取 ${d.total} · 推送 ${d.pushed} · 失败 ${d.failed}`}
             onClick=${() => toggleDay(d.date)}
@@ -1115,7 +1123,7 @@ function TrendsPanel ({ active = true }) {
         const d = byDay.find((x) => x.date === selDay)
         return d ? html`<div class="trend-detail">${d.date}：轮次 ${d.rounds} · 抓取 ${d.total} · 推送 ${d.pushed} · 失败 ${d.failed}</div>` : ''
       })()}
-      <div class="trend-meta">${shownDays || ''} 日共推送 ${totalAll} 条 · 失败 ${failAll} 条${failAll > 0 ? ' · 红柱=当日有失败' : ''} · 左右滑动查看更早日期，点柱子看每日明细</div>
+      <div class="trend-meta">${failAll > 0 ? '红柱表示当日有失败。' : ''}左右滑动查看更早日期，点柱子看每日明细。</div>
     </div>`}
   </div>`
 }
@@ -1198,58 +1206,65 @@ function CacheHealthPanel ({ paused = false, active = true }) {
   const entryNear = lim && typeof data.entryCount === 'number' && data.entryCount >= lim.entryMax * 0.8
   const entryOver = lim && typeof data.entryCount === 'number' && data.entryCount >= lim.entryMax
   const files = filesLoader.data && Array.isArray(filesLoader.data.files) ? filesLoader.data.files : []
-  return html`<div class="panel">
+  return html`<div class="panel tide-cache">
     <${PanelHead} title="缓存健康" sub=${(data && data.file ? data.file : 'push.json') + ' · 判重缓存占用'}
       right=${html`<${Button} variant="ghost" onClick=${load}>刷新<//>`} />
     ${err && html`<${Hint} tone="error">${err}<//>`}
+    ${!data && !err && html`<div class="empty">正在读取缓存…</div>`}
     ${data && !ok && html`<div class="empty">${data.status === 'missing' ? '缓存尚未生成（跑一轮后这里就有数据）' : `不可读（${data.status}）`}</div>`}
     ${ok && !lim && html`<${Hint} tone="error">服务端没有下发缓存上限（limits），本页暂不显示字节/条目对照；缓存本身不受影响。<//>`}
     ${lim && html`<div class="sys-grid">
-      <table class="sys-table"><tbody>
-        <tr><td>缓存大小</td><td>${fmtBytes(data.bytes)}（上限 ${fmtBytes(lim.writeMaxBytes)}）</td></tr>
+      <table class="sys-table" aria-label="判重缓存占用"><tbody>
+        <tr><td>缓存大小</td><td>${fmtBytes(data.bytesTotal ?? data.bytes)}（上限 ${fmtBytes(lim.writeMaxBytes)}）</td></tr>
+        ${data.journalBytes > 0 && html`<tr><td>占用明细</td><td>快照 ${fmtBytes(data.bytes)} · 增量日志 ${fmtBytes(data.journalBytes)}</td></tr>`}
         <tr><td>占用比例</td><td>${ratioText}${data.nearTrim ? ' · ⚠️ 临近字节裁剪' : ''}${data.overLimit ? ' · ⛔ 已超写端上限' : ''}</td></tr>
         <tr><td>条目数</td><td>${ok && typeof data.entryCount === 'number' ? `${data.entryCount} / ${lim.entryMax} 条上限${entryOver ? ' · ⛔ 已达上限，旧记录将被裁剪' : entryNear ? ' · ⚠️ 临近条目上限' : ''}` : `上限 ${lim.entryMax} 条${ok && data.entryCountStatus === 'tooLarge' ? '（当前条数不可得：缓存超控制台读取封顶）' : '（进推送记录页获取当前条数）'}`}</td></tr>
         <tr><td>控制台可读</td><td title=${readableTitle}>${readableText}</td></tr>
       </tbody></table>
       <div class="cache-side">
-      <table class="sys-table"><tbody>
+      <table class="sys-table" aria-label="缓存写入与墓碑"><tbody>
         <tr><td>墓碑状态</td><td>${tomb ? (tomb.status === 'ok' ? '正常' : tomb.status === 'missing' ? '尚未生成（未发生过裁剪时正常）' : `异常（${tomb.status}）`) : '—'}${tomb && tomb.status === 'ok' ? ` · ${tomb.counts.total} 键` : ''}</td></tr>
         <tr><td>最近写入</td><td>${data.mtimeMs ? `${fmtTime(data.mtimeMs)}${write.ageText ? ` · ${write.ageText}` : ''}` : '—'}${write.stale ? ' · 超过 24 小时未写入缓存' : ''}</td></tr>
       </tbody></table>
       <div class="cache-files">
         <div class="cache-files-head"><span>状态目录文件</span><button type="button" class="row-link" onClick=${filesLoader.load}>刷新</button></div>
+        ${filesLoader.err && html`<${Hint} tone="error">文件清单加载失败${files.length ? '，以下为上次记录' : ''}<//>`}
         ${files.length === 0
-          ? html`<div class="cache-files-empty">${filesLoader.err ? '文件清单加载失败' : '暂无文件'}</div>`
-          : html`<table class="sys-table compact"><tbody>
+          ? !filesLoader.err && html`<div class="cache-files-empty">${filesLoader.data ? '暂无文件' : '正在读取文件清单…'}</div>`
+          : html`<table class="sys-table compact" aria-label="状态目录文件"><tbody>
             ${files.slice(0, 8).map((f) => html`<tr key=${f.name}>
               <td class="mono">${f.name}</td>
               <td>${f.kind === 'file' ? fmtBytes(f.bytes) : f.kind === 'symlink' ? '⚠️ 符号链接' : f.kind}</td>
             </tr>`)}
           </tbody></table>`}
+        ${files.length > 8 && html`<div class="cache-files-empty">显示前 8 个，共 ${files.length} 个文件</div>`}
       </div>
       </div>
     </div>`}
-    ${ok && (data.nearTrim || data.overLimit || !data.consoleReadable) && html`<${Hint} style="margin-top:10px">占用达到写端上限 80% 时，下一轮保存会自动裁掉最旧条目并落墓碑——无需人工干预，但如果你希望保留更久，检查推送频率与 maxPerRun 配置。<//>`}
+    ${ok && (data.nearTrim || data.overLimit || !data.consoleReadable) && html`<${Hint} style="margin-top:10px">达到写端上限的 80% 时会提示临近裁剪。保存超限时会自动裁掉最旧条目并落墓碑，无需人工干预；要保留更久，请检查推送频率与 maxPerRun 配置。<//>`}
   </div>`
 }
 
-// 推送记录：搜索（300ms 防抖）+ 分类筛选 + 服务端分页；点标题在右侧抽屉看全文（v3.379）。
+// 推送记录：搜索（300ms 防抖）+ 分类筛选 + 服务端分页；点标题在抽屉看全文。
 // URL 不含 content_html（服务端已裁剪）——CSP 禁外链图，贴文本才是控制台能诚实渲染的形态。
-// 原文链接：相对路径拼服务端下发的 baseUrl（= 生产 Config.domain，与推送侧 resolve 同口径），
-// 绝对 URL 原样；只放行 http/https（其他 scheme 不渲染链接）。
+// 原文只允许 http(s)。外站用独立链接，不能把整行的详情按钮变成外跳入口。
 function msgHref (u, base) {
-  if (u.startsWith('http://') || u.startsWith('https://')) return u
-  if (u.startsWith('//')) return `https:${u}`
+  if (typeof u !== 'string' || !u.trim()) return ''
+  const value = u.trim()
   const b = typeof base === 'string' && base.length > 0 ? base : 'https://new.ixbk.net'
-  return `${b}${u.startsWith('/') ? u : '/' + u}`
+  try {
+    const href = value.startsWith('//') ? `https:${value}` : value
+    const url = new URL(href, `${b}/`)
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : ''
+  } catch { return '' }
 }
 
-function msgLink (m, base) {
-  if (!(typeof m.url === 'string' && m.url.length > 0)) return ''
-  const title = m.url.startsWith('http') ? `外部链接（来源站点）：${m.url}` : '外部链接（来源站点）'
-  return html`<a class="msg-link" href=${msgHref(m.url, base)}
-    target="_blank" rel="noopener noreferrer"
-    title=${title}>原文链接 ↗</a>`
+function msgLink (href, compact = false) {
+  return html`<a class="msg-link" href=${href} target="_blank" rel="noopener noreferrer"
+    aria-label="原文链接（在新窗口打开）" title=${`外部链接（来源站点）：${href}`}>
+    ${compact ? '原文' : '原文链接'}
+    <svg aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 18 18 6M7 6h11v11" /></svg>
+  </a>`
 }
 
 // 分类名是「来源-品类-平台」的三段式（如 好单线报-日用-京东）；按 '-' 建树，
@@ -1675,17 +1690,174 @@ function buildMessagesHash (state) {
   return qs === '' ? '#/messages' : `#/messages?${qs}`
 }
 
-// ── 推送记录：条目详情抽屉（v3.379）────────────────────────────────────────
-// 行内展开会把下面的条目顶走：读一条正文，列表就换了位置，想接着看下一条还得重新找。
-// 改成右侧抽屉后列表原地不动（滚动位置不跳）。注意它不是「并排对照」：抽屉带遮罩压暗
-// 列表，桌面从右侧占 520px，手机铺满整屏（见 app.css 的 .drawer-backdrop / .drawer）。
-// 抽屉里只有「标签 + 值」的行，布局走最小内联样式——键值表只在抽屉里出现一次，
-// 故不复用列表卡片的 .msg-meta（那是横向 pill 行，不是键值表）。
+// 推送记录：条目详情抽屉（v3.379）。打开时列表留在原处，但被遮罩压暗、不算并排对照。
+// 桌面从右侧占 520px，手机从底部滑出并占满屏宽，标题区可以下拉收起，正文仍能独立滚动。
+// 概览和记录使用同一行、原文链接和详情。图标只为扫读，取标题和分类，不猜价格或投递结果。
+// 静态图形来自灯塔设计稿；所有记录复用这些本地矢量图，无需加载商品图片。
+const MSG_ART = {
+  coffee: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#d5e8ff"/>
+    <ellipse cx="33" cy="54" rx="17" ry="2.4" fill="#a4c7f1"/>
+    <g transform="rotate(9 32 32)">
+      <path d="M16 19h32l-4.5 31.7Q43 53 40 53H24q-3 0-3.5-2.3Z" fill="#fff"/>
+      <path fill="#d3dcf4" d="M40 20h8l-4.5 31q-.5 2-3.5 2h-6Z"/>
+      <path fill="#2859ca" d="m17 23 30 .1-2.8 21H20Z"/>
+      <path fill="#1c469e" d="M40 23h7l-2.8 21H37Z"/>
+      <path fill="#fff" d="M17 11q0-2 2.5-2h25q2.5 0 2.5 2l1 5H16Z"/>
+      <rect x="13.5" y="15" width="37" height="5" rx="2.5" fill="#f7fcff"/>
+      <path d="M16 20h32" stroke="#a8bedd" stroke-width="1.6"/>
+      <g fill="#fff" transform="rotate(34 32 34)">
+        <ellipse cx="32" cy="33.6" rx="5.1" ry="7"/>
+        <path fill="none" stroke="#2862d2" stroke-width="1.4" d="M31.8 26c-4 5 5 8 0 15"/>
+      </g>
+    </g>
+  </svg>`,
+  fruit: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#fff0d6"/>
+    <ellipse cx="33" cy="52.5" rx="21" ry="3" fill="#f6ce9b"/>
+    <path d="M30 22q-9-9-20-5 5 11 20 5" fill="#51a760"/>
+    <circle cx="27" cy="35" r="17.4" fill="#f6801b"/>
+    <circle cx="26.5" cy="32.9" r="15.4" fill="#ffa324"/>
+    <path d="M25 21q9-14 23-11-3 15-23 11Z" fill="#298357"/>
+    <path d="M26 21q7-6 16-8" stroke="#7dc85d" stroke-width="1.45" fill="none" stroke-linecap="round"/>
+    <path d="M14 34q1-6 5-8" stroke="#ffd77a" stroke-width="2.5" stroke-linecap="round" fill="none"/>
+    <circle cx="42" cy="40" r="13.8" fill="#ed641a"/>
+    <circle cx="43" cy="39" r="12.3" fill="#fff4bc"/>
+    <circle cx="43" cy="39" r="10.5" fill="#ffa323"/>
+    <path d="M43 28v22M32 39h22m-19-8 16 16m0-16L35 47" stroke="#fff0b5" stroke-width="1.5"/>
+    <circle cx="43" cy="39" r="2.2" fill="#fff9e3"/>
+  </svg>`,
+  train: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#d3f1e8"/>
+    <path d="m17 54 7-11h16l7 11m-26-3h22" stroke="#1c5063" stroke-width="3.5" stroke-linecap="round" fill="none"/>
+    <rect x="14" y="10" width="36" height="37" rx="11" fill="#0e796f"/>
+    <rect x="14" y="9" width="36" height="35" rx="10" fill="#1cac95"/>
+    <rect x="14" y="16" width="36" height="18" rx="4.5" fill="#f8fff8"/>
+    <rect x="18" y="18" width="28" height="13" rx="3" fill="#214866"/>
+    <path d="M22 18h10l-8 13h-5q-1 0-1-2v-5Zm16 0h5l-8 13h-5Z" fill="#47769a"/>
+    <path d="M32 18v13" stroke="#fff" stroke-width="2"/>
+    <path d="M27 13h10" stroke="#e9f886" stroke-linecap="round" stroke-width="2.8"/>
+    <g fill="#fff7ba">
+      <circle cx="21.5" cy="39" r="2.7"/>
+      <circle cx="42.5" cy="39" r="2.7"/>
+    </g>
+  </svg>`,
+  phones: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#e6e3fc"/>
+    <ellipse cx="32" cy="53" rx="18" ry="2.5" fill="#cbc6ec"/>
+    <g transform="rotate(-10 32 32)">
+      <path d="M13 38V28a19 19 0 0 1 38 0v10" stroke="#292e51" stroke-width="5" fill="none"/>
+      <path d="M16 18C23 5 42 5 48 18" stroke="#7166b2" stroke-width="5.5" stroke-linecap="round" fill="none"/>
+      <rect x="10" y="29" width="15" height="22" rx="7.3" fill="#494b73"/>
+      <rect x="16" y="28" width="10" height="24" rx="5" fill="#252b50"/>
+      <rect x="39" y="29" width="15" height="22" rx="7.3" fill="#494b73"/>
+      <rect x="38" y="28" width="10" height="24" rx="5" fill="#242b50"/>
+      <path d="M20 33v10m22-10v10" stroke="#5d6395" stroke-linecap="round" stroke-width="2.2"/>
+    </g>
+  </svg>`,
+  milk: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#d7f0f8"/>
+    <ellipse cx="32" cy="53" rx="18" ry="2" fill="#aad4e4"/>
+    <g transform="rotate(7 32 32)">
+      <path d="M18 22 25 11h20l-7 11Z" fill="#9ad7f5"/>
+      <path d="M25 8h20v5H25z" fill="#377fb8"/>
+      <path d="M18 22h21v31H18Z" fill="#fff"/>
+      <path d="M38 22 45 13l4 9v29l-11 2Z" fill="#6eabd7"/>
+      <path d="M38 22h11l-4-9Z" fill="#4886b0"/>
+      <path d="M18 42q5-4 10 0t10 0v11H18Z" fill="#2184ce"/>
+      <path d="M28 25q-5 6-5 9c0 6 10 6 10 0q0-3-5-9" fill="#3e99db"/>
+      <path d="M42 28v12m3-12v5" stroke="#bce9fc" stroke-width="1.5"/>
+    </g>
+  </svg>`,
+  ticket: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#ffe3dc"/>
+    <g transform="rotate(-16 32 32)">
+      <path d="M10 22a4 4 0 0 1 4-4h36q4 0 4 4v7a4 4 0 0 0 0 8v7q0 4-4 4H14q-4 0-4-4v-7a4 4 0 0 0 0-8Z" fill="#d54c4a"/>
+      <path d="M10 20a4 4 0 0 1 4-4h36q4 0 4 4v7a4 4 0 0 0 0 8v7q0 4-4 4H14q-4 0-4-4v-7a4 4 0 0 0 0-8Z" fill="#f87961"/>
+      <path d="M42 16v30" stroke="#ffe0bd" stroke-width="2" stroke-dasharray="3 3"/>
+      <path fill="#fffad5" d="m27 21 3 6.5 7.3 1-5.3 5.1 1.3 7-6.3-3.5-6.3 3.5 1.3-7-5.3-5.1 7.3-1Z"/>
+    </g>
+  </svg>`,
+  card: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#fee9f2"/>
+    <g transform="rotate(10 32 32)">
+      <rect x="11" y="13" width="43" height="30" rx="5" fill="#eb9bc0"/>
+      <path d="M11 20h43" stroke="#934057" stroke-width="5"/>
+    </g>
+    <g transform="rotate(-9 32 32)">
+      <rect x="10" y="21" width="43" height="30" rx="5" fill="#da4c74"/>
+      <rect x="15" y="27" width="10" height="8" rx="2" fill="#ffde8e"/>
+      <path d="M16 44h5m5 0h5m5 0h5" stroke="#fff4ed" stroke-width="2.5" stroke-linecap="round"/>
+      <circle cx="44" cy="30" r="4.5" fill="#ffb8a5"/>
+      <circle cx="39" cy="30" r="4.5" fill="#f8cd7a"/>
+    </g>
+  </svg>`,
+  tissue: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#e0f0d7"/>
+    <path d="m10 33 11-7h34l-8 7" fill="#91c491"/>
+    <path d="m47 33 8-7v18l-8 7" fill="#35967d"/>
+    <path d="M10 33h37v18H10Z" fill="#61b494"/>
+    <path d="M20 30h21" stroke="#1a8461" stroke-width="3" stroke-linecap="round"/>
+    <path d="M24 30q-9-10-4-18 5 0 10 3t12 0q-4 4-4 15Z" fill="#fff"/>
+    <path d="M32 30q4-11 13-13l-4 13Z" fill="#eff5ef"/>
+    <path d="M25 46q-8-1-8-9 10 1 8 9m2-2q3-8 11-6-2 6-11 6" fill="#d0e7b8"/>
+  </svg>`,
+  parcel: html`<svg class="msg-art" aria-hidden="true" viewBox="0 0 64 64">
+    <rect width="64" height="64" rx="17" fill="#dfebff"/>
+    <ellipse cx="32" cy="52" rx="20" ry="3" fill="#bdd5fa"/>
+    <path fill="#3e73d6" d="M13 21l19-9 19 9v22l-19 10-19-10Z"/>
+    <path fill="#80adf3" d="M13 21l19-9 19 9-19 10Z"/>
+    <path fill="#568de7" d="M13 21l19 10v22l-19-10Z"/>
+    <path d="M20 18l19 10v9l6-3v-9L26 15Z" fill="#fff1c4"/>
+    <path d="m18 39 7 3" fill="none" stroke="#e9f2ff" stroke-width="3" stroke-linecap="round"/>
+  </svg>`
+}
+
+function msgArt (m) {
+  const text = `${m.title} ${m.catename}`
+  if (/咖啡|瑞幸|拿铁|奶茶/.test(text)) return MSG_ART.coffee
+  if (/水果|脐橙|苹果汁|鲜橙|蜜柚|柑橘/.test(text)) return MSG_ART.fruit
+  if (/地铁|公交|乘车|出行|火车票/.test(text)) return MSG_ART.train
+  if (/耳机|耳麦/.test(text)) return MSG_ART.phones
+  if (/牛奶|酸奶|乳品/.test(text)) return MSG_ART.milk
+  if (/纸巾|抽纸|卷纸/.test(text)) return MSG_ART.tissue
+  if (/银行|信用卡|银行卡|支付|云闪付/.test(text)) return MSG_ART.card
+  if (/券|红包|立减|满减/.test(text)) return MSG_ART.ticket
+  return MSG_ART.parcel
+}
+
+function MsgStar () {
+  return html`<svg class="msg-star" aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m12 2.7 3 6 6.7 1-4.8 4.7 1.1 6.7-6-3.2-6 3.2 1.1-6.7-4.8-4.7 6.7-1Z"/></svg>`
+}
+
+// 只保存当前页面会话中的快照。翻页、筛选、轮询都不会让收藏丢失，也不写浏览器存储或 URL。
+// 最后一个面板卸载（例如登录失效）即释放。匿名条目的下标可能在缓存换代后复用，不能只比下标。
+const savedMessages = new Map()
+const messageReaders = new Set()
+function savedKey (m) {
+  return m.id !== '' && m.id != null
+    ? `id:${m.id}`
+    : JSON.stringify([m.rowKey, m.url, m.shijianchuo, m.datetime, m.shorttime, m.title])
+}
+
+function useSavedMessages () {
+  const [, update] = useState(0)
+  useLayoutEffect(() => {
+    messageReaders.add(update)
+    return () => {
+      messageReaders.delete(update)
+      if (!messageReaders.size) savedMessages.clear()
+    }
+  }, [])
+  return (m) => {
+    const key = savedKey(m)
+    if (!savedMessages.delete(key)) savedMessages.set(key, m)
+    for (const notify of messageReaders) notify(n => n + 1)
+  }
+}
+
 function DetailRow ({ label, children }) {
-  return html`<div style=${{ display: 'flex', gap: '10px', alignItems: 'baseline', marginTop: '8px' }}>
-    <span style=${{ flex: 'none', width: '4.5em', color: 'var(--text-dim)', fontSize: 'var(--fs-xs)' }}>${label}</span>
-    <span style=${{ flex: '1 1 auto', minWidth: '0', overflowWrap: 'anywhere', fontSize: 'var(--fs-sm)' }}>${children}</span>
-  </div>`
+  return html`<div class="msg-attribute"><dt>${label}</dt><dd>${children}</dd></div>`
 }
 
 // 详情里的时间：datetime + shorttime 拼接（与列表同口径），空值不占位。
@@ -1700,9 +1872,27 @@ function msgSourceOf (name) {
   return parts.length > 0 ? parts[0] : ''
 }
 
-function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
-  // 首帧从 hash query 还原筛选（L2-8）：只解析一次，之后 state 是唯一真相。
-  const [boot] = useState(() => parseMessagesHash(window.location.hash))
+// 今天省略日期；其他日子保留日期，避免把昨天的 16:30 误作今天。详情始终给出完整字段。
+function msgBriefTime (m, today) {
+  const text = msgTimeText(m)
+  if (!isValidDayKey(text.slice(0, 10))) return text
+  if (text.startsWith(today + ' ')) return text.slice(11)
+  return text.startsWith(today.slice(0, 5)) ? text.slice(5) : text
+}
+
+function RecentMessages ({ active = true, pollTick = 0, onMessages }) {
+  return html`<${MessagesPanel} recent active=${active} pollTick=${pollTick} onMessages=${onMessages} />`
+}
+
+function MessagesPanel ({ onSync, active = true, pollTick = 0, recent = false, onMessages }) {
+  // 概览永远单独请求前五条，不读写记录页筛选，不接管路由。
+  const [boot] = useState(() => recent
+    ? { ...parseMessagesHash(''), size: 5 }
+    : parseMessagesHash(window.location.hash))
+  const toggleSaved = useSavedMessages()
+  const [savedOnly, setSavedOnly] = useState(false)
+  const [savedQuery, setSavedQuery] = useState('')
+  const savedBtnRef = useRef(null)
   const [page, setPage] = useState(boot.page)
   const [size, setSize] = useState(boot.size)
   // v3.358：跳页输入（受控，'' = 没输入）。只在 Enter/失焦时生效，不随每次按键换页。
@@ -1714,7 +1904,7 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
   const rangeActive = range.from !== '' && range.to !== ''
   const [input, setInput] = useState(boot.q)
   const [query, setQuery] = useState(boot.q)
-  // v3.379：详情改右侧抽屉。detail 存「打开那一刻的条目快照」而不是 rowKey——
+  // detail 存「打开那一刻的条目快照」而不是 rowKey——
   // 抽屉开着时轮询/换页会换掉整页 items，按 rowKey 反查会让正在读的正文当场消失。
   const [detail, setDetail] = useState(null)
   // 关闭后把焦点还给触发的按钮（列表重渲染后旧节点可能已卸载，isConnected 兜底）。
@@ -1767,17 +1957,11 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
       if (next !== queryRef.current) {
         armLand()
         setQuery(next)
+        setPage(1)
       }
     }, 300)
     return () => clearTimeout(t)
   }, [input])
-  // 只有 query 真的变了才回第 1 页；只加/减空白时 query 不变，刷新不应把用户踢回首页。
-  // 首帧例外：page 可能是 URL 恢复来的（#/messages?page=3），不能在挂载时打回第 1 页。
-  const firstQueryRef = useRef(true)
-  useEffect(() => {
-    if (firstQueryRef.current) { firstQueryRef.current = false; return }
-    setPage(1)
-  }, [query])
   // 筛选状态写回地址栏（L2-8）：只 replaceState，绝不 pushState——改一次筛选多一条
   // 历史记录的体验（手机左滑要滑十几下才退出）不能接受。非本页签时不写，切走时
   // 由 App 的 hash 路由接管。
@@ -1786,34 +1970,11 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
   // 避免刷新一次就凭空多一条 replaceState。
   const hashMatches = () => sameMsgFilters(parseMessagesHash(window.location.hash), parseMessagesHash(urlHash))
   useEffect(() => {
-    if (!active) return
+    // 搜索防抖可能在详情打开后才结束。只回写列表的历史项，不把新筛选写在详情哨位上。
+    if (!active || recent || detail) return
     if (hashMatches()) return
     window.history.replaceState(window.history.state, '', urlHash)
-  }, [active, urlHash])
-  // 点「推送记录」当前页签时 App 会把 hash 直接赋成裸 #/messages（switchTab），筛选
-  // 参数会掉；只要地址仍指向本页，就补回参数——同样 replaceState，不新增历史条目。
-  useEffect(() => {
-    if (!active) return undefined
-    const onHash = () => {
-      if (!/^#\/messages(\?|$)/.test(window.location.hash)) return
-      if (hashMatches()) return
-      // 带参数的 hash = 浏览器后退/前进到了另一组筛选：跟地址栏走，别把用户拽回当前筛选
-      // （Sourcery #315-3）。裸 #/messages（App 切页签时写的）才是要补回参数的场景。
-      if (window.location.hash.includes('?')) {
-        const h = parseMessagesHash(window.location.hash)
-        setQuery(h.q)
-        setCate(h.cate)
-        setPage(h.page)
-        setSize(h.size)
-        setDays(h.days)
-        setRange({ from: h.from, to: h.to })
-        return
-      }
-      window.history.replaceState(window.history.state, '', urlHash)
-    }
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
-  }, [active, urlHash])
+  }, [active, urlHash, recent, detail])
   const fetchMessages = useCallback(
     () => {
       const requested = query
@@ -1846,14 +2007,16 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
   usePanelAutoLoad(active, load)
   usePullRefresh(active, load)
   // v3.348：App 的统一轮询节拍（后台/暂停时不涨），本页在前台就跟着重拉。
-  usePollReload(active, pollTick, load)
+  usePollReload(active, pollTick, () => {
+    if (!loading && !detail && !savedOnly) return load()
+  })
   // 结果集缩小后旧页码可能超过新页数（服务端按请求页切片，回空 items）。收到响应后把
   // 页码钳到最后一页并重拉，避免「在后面的页点刷新，整页空白」。
   useEffect(() => {
-    if (data && data.status === 'ok' && Number.isSafeInteger(data.pages) && data.pages >= 1 && page > data.pages) {
+    if (!filtersStale && data && data.status === 'ok' && Number.isSafeInteger(data.pages) && data.pages >= 1 && page > data.pages) {
       setPage(data.pages)
     }
-  }, [data, page])
+  }, [data, page, filtersStale])
   // v3.320：主动操作后（paint 前）把列表顶部落到吸顶页签下沿——旧版换页时页高变化，
   // 浏览器把 scrollY 夹到新的上限，用户停在短页中间/底部。纯 load()、自动刷新、不置旗 ⇒ 不搬用户的位置。
   // 服务端分页：置旗那一帧 data 还是旧页，先落点会在新页更短时被浏览器二次夹取；
@@ -1974,7 +2137,11 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
       setExporting('')
     }
   }, [exporting, cate, query, days, rangeActive, range.from, range.to])
-  const items = data && Array.isArray(data.items) ? data.items : []
+  // 收藏独立于服务端筛选与分页。只在本地搜快照，退出后原筛选和页码原样保留。
+  const needle = savedQuery.trim().toLowerCase()
+  const items = savedOnly
+    ? Array.from(savedMessages.values()).reverse().filter(m => !needle || m.title.toLowerCase().includes(needle) || m.content.toLowerCase().includes(needle))
+    : (data && Array.isArray(data.items) ? data.items : [])
   // 列表 FLIP（v3.360）：翻页/增删时卡片在位置上滑过去，而不是瞬间重排。
   // deps 只跟「这一页数据」走（C7-014）：不传 deps 时 useLayoutEffect 每次渲染都执行，
   // 输入防抖、抽屉开关、慢标志翻转都会对整页卡片各量一次布局，并把入场动画重播一遍。
@@ -1994,9 +2161,12 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
   // 列表里的 <mark> 由 .msg-item mark 上色（app.css）；详情抽屉不在 .msg-item 里，
   // 同一组主题变量改由行内样式带进去——否则深色主题下退化成浏览器默认的黄底黑字。
   const hitMarkStyle = { background: 'var(--warn-soft)', color: 'inherit', borderRadius: '2px', boxShadow: 'inset 0 0 0 1px var(--warn-line)' }
-  const hit = (text, markStyle) => (typeof text === 'string'
-    ? splitHits(text, hitKw, MSG_HIT_MAX).map(([part, on], i) => on ? html`<mark key=${i} style=${markStyle}>${part}</mark>` : part)
-    : text)
+  const hit = (text, markStyle) => {
+    // 详情读打开时的词。即使在飞的请求较晚到达，也不能拿新词标旧正文。
+    const keyword = markStyle && detail ? detail.highlight : needle
+    const parts = savedOnly || markStyle ? splitHits(text, keyword, MSG_HIT_MAX) : splitHits(text, hitKw, MSG_HIT_MAX)
+    return parts.map(([part, on], i) => on ? html`<mark key=${i} style=${markStyle}>${part}</mark>` : part)
+  }
   // 服务端对超长搜索词按字节截断——回显以 queryUsed（实际生效值）为准，
   // 但只在「响应确实属于当前查询、且用户没有继续输入」时回写；
   // 否则旧响应会把刚打的新词覆盖回旧值（搜索像没生效）。
@@ -2009,14 +2179,47 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
       setQuery(data.queryUsed)
     }
   }, [data, input, query])
+  // 点「推送记录」当前页签时 App 会把 hash 直接赋成裸 #/messages（switchTab），筛选
+  // 参数会掉；只要地址仍指向本页，就补回参数——同样 replaceState，不新增历史条目。
+  useEffect(() => {
+    if (!active || recent || detail) return undefined
+    const onHash = () => {
+      if (window.history.state && window.history.state.xbkSheet) return
+      if (!/^#\/messages(\?|$)/.test(window.location.hash)) return
+      if (hashMatches()) return
+      // 带参数的 hash = 浏览器后退/前进到了另一组筛选：跟地址栏走，别把用户拽回当前筛选
+      // （Sourcery #315-3）。裸 #/messages（App 切页签时写的）才是要补回参数的场景。
+      if (window.location.hash.includes('?')) {
+        const h = parseMessagesHash(window.location.hash)
+        setSavedOnly(false)
+        setQuery(h.q)
+        setInput(h.q)
+        setCate(h.cate)
+        setPage(h.page)
+        setSize(h.size)
+        setDays(h.days)
+        setRange({ from: h.from, to: h.to })
+        return
+      }
+      window.history.replaceState(window.history.state, '', urlHash)
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [active, urlHash, recent, detail])
   // 抽屉开关：打开时记住触发的按钮，关闭后把焦点还给它（键盘用户接着往下看）。
   // preventScroll：焦点还给列表里的按钮时不得把页面滚一下（背后列表的位置要原地不动）。
-  const openDetail = (m, btn) => {
-    detailBtnRef.current = btn || null
-    setDetail(m)
+  const showDetail = ({ item, btn }, historyKey) => {
+    detailBtnRef.current = btn
+    setDetail({ ...item, historyKey })
+  }
+  const rememberDetail = useDrawerHistory(active, recent ? 'overview' : 'messages', showDetail)
+  const openDetail = (m, btn, href) => {
+    const snapshot = { item: { ...m, href, highlight: savedOnly ? needle : hitKw }, btn: btn || null }
+    showDetail(snapshot, rememberDetail(snapshot))
   }
   const closeDetail = () => {
-    const btn = detailBtnRef.current
+    const trigger = detailBtnRef.current
+    const btn = trigger && trigger.isConnected ? trigger : savedBtnRef.current
     detailBtnRef.current = null
     setDetail(null)
     if (btn && typeof btn.focus === 'function' && btn.isConnected) btn.focus({ preventScroll: true })
@@ -2033,10 +2236,13 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
   // 同一句话写两次。aria-label 仍带完整分类名（读屏与筛选口径都不受裁剪影响）。
   const detailCate = detail ? cateParts(detail.catename) : []
   const detailCateSub = detailCate.slice(1)
-  // v3.358：列表标题是真 <button>（原 span[role=button][tabindex=0]）。原生 button 自带
-  // Enter/空格 ⇒ 合成 click，再手写 onKeyDown 会双触发（keydown 展开 + click 收起 = 看起来没反应），
-  // 故删掉手写键盘处理。v3.379 起它打开的是右侧抽屉：aria-haspopup 声明弹出的是对话框，
-  // 行内展开的 aria-expanded / caret 一起退场（展开态不再是行内状态）。
+  const starred = detail && savedMessages.has(savedKey(detail))
+  // 走 Drawer 的统一取消路径，保留退场动画、历史和焦点恢复。旧 WebView 没有 requestClose。
+  const returnFromDetail = (e) => {
+    const dialog = e.currentTarget.closest('dialog')
+    if (typeof dialog.requestClose === 'function') dialog.requestClose()
+    else dialog.dispatchEvent(new window.Event('cancel', { cancelable: true }))
+  }
   // 分页器视图（C7-041）：形参 loading 是「延迟后的在飞态」——一次翻页的请求常常十几毫秒就
   // 回来，4 个按钮同时压到 .7 透明度再弹回就是一帧闪。边界（page / 页数）实时算，与延迟门
   // 无关；超过 120ms 的请求仍然禁用，连点跳页照旧被挡。
@@ -2056,104 +2262,150 @@ function MessagesPanel ({ onSync, active = true, pollTick = 0 }) {
         <${Button} disabled=${page >= data.pages || loading} onClick=${() => goPage(page + 1)}>下一页<//>
         <${Button} disabled=${page >= data.pages || loading} onClick=${() => goPage(data.pages)}>末页 »<//>
       </div>`
-  return html`<div class="panel">
-    <${PanelHead} title="推送记录" level=${1} sub="判重缓存 push.json（已抓取并推送的消息）" />
-    <div class="msg-toolbar">
-      <input class="msg-search" type="search" aria-label="搜索标题或内容" placeholder="搜索标题 / 内容…" value=${input}
-        onInput=${(e) => setInput(e.target.value)}
-        onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); refreshNow() } }} />
-      <${CategoryPicker} value=${cate} categories=${categories}
-        total=${cateTotal} pageActive=${active}
-        onChange=${(v) => { armLand(); setCate(v); setPage(1) }} />
-      <${MiniSelect} value=${rangeActive ? '__range' : String(days)} ariaLabel="时间范围"
-        options=${[
-          ...(rangeActive ? [{ value: '__range', label: '自定义区间' }] : []),
-          { value: '0', label: '全部时间' },
-          { value: '1', label: '今天' },
-          { value: '3', label: '近 3 天' },
-          { value: '7', label: '近 7 天' },
-          { value: '30', label: '近 30 天' }
-        ]}
-        onChange=${(v) => {
-          if (v === '__range') return
-          armLand()
-          setRange({ from: '', to: '' })
-          setDays(Number(v))
-          setPage(1)
-        }} />
-      ${/* 推送记录页未激活时不生成日期按钮（L4）：保活挂载的面板会在别的页留下
-           hidden 的 .date-btn 副本；range 由本组件 state 持有，切回照旧。 */ ''}
-      ${active && html`<${DateRange} value=${range} onChange=${(r) => { armLand(); setRange(r); setDays(0); setPage(1) }} />`}
-      <${MiniSelect} value=${String(size)} ariaLabel="每页显示条数"
-        options=${[10, 20, 50, 100].map((n) => ({ value: String(n), label: `每页 ${n} 条` }))}
-        onChange=${(v) => { armLand(); setSize(Number(v)); setPage(1) }} />
-      <${Button} variant="ghost" disabled=${slowLoading} ariaBusy=${loading ? 'true' : 'false'} onClick=${refreshNow}>刷新<//>
-      <${Button} variant="ghost" disabled=${exporting !== ''} onClick=${() => doExport('csv')}>${exporting === 'csv' ? '导出中…' : '导出 CSV'}<//>
-      <${Button} variant="ghost" disabled=${exporting !== ''} onClick=${() => doExport('json')}>${exporting === 'json' ? '导出中…' : '导出 JSON'}<//>
-    </div>
-    ${err && html`<${LoadError} text=${err} busy=${loading} onRetry=${() => { load().catch(() => {}) }} />`}
-    ${/* C7-022：归属提示。换分类/翻页/换时间窗后请求还没回来（或失败退回旧数据）时，
-         屏幕上的条目、条数、页码都属于上一组筛选——必须明说，不能让旧数据冒充新筛选的结果。 */ ''}
-    ${filtersStale && html`<div class="msg-count msg-loading" role="status" aria-live="polite">${
-      loading
-        ? `筛选已改变，正在加载新结果… 下面仍是上一组筛选的 ${data.total} 条`
-        : `这次加载没成功，下面仍是上一组筛选的 ${data.total} 条；点「刷新」再试`
-    }</div>`}
-    ${exportErr && html`<${Hint} tone="error">${exportErr}<//>`}
-    ${exportNote && html`<${Hint}>${exportNote}<//>`}
-    ${loading && !data && html`<${PanelSkeleton} label="正在加载推送记录" />`}
-    ${data && data.status !== 'ok' && html`<div class="empty">记录${data.status === 'missing' ? '尚未生成（跑一轮后这里就有数据）' : `不可读（${data.status}）`}${data.cacheDirHint ? html`<${Hint}>正在读取目录：${data.cacheDirHint}（若运行缓存在别处，请让 XBK_CACHE_DIR 与运行侧 Config.cache.dir 一致）<//>` : ''}</div>`}
-    ${data && data.status === 'ok' && html`<div ref=${listRef}>
-      <div class="msg-count" aria-live="polite">匹配 ${data.total} 条${(query.length > 0 || cate.length > 0) && data.grandTotal !== data.total ? ` / 共 ${data.grandTotal} 条` : ''}${slowLoading ? html`<span class="msg-loading"> · 更新中…</span>` : ''}</div>
-      ${items.length === 0
-        ? html`<div class="empty">没有匹配的记录</div>`
-        : html`<div class="msg-list" role="list" ref=${motionRef}>
-          ${items.map((m) => html`<div class="msg-item" role="listitem" key=${m.rowKey} data-mk=${m.rowKey}
-            onClick=${(e) => {
-              // 手机上拇指落点是整张卡片，不是标题那 22px 一行：卡片空白处也要能开详情。
-              // 原文链接是卡片里唯一的跳转入口，点它必须是跳转（e.target.closest('a') 提前放行）。
-              if (e.target.closest('a')) return
-              openDetail(m, e.currentTarget.querySelector('.msg-title'))
-            }}>
-            <div class="msg-item-head">
-              <button type="button" class="msg-title"
-                aria-haspopup="dialog"
-                title="查看详情"
-                onClick=${(e) => { e.stopPropagation(); openDetail(m, e.currentTarget) }}>
-                ${m.title ? hit(m.title) : '（无标题）'}
-              </button>
-              ${m.price !== null && titleTailPrice(m.title) !== m.price
-                ? html`<span class="msg-price">¥${m.price}</span>`
-                : ''}
-              <span class="msg-chev" aria-hidden="true">›</span>
-            </div>
-            <div class="msg-meta">
-              <span class="msg-cate" aria-label=${m.catename || undefined}>${cateParts(m.catename).map((part, i) => html`<span class="msg-cate-part" key=${i}>${part}</span>`)}</span>
-              <span class="mono">${m.datetime} ${m.shorttime}</span>
-              ${msgLink(m, data.baseUrl)}
-            </div>
-          </div>`)}
+
+  const today = new Date(Date.now() + SHANGHAI_OFFSET_MS).toISOString().slice(0, 10)
+  const renderRow = (m) => {
+    const key = savedKey(m)
+    const [source, ...path] = cateParts(m.catename)
+    const href = savedOnly ? m.href : msgHref(m.url, data.baseUrl)
+    // 原文与详情是同级操作。整行都能打开详情，但链接点击不冒充详情点击。
+    return html`<div class="msg-item" role="listitem" key=${key} data-mk=${m.rowKey}
+      onClick=${(e) => {
+        if (e.target.closest('a')) return
+        openDetail(m, e.currentTarget.querySelector('.msg-title'), href)
+      }}>
+      <button type="button" class="msg-title" aria-haspopup="dialog" title="查看详情"
+        onClick=${(e) => { e.stopPropagation(); openDetail(m, e.currentTarget, href) }}>
+        ${msgArt(m)}
+        <span class="msg-copy">
+          <span class="msg-name">${m.title ? hit(m.title) : '（无标题）'}</span>
+          <span class="msg-meta">
+            <span class="msg-origin" title=${m.catename}>${source || '未分类'}<span class="msg-path">${path.length ? ` · ${path.join(' · ')}` : ''}</span></span>
+            <span class="msg-time" title=${msgTimeText(m)}>${msgBriefTime(m, today)}</span>
+            ${savedMessages.has(key) && html`<span class="msg-saved" role="img" aria-label="已收藏"><${MsgStar} /></span>`}
+          </span>
+        </span>
+        ${m.price !== null && titleTailPrice(m.title) !== m.price
+          ? html`<span class="msg-price">${m.price}<small> 元</small></span>`
+          : !href && html`<span class="msg-chev" aria-hidden="true">›</span>`}
+      </button>
+      ${href && msgLink(href, true)}
+    </div>`
+  }
+  const hasResults = data && data.status === 'ok'
+  const heading = savedOnly ? '本次收藏' : (data && data.days === 1 ? '今天' : '推送列表')
+  return html`<div class=${recent ? 'msg-recent' : 'panel msg-records'}>
+    ${recent
+      ? html`<div class="msg-recent-head">
+          <h2>最近推送</h2>
+          <button type="button" onClick=${onMessages}>全部记录<svg width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.3" fill="none" aria-hidden="true"><path d="m9 5 7 7-7 7"/></svg></button>
+        </div>`
+      : html`<${PanelHead} title="推送记录" level=${1} />
+        <div class="msg-toolbar">
+          <label class="msg-search-box">
+            <svg width="20" height="20" aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none"><circle cx="10.4" cy="10.4" r="7.2"/><path d="m16 16 5 5"/></svg>
+            <input class="msg-search" type="search" autocomplete="off" aria-label=${savedOnly ? '搜索收藏' : '搜索标题或内容'}
+              placeholder=${savedOnly ? '搜索本次收藏' : '搜索标题或内容'} value=${savedOnly ? savedQuery : input}
+              onInput=${(e) => savedOnly ? setSavedQuery(e.target.value) : setInput(e.target.value)}
+              onKeyDown=${(e) => { if (!savedOnly && !e.isComposing && e.key === 'Enter') { e.preventDefault(); refreshNow() } }} />
+          </label>
+          <div class="msg-filters" data-cate=${cate ? 'on' : undefined} data-time=${rangeActive || days ? 'on' : undefined}>
+            ${!savedOnly && html`
+              <${CategoryPicker} value=${cate} categories=${categories}
+                total=${cateTotal} pageActive=${active}
+                onChange=${(v) => { armLand(); setCate(v); setPage(1) }} />
+              <${MiniSelect} value=${rangeActive ? '__range' : String(days)} ariaLabel="时间范围"
+                options=${[
+                  ...(rangeActive ? [{ value: '__range', label: '自定义区间' }] : []),
+                  { value: '0', label: '全部时间' },
+                  { value: '1', label: '今天' },
+                  { value: '3', label: '近 3 天' },
+                  { value: '7', label: '近 7 天' },
+                  { value: '30', label: '近 30 天' }
+                ]}
+                onChange=${(v) => {
+                  if (v === '__range') return
+                  armLand()
+                  setRange({ from: '', to: '' })
+                  setDays(Number(v))
+                  setPage(1)
+                }} />
+            `}
+            <button type="button" class="msg-bookmarks" aria-pressed=${savedOnly ? 'true' : 'false'} ref=${savedBtnRef}
+              onClick=${() => { setSavedOnly(!savedOnly); setSavedQuery('') }}>
+              <${MsgStar} />收藏${savedMessages.size > 0 && html`<span>${savedMessages.size}</span>`}
+            </button>
+            ${savedOnly
+              ? html`<${Button} variant="ghost" onClick=${() => { setSavedOnly(false); setSavedQuery('') }}>返回记录<//>`
+              : html`<details class="msg-tools">
+                  <summary>更多</summary>
+                  <div class="msg-advanced">
+                    ${active && html`<${DateRange} value=${range} onChange=${(r) => { armLand(); setRange(r); setDays(0); setPage(1) }} />`}
+                    <${MiniSelect} value=${String(size)} ariaLabel="每页显示条数"
+                      options=${[10, 20, 50, 100].map((n) => ({ value: String(n), label: `每页 ${n} 条` }))}
+                      onChange=${(v) => { armLand(); setSize(Number(v)); setPage(1) }} />
+                    <${Button} variant="ghost" disabled=${slowLoading} ariaBusy=${loading ? 'true' : 'false'} onClick=${refreshNow}>刷新<//>
+                    <${Button} variant="ghost" disabled=${exporting !== ''} onClick=${() => doExport('csv')}>${exporting === 'csv' ? '导出中…' : '导出 CSV'}<//>
+                    <${Button} variant="ghost" disabled=${exporting !== ''} onClick=${() => doExport('json')}>${exporting === 'json' ? '导出中…' : '导出 JSON'}<//>
+                  </div>
+                </details>`}
+          </div>
+          ${savedOnly && html`<div class="msg-scope">显示各页收藏的内容，仅在本标签页保留。刷新或关闭网页后清空。</div>`}
+          ${!savedOnly && rangeActive && html`<div class="msg-scope">${range.from} 至 ${range.to}</div>`}
         </div>`}
-      ${renderPager(loading && pagerSlow)}
+    ${!savedOnly && html`
+      ${err && html`<${LoadError} text=${err} busy=${loading} onRetry=${() => { load().catch(() => {}) }} />`}
+      ${/* 新筛选刚提交时 load 的 effect 尚未开始，不能把 loading=false 误报为失败。 */ ''}
+      ${filtersStale && (loading || err) && html`<div class="msg-count msg-loading" role="status" aria-live="polite">${
+        loading
+          ? `筛选已改变，正在加载新结果… 下面仍是上一组筛选的 ${data.total} 条`
+          : `这次加载没成功，下面仍是上一组筛选的 ${data.total} 条；点「重试」再试`
+      }</div>`}
+      ${exportErr && html`<${Hint} tone="error">${exportErr}<//>`}
+      ${exportNote && html`<${Hint}>${exportNote}<//>`}
+      ${recent && !data && !err && html`<div class="msg-list msg-wait" role="status" aria-label="正在加载最近推送">
+        ${Array.from({ length: 5 }, (_, i) => html`<div key=${i} aria-hidden="true"><span></span></div>`)}
+      </div>`}
+      ${!recent && (loading && !data && html`<${PanelSkeleton} label="正在加载推送记录" />`)}
+      ${data && !hasResults && html`<div class="empty">记录${data.status === 'missing' ? '尚未生成（跑一轮后这里就有数据）' : `不可读（${data.status}）`}
+        ${!recent && data.cacheDirHint ? html`<${Hint}>正在读取目录：${data.cacheDirHint}（若运行缓存在别处，请让 XBK_CACHE_DIR 与运行侧 Config.cache.dir 一致）<//>` : ''}</div>`}
+    `}
+    ${(savedOnly || hasResults) && html`<div ref=${listRef}>
+      ${!recent && html`<div class="msg-result-head">
+        <h2>${heading}</h2>
+        <span class="msg-count" aria-live="polite">${savedOnly
+          ? `共 ${items.length} 条`
+          : html`匹配 ${data.total} 条${data.grandTotal !== data.total ? ` / 共 ${data.grandTotal} 条` : ''}${slowLoading ? html`<span class="msg-loading"> · 更新中…</span>` : ''}`}</span>
+      </div>`}
+      ${items.length === 0
+        ? html`<div class="empty">${savedOnly && !needle ? '还没有收藏。打开推送详情，点「收藏」即可保留。' : recent ? '暂无推送记录' : '没有匹配的记录'}</div>`
+        : html`<div class="msg-list" role="list" ref=${motionRef}>${items.map(renderRow)}</div>`}
+      ${!recent && !savedOnly && renderPager(loading && pagerSlow)}
     </div>`}
-    ${/* v3.379：条目详情抽屉。列表留在背后不动（滚动位置不跳），但被遮罩压暗、不算并排对照；
-           width=520 与 .drawer 的默认宽度一致，手机上由 CSS 的 min(520px, 100%) 铺满整屏。
-           detail 是打开那一刻的快照，轮询换掉 items 也不影响阅读。 */ ''}
-    ${detail && html`<${Drawer} open=${true} width=${520}
-      title=${detail.title ? hit(detail.title, hitMarkStyle) : '（无标题）'}
-      sub=${msgTimeText(detail)}
-      onClose=${closeDetail}>
-      <${DetailRow} label="来源渠道">${msgSourceOf(detail.catename) || '（未分类）'}<//>
-      <${DetailRow} label="分类">${detailCateSub.length > 0
-        ? html`<span class="msg-cate" aria-label=${detail.catename}>${detailCateSub.map((part, i) => html`<span class="msg-cate-part" key=${i}>${part}</span>`)}</span>`
-        : (detailCate.length === 0 ? '（未分类）' : '（无细分分类）')}<//>
-      <${DetailRow} label="链接">${detail.url ? msgLink(detail, data && data.baseUrl) : '（无原文链接）'}<//>
-      <div style=${{ marginTop: '14px', paddingTop: '12px', borderTop: '1px dashed var(--border)' }}>
-        <div style=${{ color: 'var(--text-dim)', fontSize: 'var(--fs-xs)', marginBottom: '6px' }}>正文</div>
-        <div style=${{ fontSize: 'var(--fs-sm)', lineHeight: '1.7', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>
-          ${detail.content ? hit(detail.content, hitMarkStyle) : '（无正文）'}
+    ${detail && html`<${Drawer} open=${true} width=${520} historyKey=${detail.historyKey} title="推送详情"
+      sub=${msgTimeText(detail)} onClose=${closeDetail}
+      footer=${html`<div class="msg-detail-actions">
+        <div class="msg-scope">收藏仅在本标签页有效，刷新或关闭网页后清空。</div>
+        <button type="button" class="msg-bookmarks" aria-pressed=${starred ? 'true' : 'false'} onClick=${() => toggleSaved(detail)}>
+          <${MsgStar} />${starred ? '已收藏' : '收藏'}
+        </button>
+        <${Button} variant="primary" onClick=${returnFromDetail}>${recent ? '返回概览' : '返回列表'}<//>
+      </div>`}>
+      <div class="msg-detail-title">
+        ${msgArt(detail)}
+        <div>
+          <h3>${detail.title ? hit(detail.title, hitMarkStyle) : '（无标题）'}</h3>
+          ${detail.price !== null && titleTailPrice(detail.title) !== detail.price && html`<span class="msg-price">${detail.price}<small> 元</small></span>`}
         </div>
       </div>
+      <dl class="msg-attrs">
+        <${DetailRow} label="来源渠道">${msgSourceOf(detail.catename) || '（未分类）'}<//>
+        <${DetailRow} label="分类">${detailCateSub.length > 0
+          ? html`<span class="msg-cate" aria-label=${detail.catename}>${detailCateSub.map((part, i) => html`<span class="msg-cate-part" key=${i}>${part}</span>`)}</span>`
+          : (detailCate.length === 0 ? '（未分类）' : '（无细分分类）')}<//>
+        <${DetailRow} label="链接">${detail.href ? msgLink(detail.href) : '（无原文链接）'}<//>
+      </dl>
+      <div class="msg-body" style=${{ whiteSpace: 'pre-wrap' }}>${detail.content ? hit(detail.content, hitMarkStyle) : '（无正文）'}</div>
     </${Drawer}>`}
   </div>`
 }
@@ -2200,6 +2452,12 @@ function watchAtText (ts) {
   return new Date(ts + SHANGHAI_OFFSET_MS).toISOString().slice(5, 16).replace('T', ' ')
 }
 
+function QueryIcon () {
+  return html`<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+    <circle cx="10.5" cy="10.5" r="7.25" /><path d="M16 16l5 5" />
+  </svg>`
+}
+
 function SearchPanel ({ onSync, active = true }) {
   const [boot] = useState(() => parseSearchHash(window.location.hash))
   const [input, setInput] = useState(boot.q)
@@ -2207,7 +2465,7 @@ function SearchPanel ({ onSync, active = true }) {
   // ——普通搜索/刷新页面不把关注词标成已读，否则一进页面「新」角标就被自己吃掉了。
   const [req, setReq] = useState({ q: boot.q, page: boot.page, n: 0, since: null, mark: false })
   const [watch, setWatch] = useState([])
-  const [watchStatus, setWatchStatus] = useState('')
+  const [watchReadErr, setWatchReadErr] = useState('')
   const [watchErr, setWatchErr] = useState('')
   const [cfg, setCfg] = useState({ limit: 20, intervalMin: 10, enabled: false, lastCheckAt: 0 })
   const [cfgReady, setCfgReady] = useState(false)
@@ -2218,6 +2476,8 @@ function SearchPanel ({ onSync, active = true }) {
   const [cfgMsgTone, setCfgMsgTone] = useState('')
   const showCfgMsg = (text, tone = '') => { setCfgMsg(text); setCfgMsgTone(tone) }
   const cfgDirty = useRef(false)
+  const [cfgSaving, setCfgSaving] = useState(false)
+  const cfgSavingRef = useRef(false)
   const [checking, setChecking] = useState(false)
   const [newCounts, setNewCounts] = useState({})
   const markedRef = useRef('')
@@ -2235,8 +2495,21 @@ function SearchPanel ({ onSync, active = true }) {
   const fetchSearch = useCallback(() => {
     if (req.q === '') return Promise.resolve({ status: 'empty', q: '', page: 1, pages: 1, count: 0, items: [] })
     return apiSearchLines({ q: req.q, page: req.page, limit: cfg.limit })
+      .then((d) => ({ ...d, requestNo: req.n }))
   }, [req, cfg.limit])
-  const { data, err, load, loading } = usePanelLoader(fetchSearch, onSync)
+  const { data, err, load, loading, settleTick } = usePanelLoader(fetchSearch, onSync)
+  const resultsRef = useRef(null)
+  const landRef = useRef(false)
+  const movedRef = useRef(false)
+  useLandScrollCancel(landRef, movedRef)
+  // 只在主动翻页后回到结果开头；下拉刷新和用户已经滚走的慢请求不抢位置。
+  useLayoutEffect(() => {
+    if (!landRef.current) return
+    landRef.current = false
+    if (!active || movedRef.current) return
+    const top = listLandTarget(resultsRef.current)
+    if (top !== null) window.scrollTo(0, top)
+  }, [settleTick, active])
   usePanelAutoLoad(active, load)
   usePullRefresh(active, load)
   // 条数改了：回到第 1 页重拉（旧页码是按旧条数算的，不能沿用）。
@@ -2250,15 +2523,19 @@ function SearchPanel ({ onSync, active = true }) {
     }
     if (prevLimit.current === cfg.limit) return
     prevLimit.current = cfg.limit
-    if (req.q !== '') setReq((r) => ({ ...r, page: 1, n: r.n + 1 }))
+    if (req.q !== '') setReq((r) => ({ ...r, page: 1, n: r.n + 1, mark: false }))
   }, [cfgReady, cfg.limit, req.q])
 
   const loadWatch = useCallback(() => {
     const seq = watchEpoch.current
     return apiGetLineWatch().then((d) => {
       if (watchEpoch.current !== seq) return // 期间有增删/已读：这份旧快照作废
-      setWatch(Array.isArray(d.words) ? d.words : [])
-      setWatchStatus(typeof d.status === 'string' ? d.status : 'ok')
+      if (d.status !== 'ok' || !Array.isArray(d.words)) {
+        setWatchReadErr(`关注词读取失败（${d.status || '数据异常'}），暂时不能保存`)
+        return
+      }
+      setWatchReadErr('')
+      setWatch(d.words)
       const nextCfg = {
         limit: Number.isSafeInteger(d.limit) && d.limit > 0 ? d.limit : 20,
         intervalMin: Number.isSafeInteger(d.intervalMin) && d.intervalMin > 0 ? d.intervalMin : 10,
@@ -2271,13 +2548,17 @@ function SearchPanel ({ onSync, active = true }) {
         setCfgDraft({ limit: nextCfg.limit, intervalMin: nextCfg.intervalMin, enabled: nextCfg.enabled })
       }
       setWatchErr('')
-    }).catch((e) => setWatchErr(`关注词读取失败：${loadErrorText(e)}`))
+    }).catch((e) => {
+      if (watchEpoch.current === seq) setWatchReadErr(`关注词读取失败：${loadErrorText(e)}`)
+    })
   }, [])
   useEffect(() => { if (active) loadWatch().catch(() => {}) }, [active, loadWatch])
 
   const submit = (q, page, since = null, mark = false) => {
     const next = typeof q === 'string' ? clampSearchText(q) : input.trim()
     if (next === '') return
+    landRef.current = next === req.q && page !== req.page
+    movedRef.current = false
     setInput(next)
     setReq({
       q: next,
@@ -2314,18 +2595,23 @@ function SearchPanel ({ onSync, active = true }) {
     }).catch((e) => setWatchErr(e.message))
   }
   const editCfg = (patch) => {
+    if (cfgSavingRef.current) return
     cfgDirty.current = true
     showCfgMsg('')
     setCfgDraft((d) => ({ ...d, ...patch }))
   }
-  const saveCfg = () => {
+  const saveCfg = async () => {
+    if (cfgSavingRef.current) return
     const limit = Number(cfgDraft.limit)
     const intervalMin = Number(cfgDraft.intervalMin)
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) { showCfgMsg('条数要 1–100', 'bad'); return }
     if (!Number.isSafeInteger(intervalMin) || intervalMin < 1 || intervalMin > 1440) { showCfgMsg('间隔要 1–1440 分钟', 'bad'); return }
+    cfgSavingRef.current = true
+    setCfgSaving(true)
     showCfgMsg('保存中…')
     watchEpoch.current += 1
-    apiPostLineWatch({ action: 'config', limit, intervalMin, enabled: cfgDraft.enabled === true }).then((d) => {
+    try {
+      const d = await apiPostLineWatch({ action: 'config', limit, intervalMin, enabled: cfgDraft.enabled === true })
       watchEpoch.current += 1
       const next = {
         limit: Number.isSafeInteger(d.limit) ? d.limit : limit,
@@ -2338,7 +2624,12 @@ function SearchPanel ({ onSync, active = true }) {
       setCfgDraft({ limit: next.limit, intervalMin: next.intervalMin, enabled: next.enabled })
       showCfgMsg('已保存', 'ok')
       if (Array.isArray(d.words)) setWatch(d.words)
-    }).catch((e) => showCfgMsg(`保存失败：${e.message}`, 'bad'))
+    } catch (e) {
+      showCfgMsg(`保存失败：${e.message}`, 'bad')
+    } finally {
+      cfgSavingRef.current = false
+      setCfgSaving(false)
+    }
   }
   const checkWatch = async () => {
     if (checking || watch.length === 0) return
@@ -2395,7 +2686,8 @@ function SearchPanel ({ onSync, active = true }) {
   // 普通搜索/刷新页面（mark=false）不写，否则新角标还没来得及看就被清掉。
   useEffect(() => {
     if (!data || data.status !== 'ok' || req.q === '' || req.mark !== true) return
-    if (data.q !== req.q) return // 旧结果还没换掉：不能用 A 的结果把 B 标成已读
+    // 加载器会保留旧结果；即便同词同页，也要等这次点击的响应，才能占用已读去重键。
+    if (data.requestNo !== req.n || data.q !== req.q || data.page !== req.page) return
     const key = `${req.q}\n${req.n}`
     if (markedRef.current === key) return
     if (!watch.some((w) => w.q === req.q)) return
@@ -2440,6 +2732,7 @@ function SearchPanel ({ onSync, active = true }) {
     return () => window.removeEventListener('hashchange', onHash)
   }, [active, req.q, req.page, req.n])
 
+  const watchReady = cfgReady && !watchReadErr
   const watched = watch.some((w) => w.q === req.q)
   // 只认「本次请求」的结果：切关注词时 usePanelLoader 会暂留上一份 data，
   // 不校验 q 就会把 A 的条目挂在 B 下面，甚至用 A 的结果把 B 标成已读。
@@ -2473,35 +2766,39 @@ function SearchPanel ({ onSync, active = true }) {
   }, [live, pages])
   let body
   if (view === 'prompt') {
-    body = html`<div class="empty">输入关键词搜线报酷全站（含没推给你的线报）。试试「十月稻田」。</div>`
+    body = html`<p class="ls-guide">搜线报酷全站，包括未推送的线报。${watch.length ? '也可以点关注词，查看并标记为已读。' : ''}</p>`
+  } else if (view === 'error' || view === 'upstream' || (view === 'skeleton' && err && !loading)) {
+    body = html`<${LoadError} text=${err || (live && live.error) || '线报酷搜索暂不可用，稍后再试'} busy=${loading} onRetry=${() => { load().catch(() => {}) }} />`
   } else if (view === 'skeleton') {
-    // 只有「一份结果都没有」（首次搜索）才出骨架；换词/翻页期间由 .ls-results 的 min-height 占位。
     body = html`<div class="ls-results"><${PanelSkeleton} label="正在搜索线报" /></div>`
-  } else if (view === 'error') {
-    body = html`<${LoadError} text=${err} busy=${loading} onRetry=${() => { load().catch(() => {}) }} />`
-  } else if (view === 'upstream') {
-    body = html`<${Hint} tone="error">${live.error || '线报酷搜索暂不可用，稍后再试'}<//>`
   } else {
-    body = html`<div class="ls-results">
-      ${refreshErr && html`<${Hint} tone="error">${err}${' '}<button type="button" class="ls-follow" onClick=${() => { load().catch(() => {}) }}>重试<//><//>`}
-      ${stale && html`<div class="msg-count msg-loading">正在搜索「${req.q}」… 下面还是「${shown.q}」的结果</div>`}
-      <div class="msg-count" aria-live="polite">本页 ${shown.count} 条 · 第 ${shown.page} / ${pages} 页${shown.pagesEstimated ? ' · 页数为估算' : ''}${shown.cached ? ' · 60s 内缓存' : ''}${!stale && !watched ? html` <button type="button" class="ls-follow" onClick=${addWatch}>关注「${req.q}」</button>` : ''}</div>
+    body = html`<div class="ls-results" aria-busy=${loading}>
+      ${refreshErr && html`<${Hint} tone="error">${err}${' '}<button type="button" class="ls-follow" disabled=${loading} onClick=${() => { load().catch(() => {}) }}>重试<//><//>`}
+      ${stale && html`<div class="ls-pending" role="status">正在搜索「${req.q}」… 下面还是「${shown.q}」的结果</div>`}
+      <div class="ls-summary" aria-live="polite">
+        <h2>搜索结果</h2>
+        <span>本页 ${shown.count} 条 · 第 ${shown.page} / ${pages} 页${shown.pagesEstimated ? ' · 页数为估算' : ''}${shown.cached ? ' · 60s 内缓存' : ''}</span>
+        ${!stale && watchReady && (watched
+          ? html`<span class="ls-followed">已关注</span>`
+          : html`<button type="button" class="ls-follow" onClick=${addWatch}>关注「${req.q}」</button>`)}
+      </div>
       ${items.length === 0
-        ? html`<div class="empty">没有匹配的线报</div>`
-        : html`<div class="msg-list" role="list">
-          ${items.map((it, i) => html`<div class="msg-item" role="listitem" key=${it.id || i}>
-            <div class="msg-item-head">
-              <a class="msg-title ls-title" href=${it.url} target="_blank" rel="noopener noreferrer" title=${`打开线报酷原文：${it.title}`}>${hit(it.title)}</a>
-              ${typeof it.price === 'number' ? html`<span class="msg-price">¥${it.price}</span>` : ''}
-              ${!stale && req.since !== null && isNewerThan(it.ts, req.since) ? html`<span class="ls-new">新</span>` : ''}
-            </div>
-            <div class="msg-meta">
-              ${it.catename ? html`<span class="msg-cate" aria-label=${it.catename}>${cateParts(it.catename).map((part, j) => html`<span class="msg-cate-part" key=${j}>${part}</span>`)}</span>` : ''}
-              <span class="mono">${it.datetime || '—'}</span>
-              ${it.author ? html`<span>${it.author}</span>` : ''}
-              <a class="msg-link" href=${it.url} target="_blank" rel="noopener noreferrer">原文链接 ↗</a>
-            </div>
-            ${it.content ? html`<div class="ls-excerpt">${hit(it.content)}</div>` : ''}
+        ? html`<div class="ls-nohits" role="status"><strong>没有匹配的线报</strong>试试更短的关键词，或换一个商品名。</div>`
+        : html`<div class="ls-list" role="list">
+          ${items.map((it, i) => html`<div class="ls-row" role="listitem" key=${it.id || i}>
+            <a class="ls-title" href=${it.url} target="_blank" rel="noopener noreferrer" title=${`打开线报酷原文：${it.title}`}>
+              <div class="ls-headline">
+                <strong>${!stale && req.since !== null && isNewerThan(it.ts, req.since) ? html`<span class="ls-new">新</span>` : ''}${hit(it.title)}</strong>
+                ${typeof it.price === 'number' ? html`<span class="ls-price">¥${it.price}</span>` : ''}
+              </div>
+              ${it.content ? html`<div class="ls-excerpt">${hit(it.content)}</div>` : ''}
+              <div class="ls-meta">
+                ${it.catename ? html`<span aria-label=${it.catename}>${cateParts(it.catename).join(' · ')}</span>` : ''}
+                <span>${it.datetime || '—'}</span>
+                ${it.author ? html`<span>${it.author}</span>` : ''}
+                <span class="ls-origin">原文 ↗</span>
+              </div>
+            </a>
           </div>`)}
         </div>`}
       <div class="pager">
@@ -2513,50 +2810,56 @@ function SearchPanel ({ onSync, active = true }) {
       </div>
     </div>`
   }
-  return html`<div class="panel">
-    <${PanelHead} title="线报搜索" level=${1} sub="搜线报酷全站 · 关注词有新线报会标出来" />
-    <div class="msg-toolbar">
-      <input class="msg-search" type="search" aria-label="搜索全站线报" placeholder="搜线报，如：十月稻田" value=${input}
-        onInput=${(e) => setInput(e.target.value)}
-        onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); submit(input, 1) } }} />
-      <${Button} disabled=${loading || input.trim() === ''} ariaBusy=${loading ? 'true' : 'false'} onClick=${() => submit(input, 1)}>搜索<//>
+  return html`<div class="panel tide-search">
+    <${PanelHead} title="线报搜索" level=${1} />
+    <div class="ls-find" role="search">
+      <label class="tide-query">
+        <${QueryIcon} />
+        <input class="msg-search" type="search" aria-label="搜索全站线报" placeholder="搜线报酷全站" value=${input} enterkeyhint="search"
+          onInput=${(e) => setInput(e.target.value)}
+          onKeyDown=${(e) => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submit(input, 1) } }} />
+      </label>
+      <${Button} variant="primary" disabled=${loading || input.trim() === ''} ariaBusy=${loading ? 'true' : 'false'} onClick=${() => submit(input, 1)}>搜索<//>
     </div>
-    <details class="ls-config">
-      <summary>监控设置：搜索页每页 ${cfg.limit} 条 · 每 ${cfg.intervalMin} 分钟检查 · ${cfg.enabled ? '已开启' : '已关闭'}</summary>
-      <div class="ls-config-body">
-        <label class="ls-cfg-field">搜索页每页
-          <input type="number" min="1" max="100" inputmode="numeric" value=${cfgDraft.limit}
-            onInput=${(e) => editCfg({ limit: Number(e.target.value) })} /> 条
-        </label>
-        <label class="ls-cfg-field">每
-          <input type="number" min="1" max="1440" inputmode="numeric" value=${cfgDraft.intervalMin}
-            onInput=${(e) => editCfg({ intervalMin: Number(e.target.value) })} /> 分钟检查
-        </label>
-        <label class="ls-cfg-toggle">
-          <input type="checkbox" checked=${cfgDraft.enabled}
-            onChange=${(e) => editCfg({ enabled: e.target.checked })} /> 自动检查并推送新线报
-        </label>
-        <${Button} variant="ghost" onClick=${saveCfg}>保存设置<//>
-        ${cfgMsg && html`<span class=${'ls-cfg-msg' + (cfgMsgTone ? ' is-' + cfgMsgTone : '')}>${cfgMsg}</span>`}
-      </div>
-      <div class="ls-cfg-help">「搜索页每页」只管搜索页翻页，不影响监控。开启监控后，每 ${cfgDraft.intervalMin} 分钟看一次关注词：上次检查之后多出来的线报，每条单独推送；没有新的就不推。监控会从最新往回翻到上次检查的位置（最多 5 页），不会因为超过一页的条数就漏推。推过的会记在文件里，重启不重推。</div>
-      ${cfg.enabled && cfg.lastCheckAt > 0 && html`<div class="ls-cfg-help">上次检查时间：${watchAtText(cfg.lastCheckAt)}（北京时间）</div>`}
-    </details>
-    <div class="ls-watch" ref=${watchBoxRef} tabIndex=${-1} aria-label="关注词">
-      <div class="ls-watch-head">
-        <span class="ls-watch-title">关注词</span>
-        ${watch.length > 0 && html`<${Button} variant="ghost" disabled=${checking} onClick=${checkWatch}>${checking ? '检查中…' : '检查更新'}<//>`}
-        ${watchStatus !== '' && watchStatus !== 'ok' && html`<span class="ls-watch-warn">关注词文件读取失败（${watchStatus}），暂时不能保存</span>`}
-      </div>
-      ${watch.length === 0
-        ? html`<div class="ls-watch-empty">还没有关注词。搜到想要的词后点「关注」，下次进来点「检查更新」看有没有新线报。</div>`
-        : html`<div class="ls-chips">
+    <div class=${view === 'prompt' ? 'ls-intro' : 'ls-layout'}>
+      <div class="ls-watch" role="region" ref=${watchBoxRef} tabIndex=${-1} aria-label="关注词">
+        <div class="ls-watch-head">
+          <h2>关注词${cfgReady && html`<span class="ls-total">${watch.length}</span>`}</h2>
+          ${watch.length > 0 && html`<${Button} variant="ghost" disabled=${checking || !watchReady} onClick=${checkWatch}>${checking ? '检查中…' : '检查更新'}<//>`}
+        </div>
+        ${watchReadErr && html`<${LoadError} text=${watchReadErr} onRetry=${loadWatch} />`}
+        ${!cfgReady && !watchReadErr && html`<div class="ls-watch-empty" role="status">正在读取关注词…</div>`}
+        ${watchReady && watch.length === 0 && html`<div class="ls-watch-empty">还没有关注词。搜索后点「关注」，下次就能在这里检查更新。</div>`}
+        ${watch.length > 0 && html`<div class="ls-chips">
           ${watch.map((w) => html`<span class="ls-chip-wrap" key=${w.q}>
-            <button type="button" class="ls-chip${w.q === req.q ? ' on' : ''}" onClick=${() => searchWatch(w)}>${w.q}${newCounts[w.q] > 0 ? html`<span class="ls-chip-n">${newCounts[w.q]} 条新</span>` : ''}</button>
-            <button type="button" class="ls-chip-x" aria-label=${`取消关注 ${w.q}`} title="取消关注" onClick=${() => setAskRemove(w.q)}>×</button>
+            <button type="button" class="ls-chip${w.q === req.q ? ' on' : ''}" aria-pressed=${w.q === req.q} disabled=${!watchReady} onClick=${() => searchWatch(w)}>${w.q}${newCounts[w.q] > 0 ? html`<span class="ls-chip-n">${newCounts[w.q]} 条新</span>` : ''}</button>
+            <button type="button" class="ls-chip-x" aria-label=${`取消关注 ${w.q}`} title="取消关注" disabled=${!watchReady} onClick=${() => setAskRemove(w.q)}>×</button>
           </span>`)}
         </div>`}
-      ${watchErr && html`<${Hint} tone="error">${watchErr}<//>`}
+        ${watchErr && html`<${Hint} tone="error">${watchErr}<//>`}
+        ${watchReady && html`<details class="ls-config">
+          <summary>监控设置<span>${cfg.enabled ? `每 ${cfg.intervalMin} 分钟检查` : '自动推送已关闭'}</span></summary>
+          <div class="ls-config-body">
+            <label class="ls-cfg-field">搜索页每页
+              <input type="number" min="1" max="100" inputmode="numeric" value=${cfgDraft.limit} disabled=${cfgSaving}
+                onInput=${(e) => editCfg({ limit: Number(e.target.value) })} /> 条
+            </label>
+            <label class="ls-cfg-field">每
+              <input type="number" min="1" max="1440" inputmode="numeric" value=${cfgDraft.intervalMin} disabled=${cfgSaving}
+                onInput=${(e) => editCfg({ intervalMin: Number(e.target.value) })} /> 分钟检查
+            </label>
+            <label class="ls-cfg-toggle">
+              <input type="checkbox" checked=${cfgDraft.enabled} disabled=${cfgSaving}
+                onChange=${(e) => editCfg({ enabled: e.target.checked })} /> 自动检查并推送新线报
+            </label>
+            <${Button} variant="secondary" disabled=${cfgSaving} ariaBusy=${cfgSaving ? 'true' : 'false'} onClick=${saveCfg}>保存设置<//>
+            ${cfgMsg && html`<span role="status" class=${'ls-cfg-msg' + (cfgMsgTone ? ' is-' + cfgMsgTone : '')}>${cfgMsg}</span>`}
+          </div>
+          <div class="ls-cfg-help">每页条数只影响搜索。开启监控后，每次最多回查 5 页，有新线报才逐条推送。已推送的记录会保存，重启后不会重复推送。</div>
+          ${cfg.enabled && cfg.lastCheckAt > 0 && html`<div class="ls-cfg-help">上次检查时间：${watchAtText(cfg.lastCheckAt)}（北京时间）</div>`}
+        </details>`}
+      </div>
+      <div class="ls-content" ref=${resultsRef}>${body}</div>
     </div>
     ${/* C7-036：取消关注先确认再发；确认后把焦点落回关注词区域（× 随行卸载后焦点会掉到 body）。 */ ''}
     <${ConfirmDialog} open=${askRemove !== null && active}
@@ -2577,7 +2880,6 @@ function SearchPanel ({ onSync, active = true }) {
       <div>「${askRemove || ''}」会从关注词里删掉；要加回来得重新搜一次这个词。</div>
       <div class="modal-note">已经推过的线报不受影响，推送记录里仍在。</div>
     <//>
-    ${body}
   </div>`
 }
 
@@ -2601,10 +2903,15 @@ const LOG_ROW_OVERSCAN = 8
 const VIRT_ADAPTER = { observeElementRect, observeElementOffset, scrollToFn: elementScroll }
 
 function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialData = null, focusAt = '', focusDate = '', onSync, active = true }) {
-  const { data, err, load: loadRaw, loading } = usePanelLoader(apiGetLogs, onSync, initialData)
+  const { data: tailData, err: tailErr, load: loadRaw, loading } = usePanelLoader(apiGetLogs, onSync, initialData)
   // v3.403：周档（当周 + 历史周）按页读。默认仍看当周尾部；选了文件/翻页后 text 覆盖 data.text。
   // 只缓存已取过的页（Map），不整份解压、不保留整周文本；首屏只发一次 list + 一次 page。
   const [arch, setArch] = useState(null)
+  // 标题、行数、正文和错误只读同一份快照。后台尾部请求失败不能遮住周档，反之亦然。
+  const paged = !!(arch && arch.file)
+  const data = paged ? (arch.err ? null : arch) : tailData
+  const err = paged ? arch.err : tailErr
+  const [filesErr, setFilesErr] = useState('')
   const [jumpText, setJumpText] = useState('')
   const pageCacheRef = useRef(new Map())
   const inflightRef = useRef(new Map())
@@ -2621,6 +2928,7 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
     if (!d || d.status !== 'ok') return
     setArch((prev) => ({
       files: (prev && prev.files) || [],
+      status: 'ok',
       file: d.file,
       page: d.page,
       pages: d.pages,
@@ -2643,9 +2951,11 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
       let p = inflightRef.current.get(key)
       if (!p) {
         p = apiGetLogPage(file, page, 200).then((r) => {
-          if (r && r.status === 'ok') putPage(key, r)
+          if (inflightRef.current.get(key) === p && r && r.status === 'ok') putPage(key, r)
           return r
-        }).finally(() => { inflightRef.current.delete(key) })
+        }).catch((e) => ({ status: loadErrorText(e) })).finally(() => {
+          if (inflightRef.current.get(key) === p) inflightRef.current.delete(key)
+        })
         inflightRef.current.set(key, p)
       }
       d = await p
@@ -2671,16 +2981,24 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
     inflightRef.current.clear()
     getPage(file, 1, true).catch(() => {})
   }, [getPage])
-  // 列表只在页签第一次 active 时拉一次；失败不影响看当周日志。
+  // 刷新周档目录不重置已经选中的页，也不抹掉读取错误。
+  const filesSeq = useRef(0)
+  const loadFiles = useCallback(() => {
+    const seq = ++filesSeq.current
+    return apiGetLogFiles().then((r) => {
+      if (seq !== filesSeq.current) return
+      if (!r || r.status !== 'ok' || !Array.isArray(r.files)) throw new Error('日志目录不可用')
+      setFilesErr('')
+      setArch((prev) => ({ ...prev, files: r.files }))
+    }).catch((e) => {
+      if (seq === filesSeq.current) setFilesErr(`日志目录读取失败：${loadErrorText(e)}`)
+    })
+  }, [])
   useEffect(() => {
     if (!active) return undefined
-    let alive = true
-    apiGetLogFiles().then((r) => {
-      if (!alive || !r || r.status !== 'ok') return
-      setArch((prev) => ({ file: prev ? prev.file : '', page: prev ? prev.page : 1, pages: prev ? prev.pages : 1, total: prev ? prev.total : 0, text: prev ? prev.text : null, files: r.files || [] }))
-    }).catch(() => {})
-    return () => { alive = false }
-  }, [active])
+    loadFiles()
+    return () => { filesSeq.current++ }
+  }, [active, loadFiles])
   // 页码输入：打字过程中不发请求；停手 600ms 才「预取」目标页（不切视图），点确定时直接命中。
   const onJumpInput = (v) => {
     setJumpText(v)
@@ -2830,8 +3148,6 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
       for (const done of waiters) done()
     }
   }, [loadRaw])
-  // 下拉刷新走排队路径：在飞的手动刷新结束后再补一轮，不丢这次意图。
-  usePullRefresh(active, () => load(true))
   // 日志筛选（v3.307）：run.log 尾部最多 1 MiB，排障时先按级别收窄；纯客户端过滤，
   // 不发新请求。默认「异常」已排除控制台生命周期行（旧口径 123 条异常里 119 条是它）。
   const [mode, setMode] = useState(initialMode)
@@ -2842,7 +3158,7 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
   const preloadedRef = useRef(false)
   const revealedRef = useRef(active)
   const dataAtRef = useRef(0)
-  useEffect(() => { if (data) dataAtRef.current = Date.now() }, [data])
+  useEffect(() => { if (tailData) dataAtRef.current = Date.now() }, [tailData])
   useEffect(() => {
     // C7-012：页签还没点开就不预取（首屏零预取契约，与 usePanelAutoLoad 同口径）。
     // 冷启动时日志尾部可能满 1 MiB：在隐藏页签里拉下来再整串 split/计数，是白付的
@@ -2867,7 +3183,7 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
     } else if (firstReveal) {
       // 第一次点开时直接用预加载结果；只有预加载失败（没 data 也没在飞）或数据已超过
       // 5s 才补一发，避免点击瞬间再发请求把预加载响应顶掉（Sourcery #272）。
-      const stale = !loading && (!data || Date.now() - dataAtRef.current > 5000)
+      const stale = !loading && (!tailData || Date.now() - dataAtRef.current > 5000)
       if (stale) load(true).catch(() => {})
     } else {
       // 切回本页时若上一发还在飞，load(true) 会排队补拉；load() 会直接丢弃这次刷新，
@@ -2884,10 +3200,7 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
     }
     return () => { if (t !== null) clearInterval(t) }
   }, [load, pollMs, active])
-  // v3.403：选了周档/翻页时用分页文本；否则维持「当周尾部 1MiB」的旧口径。
-  const rawText = arch && typeof arch.text === 'string'
-    ? arch.text
-    : (data && data.status === 'ok' && typeof data.text === 'string' ? data.text : '')
+  const rawText = data && data.status === 'ok' && typeof data.text === 'string' ? data.text : ''
   // 1 MiB 文本的 split/lowercase 只在输入变化时做一次（审查 #248 可选：此前每次渲染
   // 3 次全量 split + 2 次 lowercase，手机输入关键字会掉帧）。
   const lines = useMemo(() => filterLogLines(rawText, 'all', ''), [rawText])
@@ -3008,17 +3321,18 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
     }
   }
   const refreshNow = () => {
-    apiGetLogFiles().then((r) => { if (r && r.status === 'ok') setArch((prev) => ({ ...(prev || { file: '', page: 1, pages: 1, total: 0, text: null }), files: r.files || [] })) }).catch(() => {})
-    if (arch && arch.file) {
+    const files = loadFiles()
+    if (paged) {
       // 日志在增长/被截尾：整份缓存都可能过期，清掉再取当前页。
       pageCacheRef.current.clear()
       inflightRef.current.clear()
-      getPage(arch.file, arch.page, true).catch(() => {})
-      return
+      return Promise.allSettled([files, getPage(arch.file, arch.page, true)])
     }
     stickRef.current = true
     load(true).catch(() => {})
   }
+  // 周档下拉与按钮一样等目录和当前页；实时下拉仍排队补拉，不强制贴底。
+  usePullRefresh(active, () => paged ? refreshNow() : load(true))
   // v3.533：「跳到最新」——从周档/翻页回到**实时尾部窗口**（服务端默认只回尾部 ≤2000 行 /
   // ≤256 KiB）。更早的行没丢，翻页仍走 ?file=&page=&size=；这一下只是把视图切回尾页、贴底，
   // 并补一发（尾部可能已经旧了）。清空 arch 后 rawText 回落到 data.text（默认窗口），
@@ -3048,17 +3362,23 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
       ? `在「${modeLabel}」筛选下 · 显示 ${ranged.length} / ${lines.length} 行`
       : ((kw !== '' || logRangeActive)
           ? `显示 ${ranged.length} / ${lines.length} 行`
-          : ((arch && arch.file) ? `本页 ${lines.length} 行` : `窗口 ${lines.length} 行（更早的行仍在磁盘上：按页码或周档翻看）`)),
+          : (paged ? `本页 ${lines.length} 行` : `窗口 ${lines.length} 行`)),
     (mode === 'issue' || mode === 'error') ? '已排除控制台停止记录' : '',
     heavy ? `行数过多（>${LOG_HIGHLIGHT_MAX}），已关闭高亮` : '',
     logRangeActive ? `日期 ${logRange.from} ~ ${logRange.to}` : '',
     mode === 'all' ? '分类可重叠' : ''
   ].filter(Boolean).join(' · ')
+  const fileList = (arch && arch.files) || []
+  const currentFile = paged && fileList.find((f) => f.file === arch.file)
+  // 只以服务端提供的完整周键判定冲突。单页没命中，不能推断整周没有记录。
+  const weekKey = currentFile && currentFile.key
+  const dateConflict = logRangeActive && /^\d{8}-\d{8}$/.test(weekKey) &&
+    (logRange.to.replaceAll('-', '') < weekKey.slice(0, 8) || logRange.from.replaceAll('-', '') > weekKey.slice(9))
   const emptyText = lines.length === 0
-    ? '（空）'
+    ? (paged ? '本页没有日志' : '当前窗口没有日志')
     : mode !== 'all'
       ? `在「${modeLabel}」筛选下没有匹配的日志行${kw !== '' ? `（关键词「${q.trim()}」）` : ''}`
-      : '（没有匹配的日志行）'
+      : (paged ? '本页没有匹配的日志行' : '当前窗口没有匹配的日志行')
   // 空态里的出口：把筛选交回「全部」，关键词保留（用户本来要搜的就是这个词）。
   const searchAllLogs = () => {
     stickRef.current = true
@@ -3087,33 +3407,50 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
   // （panel 583），数据到达后筛选栏凭空插进来（+134）再加计数行（+19），日志框连下半页
   // 一起被推走 153px。现在 chips 用同一组标签、计数先显示 —，计数行显示「读取中…」。
   const logReady = !!(data && data.status === 'ok')
-  // 周档页可能先于尾部请求成功（或尾部请求失败）：有分页文本就算可读，不能只认 logReady。
-  const archReady = !!(arch && typeof arch.text === 'string')
-  const viewReady = logReady || archReady
+  const viewReady = logReady
   const countText = viewReady ? countLine : ((data || err) ? '—' : '读取中…')
   // v3.403：周档下拉的显示名——当周标明「实时」，历史周显示起止日期（周一到周日）。
   const archLabel = (f) => {
     const diag = f.file.indexOf('diag') >= 0 || f.file.indexOf('diagnostics') >= 0
     const kind = diag ? '诊断日志' : '运行日志'
-    if (f.current) return '本周' + kind + '（实时）'
+    if (f.current) return '本周' + kind + '（分页）'
     const k = String(f.key || '')
     if (!/^\d{8}-\d{8}$/.test(k)) return kind
     const fmt = (x) => x.slice(4, 6) + '.' + x.slice(6, 8)
     return kind + ' ' + fmt(k.slice(0, 8)) + '–' + fmt(k.slice(9))
   }
-  // v3.533：窗口上限一律用服务端下发的元数据（maxLines / truncated），前端不写死尺寸。
+  const fileOptions = fileList.map((f) => ({ value: f.file, label: archLabel(f) }))
+  // 目录刷新后文件可能已移走。不能把选中值渲染成默认项「实时尾部」。
+  if (paged && !currentFile) fileOptions.push({ value: arch.file, label: '已选日志（不在目录中）' })
   const tailLabel = (data && data.maxLines)
-    ? `run.log 尾部窗口（最新 ${data.maxLines} 行${data.truncated ? '，已截断' : ''}）`
+    ? `run.log 尾部窗口 · 最多 ${data.maxLines} 行${data.truncated ? '，已截断' : ''}`
     : 'run.log 尾部窗口'
-  return html`<div class="panel">
-    <${PanelHead} title="运行日志" level=${1} sub=${tailLabel + (pollMs ? ' · 任务运行中，实时跟随' : '')}
+  const changeRange = (r) => { stickRef.current = true; setFocusDismissed(true); setLogRange(r) }
+  const changeKeyword = (value) => { stickRef.current = true; setFocusDismissed(true); setQ(value) }
+  return html`<div class="panel tide-logs">
+    <${PanelHead} title="运行日志" level=${1}
+      sub=${paged ? '按页查看 · 仅筛选当前页' : tailLabel + (pollMs ? ' · 任务运行中，实时跟随' : '')}
       right=${html`<${Button} variant="ghost" onClick=${jumpToLatest}>跳到最新<//><${Button} variant="ghost" onClick=${refreshNow}>刷新<//>`} />
-    ${err && html`<${Hint} tone="error">${err}<//>`}
-    ${active && html`<div class="log-tools log-arch">
-      <${MiniSelect} value=${arch && arch.file ? arch.file : ''} ariaLabel="选择日志文件"
-        options=${[{ value: '', label: '当周（实时尾部）' }].concat((((arch && arch.files) || [])).filter((f) => !f.current).map((f) => ({ value: f.file, label: archLabel(f) })))}
-        onChange=${(v) => { if (!v) { setArch((prev) => ({ files: (prev && prev.files) || [], file: '', page: 1, pages: 1, total: 0, text: null })); setJumpText(''); return } openFile(v) }} />
-    </div>`}
+    ${err && data && html`<${Hint} tone="error">${err}<//>`}
+    ${filesErr && html`<${LoadError} text=${filesErr} onRetry=${loadFiles} />`}
+    <div class="log-tools">
+      <label class="tide-query">
+        <${QueryIcon} />
+        <input class="msg-search log-search" type="search" placeholder=${paged ? '搜索本页日志' : '搜索当前窗口'} aria-label="搜索日志"
+          value=${q} onInput=${(e) => changeKeyword(e.target.value)} />
+      </label>
+      ${active && html`<div class="log-arch">
+        <${MiniSelect} value=${paged ? arch.file : ''} ariaLabel="选择日志文件"
+          options=${[{ value: '', label: '当周（实时尾部）' }, ...fileOptions]}
+          onChange=${(v) => { if (v) openFile(v); else jumpToLatest() }} />
+        <${DateRange} value=${logRange} onChange=${changeRange} />
+      </div>`}
+      <div class="log-chips" role="group" aria-label="日志筛选">
+        ${LOG_MODES.map(([key, label, n]) => html`
+          <button type="button" key=${key} class=${'log-chip' + (mode === key ? ' on' : '')}
+            aria-pressed=${mode === key ? 'true' : 'false'} onClick=${() => pickMode(key)}>${label} <span class="log-chip-n">${logReady ? n : '—'}</span></button>`)}
+      </div>
+    </div>
     ${/* v3.320：首帧就按最终高度占位（.log-empty 与 .logpre-main 同高）。旧版首帧只有
          90px，数据到达后 .logpre 一次性出现（776px），文档高度突跳一次。 */ ''}
     ${viewReady && focusMode === 'day' && html`<div class="log-focus" role="status">
@@ -3125,25 +3462,14 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
       <button type="button" class="log-chip" onClick=${() => { focusDoneRef.current = ''; setQ(focusDate) }}>看当天全部</button>
     </div>`}
     ${viewReady && focusMiss && html`<div class="log-focus log-focus-miss" role="status">
-      <span class="log-focus-text">这一轮不在当前日志尾部（可能已轮转），下面只显示当天其他轮次</span>
+      <span class="log-focus-text">${paged ? '本页找不到这一轮，可换页查看。' : '当前窗口找不到这一轮，可按页或切换周档查看。'}</span>
     </div>`}
     ${viewReady && focusHeavy && html`<div class="log-focus log-focus-miss" role="status">
       <span class="log-focus-text">当天日志超过 ${LOG_HIGHLIGHT_MAX} 行，整行高亮已关闭</span>
       <button type="button" class="log-chip" onClick=${() => { stickRef.current = true; setQ(focusAt) }}>只看这一轮</button>
     </div>`}
-    <div class="log-tools">
-      <div class="log-chips" role="group" aria-label="日志筛选">
-        ${LOG_MODES.map(([key, label, n]) => html`
-          <button type="button" key=${key} class=${'log-chip' + (mode === key ? ' on' : '')}
-            aria-pressed=${mode === key ? 'true' : 'false'} onClick=${() => pickMode(key)}>${label} <span class="log-chip-n">${logReady ? n : '—'}</span></button>`)}
-      </div>
-      ${active && html`<${DateRange} value=${logRange} onChange=${(r) => { stickRef.current = true; setFocusDismissed(true); setLogRange(r) }} />`}
-      <input class="msg-search log-search" type="search" placeholder="搜索日志…" aria-label="搜索日志"
-        value=${q} onInput=${(e) => { stickRef.current = true; setFocusDismissed(true); setQ(e.target.value) }} />
-    </div>
     <div class="log-count">${countText}</div>
-    ${arch && arch.err && html`<div class="log-empty" role="alert">周档读取失败（${arch.err}），点「刷新」重试；本周实时日志仍可看。</div>`}
-    ${arch && arch.file && html`<div class="log-count log-pager" role="group" aria-label="日志翻页">
+    ${paged && viewReady && html`<div class="log-pager" role="group" aria-label="日志翻页">
       <span>第 ${arch.page} / ${arch.pages} 页 · 共 ${arch.total} 行</span>
       <button type="button" class="log-chip" disabled=${arch.page <= 1} onClick=${() => goPage(arch.page - 1)}>上一页</button>
       <button type="button" class="log-chip" disabled=${arch.page >= arch.pages} onClick=${() => goPage(arch.page + 1)}>下一页</button>
@@ -3156,12 +3482,28 @@ function LogsPanel ({ pollMs, initialQuery = '', initialMode = 'all', initialDat
     ${!data && !err && html`<div class="log-empty" role="status">日志读取中…</div>`}
     ${/* v3.320：首次加载就失败时也给同高占位。旧版错误路径只有顶部 Hint，520px 日志框
          整个消失，跳转/切页后页面高度反向塌一次。 */ ''}
-    ${err && !data && html`<div class="log-empty" role="status">日志读取失败</div>`}
-    ${data && data.status !== 'ok' && html`<div class="log-empty">日志${data.status === 'missing' ? '尚未生成' : `不可读（${data.status}）`}</div>`}
+    ${err && !data && html`<div class="log-empty" role="status">
+      <strong>${paged ? '分页' : ''}日志读取失败</strong>
+      <span>${err}</span>
+      <${Button} onClick=${refreshNow}>重试<//>
+    </div>`}
+    ${data && data.status !== 'ok' && html`<div class="log-empty" role="status">
+      <strong>日志${data.status === 'missing' ? '尚未生成' : `不可读（${data.status}）`}</strong>
+      <span>可切换日志文件，或稍后刷新。</span>
+      <${Button} onClick=${refreshNow}>重试<//>
+    </div>`}
     ${viewReady && (ranged.length === 0
       ? html`<div class="log-empty" role="status">
-        <div class="log-empty-text">${emptyText}</div>
-        ${mode !== 'all' && html`<button type="button" class="log-chip" onClick=${searchAllLogs}>在全部日志中搜索</button>`}
+        <div class="log-empty-text">${dateConflict ? '周档与筛选日期不重叠' : emptyText}</div>
+        ${logRangeActive && html`<span>${dateConflict
+          ? `当前周档 ${archLabel(currentFile)}，请选择对应周档，或清空日期查看本页。`
+          : (paged ? '日期只筛选本页，其他页可能有记录。' : '日期只筛选当前窗口，更早的记录请按页或周档查看。')}</span>`}
+        <div class="log-reset">
+          ${logRangeActive && html`<button type="button" class="log-chip" onClick=${() => changeRange(EMPTY_RANGE)}>清空日期</button>`}
+          ${kw !== '' && html`<button type="button" class="log-chip" onClick=${() => changeKeyword('')}>清空关键词</button>`}
+          ${mode !== 'all' && html`<button type="button" class="log-chip" onClick=${searchAllLogs}>在全部日志中搜索</button>`}
+          ${!logRangeActive && kw === '' && mode === 'all' && html`<${Button} onClick=${refreshNow}>重新读取<//>`}
+        </div>
       </div>`
       : html`<div class="log-wrap">
         <pre id="log-pre" class="logpre logpre-main" ref=${preRef} onScroll=${onLogScroll}>${heavy ? shownText : lineNodes}</pre>
@@ -3318,9 +3660,9 @@ function ConsoleSettingsBlock ({ settings, settingsErr, loadSettings, onSaved, a
       setDateSaving(false)
     }
   }
-  return html`<div class="cfg-block">
+  return html`<div class="cfg-block management-settings">
     <div class="cfg-block-head">
-      <span class="cfg-block-title">通知自检</span>
+      <h3 class="cfg-block-title">通知自检</h3>
       <span class="cfg-block-sub">重复提交拦截窗 · ${winSourceLabel}</span>
     </div>
     ${/* 系统页未激活时不生成这一排工具条（L4 同 TriggerBar）：保活挂载的面板
@@ -3339,18 +3681,19 @@ function ConsoleSettingsBlock ({ settings, settingsErr, loadSettings, onSaved, a
         onPointerDown=${holdWin.start(1)} onPointerUp=${holdWin.stop} onPointerLeave=${holdWin.stop}
         onPointerCancel=${holdWin.stop} onLostPointerCapture=${holdWin.stop}
         onContextMenu=${holdWin.contextMenu} onClick=${holdWin.click(1)}>+</button>
-      <${Button} variant="secondary" disabled=${winCurrent === null || winSaving} onClick=${saveWin}>保存<//>
+      <${Button} variant=${winDirty ? 'primary' : 'secondary'} disabled=${winCurrent === null || winSaving} onClick=${saveWin}>${winSaving ? '保存中…' : '保存'}<//>
       ${winSaved && html`<span class="cfg-block-sub" role="status" aria-live="polite">已保存 · 立即生效</span>`}
     </div>`}
     <div class="cfg-text">${settingsPending
       ? '正在读取当前生效值…'
       : winCurrent === null
         ? `当前生效值读取失败，暂不可修改（点右上「刷新」重试）：${settingsErr || '未知错误'}`
-        : `当前生效 ${winCurrent} 秒 · 0 = 关闭拦截（连点会重复真实发送）· 点 ± 调整、长按连续加减（输入框锁定，不支持直接键入）· 保存后下一次触发立即生效`}</div>
+        : `当前生效 ${winCurrent} 秒。点按或长按 ± 调整，不能直接输入。保存后从下一次触发生效。`}</div>
+    ${winCurrent !== null && html`<div class="cfg-block-sub management-risk">设为 0 会关闭拦截，连续点击会重复真实发送。</div>`}
     ${winErr && html`<${Hint} tone="error">${winErr}<//>`}
     <div class="cfg-block-head set-head">
-      <span class="cfg-block-title">顶栏时间</span>
-      <span class="cfg-block-sub">「数据截至 / 自动刷新」后面那个时间</span>
+      <h3 class="cfg-block-title">顶栏时间</h3>
+      <span class="cfg-block-sub">更改后自动保存</span>
     </div>
     <label class="set-toggle">
       <input type="checkbox" checked=${showDate === true} disabled=${showDate === null || dateSaving}
@@ -3408,7 +3751,7 @@ function newBackupImportKey () {
   return `xbk-import-${Date.now().toString(36)}-${backupImportSeq}`
 }
 
-// 数据备份 / 恢复整块流程收在右侧抽屉里：系统页只留一个入口按钮 + 一行摘要（上次导出/导入）。
+// 数据备份 / 恢复整块流程收在抽屉里：系统页只留一个入口按钮 + 一行摘要（上次导出/导入）。
 // 导出类别、密码、导入选文件与解密都在抽屉内完成；导入的最终确认仍是短弹窗（ConfirmDialog）。
 // 安全边界不变：导出必须在 HTTPS 下、在浏览器内加密（window.isSecureContext 检查排在调用导出接口之前），
 // 密码只留在页面内存；导入沿用同一次「选文件 → 确认」的幂等键，重复提交由服务端按 key 返回原结果。
@@ -3437,7 +3780,8 @@ async function runBusyAction ({ setBusy, setErr, tag, label, run, onStart }) {
   }
 }
 
-function BackupBlock ({ onImported }) {
+function BackupBlock ({ onImported, active = true }) {
+  const feedbackRef = useRef(null)
   const [selected, setSelected] = useState(() => {
     const out = {}
     for (const item of BACKUP_CATEGORY_OPTIONS) out[item.key] = true
@@ -3447,13 +3791,15 @@ function BackupBlock ({ onImported }) {
   const [err, setErr] = useState('')
   const [note, setNote] = useState('')
   const [pending, setPending] = useState(null)
-  const [open, setOpen] = useState(false)
+  const [drawerOpen, setOpen] = useState(false)
+  const open = active && drawerOpen
   const [last, setLast] = useState(null)
   const [locked, setLocked] = useState(null)
   const [exportPassword, setExportPassword] = useState('')
   const [exportPassword2, setExportPassword2] = useState('')
   const [unlockPassword, setUnlockPassword] = useState('')
   const fileRef = useRef(null)
+  const fileSeqRef = useRef(0)
   const unlockRef = useRef(null)
   const allSelected = BACKUP_CATEGORY_OPTIONS.every((item) => selected[item.key])
   const hasSelected = BACKUP_CATEGORY_OPTIONS.some((item) => selected[item.key])
@@ -3472,6 +3818,9 @@ function BackupBlock ({ onImported }) {
   useEffect(() => {
     if (open && locked && unlockRef.current) unlockRef.current.focus({ preventScroll: true })
   }, [open, locked])
+  useEffect(() => {
+    if (open && !pending && !locked && (err || note)) feedbackRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [open, pending, locked, err, note])
   const doExport = async () => {
     if (busy !== '') return
     const categories = BACKUP_CATEGORY_OPTIONS.filter((item) => selected[item.key]).map((item) => item.key)
@@ -3520,38 +3869,51 @@ function BackupBlock ({ onImported }) {
   const openDrawer = () => {
     setErr(''); setOpen(true)
   }
-  // 抽屉关闭统一走这里：导入/导出/解密进行中（busy）一律不关；关掉时清掉只属于本次的密码与提示。
-  const closeDrawer = () => {
-    if (busy !== '') return
-    setOpen(false)
+  // Drawer 在退场动画结束才回调 onClose，动画期间读完的文件也不能弹出确认框。
+  const isCurrentFile = (seq) => seq === fileSeqRef.current && fileRef.current && !fileRef.current.closest('.drawer-closing')
+  const resetFile = () => {
+    fileSeqRef.current++
     setPending(null)
     setLocked(null)
     setUnlockPassword('')
-    setExportPassword('')
-    setExportPassword2('')
     setErr('')
     setNote('')
   }
+  const resetDrawer = () => {
+    resetFile()
+    setOpen(false)
+    setExportPassword('')
+    setExportPassword2('')
+  }
+  const closeDrawer = () => {
+    if (busy === '') resetDrawer()
+  }
+  // 系统页切走后仍保活。关闭界面并作废本次选择，不解除已开始的操作的 busy 锁。
+  useLayoutEffect(() => {
+    if (!active && drawerOpen) resetDrawer()
+  }, [active, drawerOpen])
   const chooseFile = () => {
-    if (busy === '') fileRef.current && fileRef.current.click()
+    if (busy !== '' || !fileRef.current) return
+    fileSeqRef.current++ // 新选择器打开到 change 之间，旧读取也可能完成。
+    fileRef.current.click()
   }
   const onFile = async (e) => {
     const file = e.target.files && e.target.files[0]
     e.target.value = '' // 允许重复选同一个文件
-    if (!file) return
-    setErr(''); setNote('')
+    if (!file || busy !== '' || e.target !== fileRef.current) return
+    resetFile()
+    const seq = fileSeqRef.current
     // 上限跟常量走（C7-047）：文案写死数字时，改 BACKUP_FILE_MAX_BYTES 会让提示说谎。
     if (file.size > BACKUP_FILE_MAX_BYTES) { setErr(`备份文件太大（上限 ${fmtBytes(BACKUP_FILE_MAX_BYTES)}）`); return }
     try {
       const text = await file.text()
+      if (!isCurrentFile(seq)) return
       const data = JSON.parse(text)
       if (isEncryptedBackup(data)) {
         if (!window.isSecureContext || !window.crypto || !window.crypto.subtle) {
           throw new Error('加密备份需要在 HTTPS 页面打开')
         }
-        setPending(null)
         setLocked({ data, name: file.name })
-        setUnlockPassword('')
         return
       }
       if (!data || data.kind !== 'xbk-console-backup' || data.schema !== 1 || !data.data || typeof data.data !== 'object') {
@@ -3559,25 +3921,27 @@ function BackupBlock ({ onImported }) {
       }
       const parts = backupFileSummary(data.data)
       if (parts.length === 0) throw new Error('备份文件里没有可恢复的数据')
-      setLocked(null)
-      setPending({ bundle: data, summary: parts, key: newBackupImportKey(), encrypted: false })
+      setPending({ bundle: data, name: file.name, summary: parts, key: newBackupImportKey(), encrypted: false })
     } catch (e) {
+      if (!isCurrentFile(seq)) return
       setErr(`读取备份失败：${e && e.message ? e.message : e}`)
     }
   }
   const doUnlock = async () => {
     if (!locked || busy !== '') return
     if (unlockPassword === '') { setErr('请输入备份密码'); return }
+    const seq = fileSeqRef.current
     await runBusyAction({
       setBusy,
-      setErr,
+      setErr: (message) => { if (isCurrentFile(seq)) setErr(message) },
       tag: 'unlock',
       label: '解密失败',
       run: async () => {
         const bundle = await decryptBackup(locked.data, unlockPassword)
+        if (!isCurrentFile(seq)) return
         const parts = backupFileSummary(bundle.data)
         if (parts.length === 0) throw new Error('备份文件里没有可恢复的数据')
-        setPending({ bundle, summary: parts, key: newBackupImportKey(), encrypted: true })
+        setPending({ bundle, name: locked.name, summary: parts, key: newBackupImportKey(), encrypted: true })
         setLocked(null)
         setUnlockPassword('')
       }
@@ -3623,60 +3987,67 @@ function BackupBlock ({ onImported }) {
       <span class="cfg-block-sub">${backupEntrySummary(last)}</span>
     </div>
     <${Drawer} open=${open} title="数据备份与恢复" sub="加密导出 · 导入前自动备份当前数据" width=${520} busy=${busy !== '' || !!pending} onClose=${closeDrawer}>
-      <div class="cfg-block-head">
-        <span class="cfg-block-title">导出</span>
-        <span class="cfg-block-sub">勾选类别，在本机加密后下载</span>
-      </div>
-      <div class="backup-pick-head">
-        <label class="backup-check"><input type="checkbox" checked=${allSelected} onChange=${toggleAll} /> 全选</label>
-        <span class="cfg-block-sub">只导出勾选的类别</span>
-      </div>
-      <div class="backup-list">
-        ${BACKUP_CATEGORY_OPTIONS.map((item) => html`<label class="backup-item" key=${item.key}>
-          <input type="checkbox" checked=${selected[item.key] === true} onChange=${() => toggleOne(item.key)} />
-          <span class="backup-item-main">${item.label}</span>
-          <span class="cfg-block-sub">${item.desc}</span>
-        </label>`)}
-      </div>
-      <div class="backup-pass-box">
-        <label class="backup-pass-row">设置备份密码
-          <input class="fr-input" type="password" value=${exportPassword} autocomplete="new-password" onInput=${(e) => setExportPassword(e.target.value)} />
-        </label>
-        <label class="backup-pass-row">再输一次
-          <input class="fr-input" type="password" value=${exportPassword2} autocomplete="new-password" onInput=${(e) => setExportPassword2(e.target.value)} />
-        </label>
-        <div class="cfg-block-sub">至少 12 位；建议用一句长口令或密码管理器生成的随机密码。密码忘了，这份备份就打不开；密码只在浏览器里使用，不会发给服务器。</div>
-        ${exportPassword !== '' && passwordProblem !== '' && html`<${Hint} tone="error">${passwordProblem}<//>`}
-      </div>
-      <div class="backup-actions">
-        <${Button} variant="primary" disabled=${busy !== '' || !hasSelected} onClick=${doExport}>${busy === 'export' ? '加密中…' : '加密并下载'}<//>
-      </div>
-      ${canEncrypt ? null : html`<${Hint} tone="warn">当前页面不是 HTTPS，浏览器无法加密备份；请用 https:// 打开控制台。<//>`}
-      <div class="modal-note">自动运行只备份间隔，不记录开关状态；导入时不会把自动运行打开。浏览器加密导出最多 32MB；更大的备份请减少勾选类别。</div>
-      ${!pending && err && html`<${Hint} tone="error">${err}<//>`}
-      ${note && html`<${Hint}>${note}<//>`}
-      <div class="cfg-block-head set-head">
-        <span class="cfg-block-title">导入</span>
-        <span class="cfg-block-sub">选择 .xbk 加密备份或旧的明文 .json；导入前自动备份当前数据</span>
-      </div>
-      <div class="backup-actions backup-actions-main">
-        <${Button} variant="secondary" disabled=${busy !== ''} onClick=${chooseFile}>选择备份文件<//>
-        <input class="backup-file" ref=${fileRef} type="file" accept=".xbk,.json,application/json" onChange=${onFile} />
-      </div>
-      ${locked && html`<div class="backup-pass-box">
-        <div>这是加密备份：${locked.name}</div>
-        <label class="backup-pass-row">备份密码
-          <input class="fr-input" ref=${unlockRef} type="password" value=${unlockPassword} autocomplete="current-password" onInput=${(e) => setUnlockPassword(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && unlockPassword !== '' && busy === '') doUnlock().catch(() => {}) }} />
-        </label>
-        ${err && html`<${Hint} tone="error">${err}<//>`}
-        <div class="backup-actions">
-          <${Button} variant="primary" disabled=${busy !== '' || unlockPassword === ''} onClick=${doUnlock}>${busy === 'unlock' ? '解密中…' : '解密'}<//>
-          <${Button} variant="ghost" disabled=${busy !== ''} onClick=${closeUnlock}>取消<//>
+      <section class="manage-import">
+        <div class="cfg-block-head">
+          <h3 class="cfg-block-title">导入恢复</h3>
+          <span class="cfg-block-sub">加密 .xbk 或旧版明文 .json</span>
         </div>
-        <div class="modal-note">密码只在这个浏览器里使用，不会发给服务器。解密后再确认导入。</div>
-      </div>`}
-      <div class="modal-note">导入会覆盖当前对应的数据；导入前会先把当前数据另存一份。自动运行开关不会被打开，仍保持导入前的状态。导入期间请先停掉外部定时任务，避免它用旧缓存覆盖刚恢复的记录。</div>
+        <div class="backup-actions backup-actions-main">
+          <${Button} variant="secondary" disabled=${busy !== ''} onClick=${chooseFile}>选择备份文件<//>
+          <input class="backup-file" ref=${fileRef} type="file" accept=".xbk,.json,application/json" onChange=${onFile} />
+        </div>
+        ${locked && html`<div class="backup-pass-box">
+          <div>这是加密备份：${locked.name}</div>
+          <label class="backup-pass-row">备份密码
+            <input class="fr-input" ref=${unlockRef} type="password" value=${unlockPassword} autocomplete="current-password" onInput=${(e) => setUnlockPassword(e.target.value)} onKeyDown=${(e) => { if (e.key === 'Enter' && unlockPassword !== '' && busy === '') doUnlock().catch(() => {}) }} />
+          </label>
+          <div class="backup-actions">
+            <${Button} variant="primary" disabled=${busy !== '' || unlockPassword === ''} onClick=${doUnlock}>${busy === 'unlock' ? '解密中…' : '解密'}<//>
+            <${Button} variant="ghost" disabled=${busy !== ''} onClick=${closeUnlock}>取消<//>
+          </div>
+          ${err && html`<${Hint} tone="error">${err}<//>`}
+          <div class="modal-note">密码只在这个浏览器里使用，不会发给服务器。解密后再确认导入。</div>
+        </div>`}
+        <div class="modal-note">请先停掉外部定时任务，避免旧缓存回写。确认后只覆盖所含数据，自动运行开关不变。</div>
+      </section>
+      <div ref=${feedbackRef}>
+        ${!pending && !locked && err && html`<${Hint} tone="error">${err}<//>`}
+        ${note && html`<${Hint}>${note}<//>`}
+      </div>
+      <section class="manage-export">
+        <div class="cfg-block-head">
+          <h3 class="cfg-block-title">加密导出</h3>
+          <span class="cfg-block-sub">勾选类别，在本机加密后下载</span>
+        </div>
+        <div class="backup-pick-head">
+          <label class="backup-check"><input type="checkbox" checked=${allSelected} onChange=${toggleAll} /> 全选</label>
+          <span class="cfg-block-sub">已选 ${BACKUP_CATEGORY_OPTIONS.filter((item) => selected[item.key]).length} / ${BACKUP_CATEGORY_OPTIONS.length} 类</span>
+        </div>
+        <div class="backup-list">
+          ${BACKUP_CATEGORY_OPTIONS.map((item) => html`<label class="backup-item" key=${item.key}>
+            <input type="checkbox" checked=${selected[item.key] === true} onChange=${() => toggleOne(item.key)} />
+            <span class="backup-item-main">${item.label}</span>
+            <span class="cfg-block-sub">${item.desc}</span>
+          </label>`)}
+        </div>
+        <div class="backup-pass-box">
+          <label class="backup-pass-row">设置备份密码
+            <input class="fr-input" type="password" value=${exportPassword} autocomplete="new-password" onInput=${(e) => setExportPassword(e.target.value)} />
+          </label>
+          <label class="backup-pass-row">再输一次
+            <input class="fr-input" type="password" value=${exportPassword2} autocomplete="new-password" onInput=${(e) => setExportPassword2(e.target.value)} />
+          </label>
+          <div class="cfg-block-sub">至少 12 位；建议用一句长口令或密码管理器生成的随机密码。密码忘了，这份备份就打不开；密码只在浏览器里使用，不会发给服务器。</div>
+          ${exportPassword !== '' && passwordProblem !== '' && html`<${Hint} tone="error">${passwordProblem}<//>`}
+        </div>
+        <div class="backup-actions">
+          <${Button} variant="primary" disabled=${busy !== '' || !hasSelected} onClick=${doExport}>${busy === 'export' ? '加密中…' : '加密并下载'}<//>
+        </div>
+        ${canEncrypt ? null : html`<${Hint} tone="warn">当前页面不是 HTTPS，浏览器无法加密备份；请用 https:// 打开控制台。<//>`}
+        <div class="modal-note">自动运行只备份间隔，不记录开关状态；导入时不会把自动运行打开。浏览器加密导出最多 32MB；更大的备份请减少勾选类别。</div>
+      </section>
       <${ConfirmDialog} open=${!!pending} title="确认导入备份" confirmLabel=${busy === 'import' ? '导入中…' : '确认导入'} busy=${busy === 'import'} onCancel=${() => { if (busy !== 'import') setPending(null) }} onConfirm=${doImport}>
+        <div>文件名：<bdi>${pending && pending.name}</bdi></div>
         <div>文件里检测到：${pending ? pending.summary.join('、') : ''}</div>
         ${pending && pending.encrypted && html`<${Hint}>已在本机解密；密码没有发给服务器。<//>`}
         ${pending && !pending.encrypted && html`<${Hint} tone="warn">这是未加密的旧备份，文件里是明文；可以用，但建议以后导出加密备份。<//>`}
@@ -3850,14 +4221,14 @@ function TwoFactorBlock ({ active = true }) {
     : ''
   return html`<div class="cfg-block twofa-block">
     <div class="cfg-block-head">
-      <span class="cfg-block-title">两步验证</span>
-      <span class="cfg-block-sub">Google Authenticator · 可选</span>
+      <h3 class="cfg-block-title">两步验证</h3>
+      <span class="cfg-block-sub">Google Authenticator</span>
     </div>
     ${status === null && !err && html`<div class="empty" role="status">读取中…</div>`}
     ${err && html`<${Hint} tone="error">${err}<//>`}
     ${note && html`<${Hint}>${note}<//>`}
     ${status && !status.enabled && !setup && html`<div class="twofa-row">
-      <div class="cfg-block-sub">还没开启。开启后，打开控制台要先过访问令牌，再输入手机上的 6 位数字。</div>
+      <div class="cfg-block-sub">尚未开启。开启后，浏览器登录除访问令牌外，还需手机提供的 6 位验证码。</div>
       <${Button} variant="secondary" disabled=${busy !== ''} onClick=${startSetup}>${busy === 'setup' ? '生成中…' : '开启两步验证'}<//>
     </div>`}
     ${setup && html`<div class="twofa-setup">
@@ -3904,7 +4275,7 @@ function TwoFactorBlock ({ active = true }) {
       <div>会清空 ${status && status.trustedDevices ? status.trustedDevices : '所有'} 台已记住的设备——<b>包括当前这台浏览器</b>。</div>
       <div class="modal-note">之后每台设备打开控制台都要重新输一次手机上的 6 位数字；恢复码仍然可用，不会被清掉。</div>
     <//>
-    <${Hint}>两步验证只保护浏览器打开控制台；接口仍使用访问令牌。手机丢了用恢复码，恢复码丢了只能让部署者删除 <code>console-2fa.json</code> 后重配。<//>
+    <p class="cfg-block-sub">只保护浏览器登录，接口仍使用访问令牌。手机丢失可用恢复码；恢复码也丢失时，请部署者删除 <code>console-2fa.json</code> 后重新配置。</p>
   </div>`
 }
 
@@ -4017,39 +4388,60 @@ function SysPanel ({ onReady, active = true, onSettingsSaved, pollTick = 0, onFr
   // 多出 44px（panel 487→551，留在 ≤25px 的残差里）。空态与表格一起移进 details：默认折叠
   // 不占高度，展开才长，首帧与加载后同形。
   const info = sys || {}
-  return html`<div class="panel">
+  return html`<div class="panel manage manage-system">
     <${PanelHead} title="系统信息" level=${1} right=${html`<${Button} variant="ghost" onClick=${refreshAll}>刷新<//>`} />
     ${err && html`<${Hint} tone="error">${err}<//>`}
     <div class="sys-grid">
-      <table class="sys-table"><tbody>
+      <table class="sys-table" aria-label="运行环境"><tbody>
         <tr><td>脚本版本</td><td><span class="ver-line"><span class="ver-num">${info.version ? `v${info.version}` : '—'}</span><button type="button" class=${'ver-check ' + (verState === 'latest' ? 'ok' : verState === 'stale' ? 'warn' : verState === 'error' ? 'bad' : '')} disabled=${verState === 'checking'} onClick=${checkVersion}>${verState === 'checking' ? '检查中…' : verState === 'latest' ? '✓ 已是最新' : verState === 'stale' ? '正在刷新…' : verState === 'error' ? '检查失败' : '检查更新'}</button></span></td></tr>
         <tr><td>Node.js</td><td>${info.node || '—'}</td></tr>
         <tr><td>平台</td><td>${info.platform || '—'}</td></tr>
       </tbody></table>
-      <table class="sys-table"><tbody>
+      <table class="sys-table" aria-label="控制台进程"><tbody>
         <tr><td>控制台已运行</td><td>${fmtUptime(info.uptimeS)}</td></tr>
         <tr><td>内存占用</td><td>${fmtBytes(info.rssBytes)}</td></tr>
         <tr><td>进程 PID</td><td>${info.pid == null ? '—' : info.pid}</td></tr>
         <tr><td>缓存目录</td><td>${info.cacheDir || '—'}</td></tr>
       </tbody></table>
     </div>
-    <div class="set-title">设置<span class="cfg-block-sub">改动立即生效 · 落盘 console-settings.json</span></div>
-    <${ConsoleSettingsBlock} settings=${settings} settingsErr=${settingsErr} loadSettings=${loadSettings} onSaved=${onSettingsSaved} active=${active} />
-    <${BackupBlock} onImported=${refreshAll} />
-    <${TwoFactorBlock} active=${active} />
-    <${Hint} style="margin-top:12px">近窗未授权尝试（401）：${access && Number.isSafeInteger(access.unauthorizedCount) ? access.unauthorizedCount : '—'} 次（服务启动以来累计；下方环形日志最多 200 条、重启即清空、不写盘；路径中 token 已由服务端脱敏）。<//>
-    ${accessErr && html`<${Hint} tone="error">访问日志加载失败：${accessErr.message || accessErr}<//>`}
-    <details class="access-log">
-      <summary>最近访问记录（最多 20 条，新在上）</summary>
-      ${!accessReady
-        ? html`<div class="empty" role="status">读取中…</div>`
-        : logTail.length === 0
-          ? html`<div class="empty">${accessErr ? '访问日志读取失败' : '暂无访问记录（轮询端点与静态资产的成功请求不记入）'}</div>`
-          : html`<table class="sys-table"><tbody>
-          ${logTail.map((it, i) => html`<tr key=${`${i}|${it.at}|${it.method}|${it.path}|${it.status}|${it.ms}`}><td>${it.at}</td><td>${it.method} ${it.path} → ${it.status} · ${it.ms}ms</td></tr>`)}
-        </tbody></table>`}
+    <div class="manage-columns">
+      <section>
+        <h2 class="manage-heading">控制台设置</h2>
+        <div class="manage-paper">
+          <${ConsoleSettingsBlock} settings=${settings} settingsErr=${settingsErr} loadSettings=${loadSettings} onSaved=${onSettingsSaved} active=${active} />
+          <div class="manage-footnote">设置保存在 <code>console-settings.json</code>，保存后立即生效。</div>
+        </div>
+      </section>
+      <section>
+        <h2 class="manage-heading">备份与安全</h2>
+        <div class="manage-paper">
+          <${BackupBlock} onImported=${refreshAll} active=${active} />
+          <${TwoFactorBlock} active=${active} />
+        </div>
+      </section>
+    </div>
+    <section class="manage-paper manage-access">
+      <div class="cfg-block-head">
+        <h2 class="cfg-block-title">访问记录</h2>
+        <span class="cfg-block-sub">启动以来未授权尝试（401）：${access && Number.isSafeInteger(access.unauthorizedCount) ? access.unauthorizedCount : '—'} 次</span>
+      </div>
+      ${accessErr && html`<${Hint} tone="error">访问日志加载失败：${accessErr.message || accessErr}<//>`}
+      <details class="access-log">
+        <summary>最近访问记录（最多 20 条，新在上）</summary>
+        <div class="cfg-block-sub">仅保留最近 200 条，不写盘，重启清空。路径中的 token 已由服务端脱敏。</div>
+        ${!accessReady
+          ? html`<div class="empty" role="status">读取中…</div>`
+          : logTail.length === 0
+            ? html`<div class="empty">${accessErr ? '访问日志读取失败' : '暂无访问记录（轮询端点与静态资产的成功请求不记入）'}</div>`
+            : html`<table class="sys-table"><tbody>
+            ${logTail.map((it, i) => html`<tr key=${`${i}|${it.at}|${it.method}|${it.path}|${it.status}|${it.ms}`}><td>${it.at}</td><td>${it.method} ${it.path} → ${it.status} · ${it.ms}ms</td></tr>`)}
+          </tbody></table>`}
+      </details>
+    </section>
+    <details class="manage-info">
+      <summary>推送记录、趋势与日志的数据来源</summary>
+      <div class="cfg-block-sub">推送记录来自判重缓存 push.json，服务端已裁剪正文 HTML。趋势解析 run.log 摘要行。日志默认取尾部窗口，未变化时返回 304 空体（ETag）；更早的行可按页码或周档翻看。</div>
     </details>
-    <${Hint} style="margin-top:12px">数据说明：推送记录来自判重缓存 push.json（服务端已裁剪正文 HTML）；趋势解析 run.log 摘要行；日志默认取尾部窗口（带 ETag，日志没变时 304 空体），更早的行按页码或周档翻看。<//>
   </div>`
 }
 
@@ -4071,19 +4463,24 @@ function FilesPanel ({ onReady, active = true, pollTick = 0, onFresh }) {
   const ready = !!(data || err)
   useEffect(() => { if (ready && typeof onReady === 'function') onReady() }, [ready, loadTick, onReady])
   const files = data && Array.isArray(data.files) ? data.files : []
-  return html`<div class="panel">
+  return html`<div class="panel manage manage-files">
     <${PanelHead} title="缓存目录文件"
       sub=${data ? `${data.total} 项${data.truncated ? '（超出展示上限，已截断）' : ''}` : ''}
       right=${html`<${Button} variant="ghost" onClick=${load}>刷新<//>`} />
     ${err && html`<${Hint} tone="error">${err}<//>`}
     ${data && data.status !== 'ok' && html`<div class="empty">${data.status === 'missing' ? '目录尚未生成' : `不可读（${data.status}）`}</div>`}
-    ${data && data.status === 'ok' && html`<table class="sys-table"><tbody>
-      ${files.map((f) => html`<tr key=${f.name}>
-        <td>${f.name}</td>
-        <td>${f.kind === 'file' ? `${fmtBytes(f.bytes)} · ${f.type}` : f.kind === 'symlink' ? '⚠️ 符号链接（异常，请排查）' : f.kind}</td>
-      </tr>`)}
-    </tbody></table>`}
-    <${Hint} style="margin-top:10px">文件类型：cache=判重缓存 · tombstone=墓碑 · log/state=日志与状态 · lock=锁帧 · backup/temp=异常残留备份。出现 symlink/dir 即目录被异常写入，值得人工排查。<//>
+    ${data && data.status === 'ok' && files.length === 0 && html`<div class="empty">目录中还没有文件</div>`}
+    ${data && data.status === 'ok' && files.length > 0 && html`<div class="manage-paper">
+      <table class="sys-table" aria-label="缓存目录文件"><tbody>
+        ${files.map((f) => html`<tr key=${f.name}>
+          <td>${f.name}</td>
+          <td>${f.kind === 'file'
+            ? html`<span class="file-type">${f.type}</span> ${fmtBytes(f.bytes)}`
+            : html`<strong class="management-risk">${f.kind === 'symlink' ? '符号链接（异常，请排查）' : f.kind === 'dir' ? '目录（dir，异常，请排查）' : f.kind}</strong>`}</td>
+        </tr>`)}
+      </tbody></table>
+    </div>`}
+    <div class="manage-footnote">cache 为判重缓存，tombstone 为墓碑，log / state 为日志与状态，lock 为锁帧，backup / temp 为异常残留备份。出现 symlink 或 dir 表示目录被异常写入，请人工排查。</div>
   </div>`
 }
 
@@ -4098,18 +4495,21 @@ function FilterRules ({ rows, sub }) {
   const isEmpty = (v) => v === undefined || v === null || String(v).length === 0
   const emptyCount = list.filter((row) => isEmpty(row.value)).length
   const shown = showEmpty ? list : list.filter((row) => !isEmpty(row.value))
-  return html`<div class="cfg-block">
+  return html`<div class="cfg-block manage-rules">
     <div class="cfg-block-head">
-      <span class="cfg-block-title">过滤规则</span>
+      <h2 class="cfg-block-title">过滤规则</h2>
       <span class="cfg-block-sub">${sub || `${list.length} 项${emptyCount > 0 ? ` · ${emptyCount} 项为空` : ''}`}</span>
     </div>
     ${shown.length === 0
       ? html`<div class="empty">暂无已设置的过滤规则${emptyCount > 0 ? `（${emptyCount} 项为空）` : ''}</div>`
-      : html`<div class="rule-list">
+      : html`<div class="rule-list" role="region" aria-label="规则值" tabindex="0">
         ${shown.map((row) => html`<div class="rule-row" key=${row.key}>
-          <code class="rule-key">${row.key}</code>
+          <div class="rule-name">
+            ${Object.hasOwn(FILTER_FIELD_LABELS, row.key) && html`<span>${FILTER_FIELD_LABELS[row.key]}</span>`}
+            <code class="rule-key">${row.key}</code>
+            ${row.overridden && html`<span class="rule-src" title="该字段由覆盖文件提供">覆盖</span>`}
+          </div>
           <span class=${'rule-val' + (isEmpty(row.value) ? ' rule-empty' : '')}>${isEmpty(row.value) ? '（空）' : String(row.value)}</span>
-          ${row.overridden && html`<span class="rule-src" title="该字段由覆盖文件提供">覆盖</span>`}
         </div>`)}
       </div>`}
     ${emptyCount > 0 && html`<button type="button" class="cfg-toggle" aria-expanded=${showEmpty} onClick=${() => setShowEmpty(!showEmpty)}>
@@ -4127,20 +4527,27 @@ function ChannelList ({ pc }) {
     ? !!map[k]
     : (Array.isArray(pc.names) && pc.names.includes(k)) || legacy.includes(k)
   const on = names.filter(isOn)
-  return html`<div class="cfg-block">
+  const off = names.filter((k) => !isOn(k))
+  const channels = (keys, enabled) => html`<div class="chan-grid">
+    ${keys.map((k) => html`<span key=${k} class=${'chan-chip' + (enabled ? ' on' : '')}
+      role="img" aria-label=${`${channelLabel(k)}：${enabled ? '已配置' : '未配置'}`}>
+      <span class="chan-dot" aria-hidden="true"></span>${channelLabel(k)}
+    </span>`)}
+  </div>`
+  return html`<div class="cfg-block manage-channels">
     <div class="cfg-block-head">
-      <span class="cfg-block-title">推送渠道</span>
-      <span class="cfg-block-sub">已配置 ${on.length} / ${names.length} · 绿色为已配置</span>
+      <h2 class="cfg-block-title">推送渠道</h2>
+      ${pc.moduleLoaded && names.length > 0 && html`<span class="cfg-block-sub">已配置 ${on.length} / ${names.length}</span>`}
     </div>
     ${!pc.moduleLoaded
       ? html`<div class="empty">配置模块加载失败（检查依赖）</div>`
       : names.length === 0
         ? html`<div class="empty">未配置任何渠道</div>`
-        : html`<div class="chan-grid">
-          ${names.map((k) => html`<span key=${k} class=${'chan-chip' + (isOn(k) ? ' on' : '')}
-            role="img" aria-label=${`${channelLabel(k)}：${isOn(k) ? '已配置' : '未配置'}`}>
-            <span class="chan-dot" aria-hidden="true"></span>${channelLabel(k)}
-          </span>`)}
+        : html`<div>
+          ${on.length > 0 && channels(on, true)}
+          ${off.length > 0 && (on.length > 0
+            ? html`<details class="manage-info"><summary>未配置的渠道（${off.length}）</summary>${channels(off, false)}</details>`
+            : channels(off, false))}
         </div>`}
   </div>`
 }
@@ -4179,48 +4586,67 @@ function ConfigPanel ({ onSync, active = true, pollTick = 0 }) {
   const filterRows = r ? effectiveFilterRows(r.filter, effFilter) : []
   const changedCount = filterRows.filter((row) => row.differs).length
   const filterSub = filterSourceNote(effLive, filterRows.length, changedCount)
-  return html`<div class="panel" ref=${panelRef}>
-    <${PanelHead} title="运行配置" level=${1} sub="脱敏视图 · 推送密钥只显示是否已配置"
+  return html`<div class="panel manage manage-config" ref=${panelRef}>
+    <${PanelHead} title="运行配置" level=${1} sub="只读 · 推送密钥只显示是否已配置"
       right=${html`<${Button} variant="ghost" onClick=${refresh}>刷新<//>`} />
     ${err && html`<${Hint} tone="error">${err}<//>`}
     ${data && !r && html`<div class="empty">运行配置不可读（模块加载失败——检查部署完整性）</div>`}
-    ${r && html`<div class="sys-grid">
-      <table class="sys-table"><tbody>
-        <tr><td>站点域名</td><td>${r.domain}</td></tr>
-        <tr><td>推送接口</td><td>${r.api.pushUrl}</td></tr>
-        <tr><td>接口超时 / 重试</td><td>${r.api.timeout}ms / ${r.api.retry} 次</td></tr>
-        <tr><td>推送模式</td><td>${r.push.mode}${r.push.mode === 'parallel' ? ` · 并发上限 ${r.push.parallelLimit}` : ''}</td></tr>
-        <tr><td>单轮上限 / 截断</td><td>${r.push.maxPerRun} 条 · 标题 ${r.push.titleMax} / 正文 ${r.push.contentMax} 字符</td></tr>
-        <tr><td>缓存上限</td><td>${r.cache.maxSize} 条 · 目录 ${r.cache.dirEffective || r.cache.dirConfigured || '—'}</td></tr>
-      </tbody></table>
-      <table class="sys-table"><tbody>
-        <tr><td>接口异常告警</td><td>${r.alert.enabled ? `开（同错误限频 ${Math.round(r.alert.intervalMs / 60000)} 分钟）` : '关'}</td></tr>
-        <tr><td>运行日报</td><td>${r.report.enabled ? '开' : '关'}</td></tr>
-        <tr><td>通道健康监测</td><td>${r.channelHealth.enabled ? `开（连续失败 ${r.channelHealth.consecutiveFailures} 次告警）` : '关'}</td></tr>
-        <tr><td>过滤诊断日志</td><td>${r.diagnostics.filterLog.enabled ? `开（每轮最多 ${r.diagnostics.filterLog.maxDetailsPerRun} 条）` : '关'}</td></tr>
-        <tr><td>磁盘余量告警</td><td>${r.storage.minFreeBytes >= 0 ? `低于 ${fmtBytes(r.storage.minFreeBytes)} 时告警` : '—'}</td></tr>
-        <tr><td>运行环境变量</td><td>${data.console && data.console.env ? [['intervalMs', 'XBK_INTERVAL_MS'], ['cacheDir', 'XBK_CACHE_DIR'], ['dryRun', 'XBK_DRY_RUN']].filter(([k]) => data.console.env[k]).map(([, label]) => `${label} 已设置`).join('，') || '无覆盖' : '—'}</td></tr>
-      </tbody></table>
+    ${!data && !err && html`<${PanelSkeleton} label="正在读取运行配置…" />`}
+    <div class="manage-columns">
+      <div>
+        ${pc && html`<div class="manage-paper">
+          <${ChannelList} pc=${pc} />
+          <details class="manage-info">
+            <summary>本地配置文件<span>${pc.localFilePresent ? '已找到' : '未找到'}</span></summary>
+            <div class="cfg-text">${pc.localFilePresent ? 'sendNotify 启动时加载 push_config.local.js，格式异常会写入运行日志。' : '未找到 push_config.local.js。'}修改此文件或环境变量后请重启。推送密钥不入库，接口和页面只显示配置状态。</div>
+          </details>
+        </div>`}
+        ${r && html`<div class="manage-paper">
+          <div class="cfg-block">
+            <h2 class="cfg-block-title">推送模板</h2>
+            <div class="tpl-row"><span>标题</span><code>${r.template.title}</code></div>
+            <details class="manage-info">
+              <summary>查看正文模板</summary>
+              <div class="tpl-row"><code>${r.template.content}</code></div>
+            </details>
+          </div>
+          <div class="cfg-block">
+            <h2 class="cfg-block-title">关键词订阅</h2>
+            <div class="cfg-text">${r.keyword.zkt_gjc && String(r.keyword.zkt_gjc).length > 0 ? r.keyword.zkt_gjc : '（未设置）'}</div>
+          </div>
+        </div>`}
+      </div>
+      ${r && html`<div class="manage-paper">
+        <div class="cfg-block-head"><h2 class="cfg-block-title">运行参数</h2></div>
+        <table class="sys-table" aria-label="运行参数"><tbody>
+          <tr><td>站点域名</td><td>${r.domain}</td></tr>
+          <tr><td>推送接口</td><td>${r.api.pushUrl}</td></tr>
+          <tr><td>接口超时 / 重试</td><td>${r.api.timeout}ms / ${r.api.retry} 次</td></tr>
+          <tr><td>推送模式</td><td>${r.push.mode}${r.push.mode === 'parallel' ? ` · 并发上限 ${r.push.parallelLimit}` : ''}</td></tr>
+          <tr><td>单轮上限 / 截断</td><td>${r.push.maxPerRun} 条 · 标题 ${r.push.titleMax} / 正文 ${r.push.contentMax} 字符</td></tr>
+          <tr><td>缓存上限</td><td>${r.cache.maxSize} 条 · 目录 ${r.cache.dirEffective || r.cache.dirConfigured || '—'}</td></tr>
+        </tbody></table>
+      </div>`}
+    </div>
+    ${r && html`<div class="manage-columns">
+      <section class="manage-paper">
+        <div class="cfg-block-head"><h2 class="cfg-block-title">告警与诊断</h2></div>
+        <table class="sys-table" aria-label="告警与诊断"><tbody>
+          <tr><td>接口异常告警</td><td>${r.alert.enabled ? `开（同错误限频 ${Math.round(r.alert.intervalMs / 60000)} 分钟）` : '关'}</td></tr>
+          <tr><td>运行日报</td><td>${r.report.enabled ? '开' : '关'}</td></tr>
+          <tr><td>通道健康监测</td><td>${r.channelHealth.enabled ? `开（连续失败 ${r.channelHealth.consecutiveFailures} 次告警）` : '关'}</td></tr>
+          <tr><td>过滤诊断日志</td><td>${r.diagnostics.filterLog.enabled ? `开（每轮最多 ${r.diagnostics.filterLog.maxDetailsPerRun} 条）` : '关'}</td></tr>
+          <tr><td>磁盘余量告警</td><td>${r.storage.minFreeBytes >= 0 ? `低于 ${fmtBytes(r.storage.minFreeBytes)} 时告警` : '—'}</td></tr>
+          <tr><td>运行环境变量</td><td>${data.console && data.console.env ? [['intervalMs', 'XBK_INTERVAL_MS'], ['cacheDir', 'XBK_CACHE_DIR'], ['dryRun', 'XBK_DRY_RUN']].filter(([k]) => data.console.env[k]).map(([, label]) => `${label} 已设置`).join('，') || '无覆盖' : '—'}</td></tr>
+        </tbody></table>
+      </section>
+      <section class="manage-paper">
+        ${effErr && html`<${Hint} tone="error">过滤规则覆盖层读取失败：${effErr}（本块显示代码默认值）<//>`}
+        ${effLive && effLive.source === 'corrupt' && html`<${Hint} tone="error">覆盖文件损坏，当前按降级值运行${effLive.error && effLive.error.message ? `：${effLive.error.message}` : ''}。请到「过滤规则」回滚或重新保存。<//>`}
+        <${FilterRules} rows=${filterRows} sub=${filterSub} />
+        <div class="manage-footnote">标为「覆盖」的字段由覆盖文件提供，优先于代码默认值。修改请到「过滤规则」。</div>
+      </section>
     </div>`}
-    ${r && html`<div class="cfg-block">
-      <div class="cfg-block-head"><span class="cfg-block-title">推送模板</span></div>
-      <div class="tpl-row"><span>标题</span><code>${r.template.title}</code></div>
-      <div class="tpl-row"><span>正文</span><code>${r.template.content}</code></div>
-    </div>`}
-    ${r && filterRows.length > 0 && html`<${FilterRules} rows=${filterRows} sub=${filterSub} />`}
-    ${r && effErr && html`<${Hint} tone="error">过滤规则覆盖层读取失败：${effErr}（本块显示代码默认值）<//>`}
-    ${r && effLive && effLive.source === 'corrupt' && html`<${Hint} tone="error">覆盖文件损坏，当前按降级值运行${effLive.error && effLive.error.message ? `：${effLive.error.message}` : ''}。请到「过滤规则」标签回滚或重新保存。<//>`}
-    ${r && html`<${Hint}>本块显示实际生效值：覆盖文件优先于代码默认，带「覆盖」标记的字段由覆盖文件提供。修改请到「过滤规则」标签。<//>`}
-    ${r && html`<div class="cfg-block">
-      <div class="cfg-block-head"><span class="cfg-block-title">关键词订阅</span></div>
-      <div class="cfg-text">${r.keyword.zkt_gjc && String(r.keyword.zkt_gjc).length > 0 ? r.keyword.zkt_gjc : '（未设置）'}</div>
-    </div>`}
-    ${pc && html`<${ChannelList} pc=${pc} />`}
-    ${pc && html`<div class="cfg-block">
-      <div class="cfg-block-head"><span class="cfg-block-title">本地配置文件</span></div>
-      <div class="cfg-text">${pc.localFilePresent ? 'push_config.local.js 存在（sendNotify 启动时加载；格式异常会在运行日志告警。密钥不入库不入页面）' : '未找到（用环境变量或该文件配置推送）'}</div>
-    </div>`}
-    <${Hint} style="margin-top:12px">本页为脱敏视图：所有推送密钥（appToken / BOT token 等）的值永不出现在页面或接口响应中，只显示「已配置 / 未配置」。修改配置请编辑 push_config.local.js 或环境变量后重启。<//>
   </div>`
 }
 
@@ -4493,10 +4919,12 @@ function FilterField ({ def, value, saved, error, onChange, maxLen }) {
   return html`<div class=${'fr-field' + (def.protect ? ' fr-field-protect' : '')}>
     <div class="fr-field-head">
       <label class="fr-label" for=${id}>${def.label}</label>
-      ${def.protect && html`<span class="fr-protect">保护（命中即保留，优先于屏蔽）</span>`}
+      ${def.protect && html`<span class="fr-protect">优先保留</span>`}
       ${dirty && html`<span class="fr-dirty">未保存</span>`}
-      ${limit !== null && html`<span class=${'fr-count' + (shown.length > limit ? ' fr-count-over' : '')}>已用 ${fmtNum(shown.length)} / 上限 ${fmtNum(limit)}</span>`}
       <code class="fr-key">${def.name}</code>
+    </div>
+    <div class="fr-usage">
+      ${limit !== null && html`<span class=${'fr-count' + (shown.length > limit ? ' fr-count-over' : '')}>已用 ${fmtNum(shown.length)} / 上限 ${fmtNum(limit)}</span>`}
     </div>
     ${paged && html`<div class="fr-paged">
       <div class="fr-paged-head">
@@ -4507,7 +4935,7 @@ function FilterField ({ def, value, saved, error, onChange, maxLen }) {
           <${Button} variant="primary" onClick=${() => setEditAll(true)}>编辑全部<//>
         </span>
       </div>
-      <pre id=${id} class="fr-paged-lines" aria-describedby=${describedBy} aria-label=${`${def.label}只读预览（第 ${pageView.page + 1} 页）`}>${pageView.lines.join('\n')}</pre>
+      <pre tabindex="0" aria-invalid=${error ? 'true' : 'false'} id=${id} class="fr-paged-lines" aria-describedby=${describedBy} aria-label=${`${def.label}只读预览（第 ${pageView.page + 1} 页）`}>${pageView.lines.join('\n')}</pre>
       <div class="fr-field-hint">只读预览不参与输入：要点「编辑全部」才会载入整段到编辑框（大字段在手机上会更吃力）。</div>
     </div>`}
     ${!paged && control}
@@ -4597,7 +5025,7 @@ function FilterTtlSection ({ entries, serverNow, receivedAtLocal, active, dirty,
   const [renewDays, setRenewDays] = useState('')
   const [renewDate, setRenewDate] = useState('')
 
-  const selectedFields = TTL_FIELD_OPTIONS.filter((f) => selected.includes(f.name)).map((f) => f.name)
+  const selectedFields = TTL_FIELD_OPTIONS.filter((f) => selected.includes(f.name))
   const toggleField = (name) => {
     setSelected((cur) => (cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name]))
   }
@@ -4635,7 +5063,7 @@ function FilterTtlSection ({ entries, serverNow, receivedAtLocal, active, dirty,
         expiresAt = ttlExpiryFromDays(clickNow, Number(expiryMode)) || 0
       }
     }
-    const ok = await onAdd({ fields: selectedFields, line: pattern, expiresAt })
+    const ok = await onAdd({ fields: selectedFields.map((f) => f.name), line: pattern, expiresAt })
     if (ok) setPattern('')
   }
   // 中文输入法组字期间的回车只是确认候选词，绝不提交（keyCode 229 是 Safari/部分安卓的 composing 标记）。
@@ -4687,23 +5115,32 @@ function FilterTtlSection ({ entries, serverNow, receivedAtLocal, active, dirty,
     return '填写续期天数或选择新到期日期（北京时间）'
   }
 
-  return html`<fieldset class="fr-group fr-ttl-group">
+  return html`<details class="fr-temporary manage-paper">
+    <summary class="manage-summary">
+      <span>临时屏蔽词</span><span class="manage-meta">${groups.length} 组</span>
+    </summary>
+  <fieldset class="fr-group fr-ttl-group">
     <legend class="fr-group-title">临时屏蔽词（TTL）</legend>
-    <div class="fr-group-note">添加即保存到覆盖文件（同 POST /api/config/filter 校验）；到期自动失效、不补推历史。11 个规则字段均可选，默认屏蔽标题 + 内容。</div>
+    <div class="fr-group-note">添加后校验并保存到覆盖文件。到期自动失效，不补推历史记录。</div>
     ${dirty && html`<${Hint} tone="warn">当前有未保存的规则草稿：请先「校验并保存」或放弃草稿，再添加 / 续期 / 转永久 / 删除临时屏蔽词。<//>`}
     <div class="fr-ttl-add">
       <label class="fr-ttl-label" for="fr-ttl-pattern">词 / 正则（单行）</label>
       <input id="fr-ttl-pattern" class="fr-input fr-ttl-pattern-input" type="text" spellcheck="false"
-        autocomplete="off" placeholder="输入屏蔽词或正则（回车提交，输入法选词时不提交）"
+        autocomplete="off" placeholder="输入屏蔽词或正则" aria-describedby="fr-ttl-submit-key"
         value=${pattern} disabled=${busy} onInput=${(e) => setPattern(e.target.value)} onKeyDown=${onPatternKeyDown} />
-      <div class="fr-ttl-subhead">适用字段（可多选，默认屏蔽标题 + 内容）</div>
-      <div class="fr-ttl-fields" role="group" aria-label="临时屏蔽词适用字段">
-        ${TTL_FIELD_OPTIONS.map((f) => html`<label class="fr-ttl-check" key=${f.name}>
-          <input type="checkbox" checked=${selected.includes(f.name)} disabled=${busy} onChange=${() => toggleField(f.name)} />
-          <span>${f.label}</span>
-          <code class="fr-ttl-code">${f.name}</code>
-        </label>`)}
-      </div>
+      <div class="fr-field-hint" id="fr-ttl-submit-key">回车提交，输入法选词时不提交。</div>
+      <details class="manage-info fr-targets">
+        <summary>适用字段<span>${selectedFields.length} 项</span></summary>
+        <div class="fr-ttl-subhead">可多选，默认屏蔽标题和内容。</div>
+        <div class="fr-ttl-fields" role="group" aria-label="临时屏蔽词适用字段">
+          ${TTL_FIELD_OPTIONS.map((f) => html`<label class="fr-ttl-check" key=${f.name}>
+            <input type="checkbox" checked=${selected.includes(f.name)} disabled=${busy} onChange=${() => toggleField(f.name)} />
+            <span>${f.label}</span>
+            <code class="fr-ttl-code">${f.name}</code>
+          </label>`)}
+        </div>
+      </details>
+      <div class="fr-chosen-fields">${selectedFields.map((f) => f.label).join('、') || '尚未选择适用字段'}</div>
       <div class="fr-ttl-expiry-row">
         <span class="fr-ttl-subhead">有效期</span>
         <div class="fr-ttl-pills" role="group" aria-label="有效期">
@@ -4785,7 +5222,8 @@ function FilterTtlSection ({ entries, serverNow, receivedAtLocal, active, dirty,
           </div>`
         })}
       </div>`}
-  </fieldset>`
+  </fieldset>
+  </details>`
 }
 
 function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLeaveRequest }) {
@@ -4810,7 +5248,9 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     ttlClockRef.current = ttlAnchorNext(ttlClockRef.current, serverNow, fresh, Date.now())
   }, [])
   const ttlServerNowNow = () => ttlServerNow(ttlClockRef.current.serverNow, ttlClockRef.current.localAt, Date.now())
-  // 表单入场（v3.360）：分组先到、字段随后到，只播一次（轮询重拉不重播）。
+  // 原生 details 折叠时保留字段及大字段分页状态，校验错误时在定位之前展开对应组。
+  const previewRef = useRef(null)
+  const revealPreviewRef = useRef(false)
   const formRef = useRef(null)
   useRevealWhen(formRef, !!draft, '.fr-group', { y: 16, step: 0.055, cap: 4 })
   useRevealWhen(formRef, !!draft, '.fr-field', { y: 10, duration: MOTION.fast, step: 0.022, cap: 8 })
@@ -5165,6 +5605,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
 
   const setFieldValue = useCallback((name, value) => {
     setDraft((cur) => (cur ? { ...cur, [name]: value } : cur))
+    setPreview(null)
     setDraftSyncedAt(0)
     setSavedDiff(null) // 又改了：上一版摘要不再代表当前编辑内容
     setFieldErrors((cur) => {
@@ -5268,8 +5709,9 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     if (!revealFieldRef.current) return
     revealFieldRef.current = false
     const el = document.querySelector('[aria-invalid="true"]')
-    if (!el) return
-    // 面板被 section[hidden] 隐藏时 rect 全为 0：不在这里拽页面。
+    if (!el || !formRef.current?.contains(el) || !formRef.current.getBoundingClientRect().height) return
+    const group = el.closest('details')
+    if (group) group.open = true
     if (!el.getBoundingClientRect().height) return
     el.focus({ preventScroll: true })
     // 视口里「哪一行错了」要一眼看见：聚焦后补一次抖动 + 红圈脉冲。
@@ -5322,6 +5764,16 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
   // 只有 submitSave 真正成功才 resolve(true)；取消/失败/卸载都 resolve(false)，App 不跳页。
   // 实现放在 submitSave 之后，避免在初始化前引用它。
 
+  // 仅手动试算后把结果带到视口，保存前的预检由复核抽屉显示，不改变编辑位置。
+  useLayoutEffect(() => {
+    if (!revealPreviewRef.current) return
+    revealPreviewRef.current = false
+    if (active && preview && previewRef.current) {
+      previewRef.current.focus({ preventScroll: true })
+      previewRef.current.scrollIntoView({ block: 'center' })
+    }
+  }, [preview])
+
   const runPreview = async () => {
     if (!draft || busy) return
     setErr('')
@@ -5331,6 +5783,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     try {
       const res = await apiPostFilterPreview({ schema: 1, filter: { ...draft }, confirmWideMatch: true })
       if (!res.ok) { showFailure(res, '预览失败'); return }
+      revealPreviewRef.current = true
       setPreview(res.data)
     } catch (e) {
       setErr(`预览失败：${e.message}`)
@@ -5955,8 +6408,9 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
         ? html`<${Badge} tone="ok">覆盖文件 r${revision}<//>`
         : html`<${Badge} tone="warn">代码默认<//>`
 
-  return html`<div class="panel">
-    <${PanelHead} title="过滤规则" level=${1} sub="覆盖文件编辑 · 保存后在下一轮生效，当前轮不换规则" />
+  return html`<div class="panel manage manage-filter">
+    <${PanelHead} title="过滤规则" level=${1} sub="保存到覆盖文件，下一轮生效。当前轮不换规则。"
+      right=${html`<${Button} variant="ghost" disabled=${!!busy || loading} onClick=${askReload}>重新加载<//>`} />
     ${err && html`<${Hint} tone="error">${err}<//>`}
     ${notice && html`<${Hint} tone=${notice.tone}>${notice.text}<//>`}
     ${savedDiff && html`<div class="fr-diff" role="status" aria-live="polite">
@@ -5977,7 +6431,7 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
     </div>`}
     ${loading && !data && html`<div class="empty">加载中…</div>`}
     ${!loading && !data && html`<div class="empty">暂无可显示的规则（上方为错误详情）</div>`}
-    ${data && html`<div>
+    ${data && html`<div class="manage-workspace">
       <div class="fr-status">
         <span class="fr-status-item"><span class="fr-status-k">来源</span>${sourceBadge}</span>
         <span class="fr-status-item"><span class="fr-status-k">已生效</span>${appliedRev === null
@@ -6004,78 +6458,99 @@ function FilterRulesPanel ({ onSync, active = true, pollTick = 0, guardRef, onLe
         </div>
       </div>`}
 
-      ${data.source === 'default' && html`<div class="fr-firstrun">
-        <div class="fr-firstrun-title">当前使用代码默认</div>
-        <div class="fr-firstrun-text">还没有覆盖文件。保存任意修改会自动创建；也可以先把当前代码默认整份复制成第一版，之后的修改都写覆盖文件（不自动写，避免不知情地产生第一版）。</div>
-        <${Button} variant="primary" disabled=${!!busy || loading} onClick=${askCopyDefaults}>把当前规则复制到覆盖文件<//>
-      </div>`}
-
       <div class="fr-form" role="group" aria-label="过滤规则表单" ref=${formRef}>
-        ${FILTER_GROUPS.map((g) => html`<fieldset class="fr-group" key=${g.key}>
-          <legend class="fr-group-title">${g.title}</legend>
-          <div class="fr-group-note">${g.note}</div>
-          ${g.fields.map((f) => html`<${FilterField} key=${f.name} def=${f}
-            value=${draft ? draft[f.name] : ''} saved=${base ? base[f.name] : ''}
-            error=${fieldErrors[f.name] || ''} onChange=${setFieldValue}
-            maxLen=${filterFieldLimitOf(data, f.name)} />`)}
-        </fieldset>`)}
-        <${FilterTtlSection} entries=${ttlEntries}
-          serverNow=${ttlClockRef.current.serverNow} receivedAtLocal=${ttlClockRef.current.localAt}
-          active=${active} dirty=${dirty} busy=${!!busy} ttlSaving=${busy === 'ttl'}
-          onAdd=${onTtlAdd} onRenew=${onTtlRenew} onConvert=${onTtlConvert} onDelete=${onTtlDelete} />
-      </div>
-
-      <div class="fr-readonly">
-        <div class="fr-field-head">
-          <span class="fr-label">只看它关键词（v1 不开放写入）</span>
-          <code class="fr-key">zkt_gjc</code>
+        <section class="manage-paper fr-stages">
+          <div class="cfg-block-head">
+            <h2 class="cfg-block-title">规则编辑</h2>
+            <span class="cfg-block-sub">按判定顺序排列</span>
+          </div>
+          ${FILTER_GROUPS.map((g) => {
+            const filled = g.fields.filter((f) => draft && draft[f.name]).length
+            const edited = g.fields.some((f) => dirtyFields.includes(f.name))
+            const invalid = g.fields.some((f) => fieldErrors[f.name])
+            return html`<details class="fr-stage" key=${g.key}>
+              <summary class="manage-summary">
+                <span>${g.title}</span>
+                ${invalid && html`<span class="fr-field-err">需修正</span>`}
+                ${edited && html`<span class="fr-dirty">未保存</span>`}
+                <span class="manage-meta">${filled ? `${filled} / ${g.fields.length} 项` : '未设置'}</span>
+              </summary>
+              <fieldset class="fr-group">
+                <legend class="fr-group-title">${g.title}</legend>
+                <div class="fr-group-note">${g.note}</div>
+                ${g.fields.map((f) => html`<${FilterField} key=${f.name} def=${f}
+                  value=${draft ? draft[f.name] : ''} saved=${base ? base[f.name] : ''}
+                  error=${fieldErrors[f.name] || ''} onChange=${setFieldValue}
+                  maxLen=${filterFieldLimitOf(data, f.name)} />`)}
+              </fieldset>
+            </details>`
+          })}
+        </section>
+        <div class="manage-side">
+          <${FilterTtlSection} entries=${ttlEntries}
+            serverNow=${ttlClockRef.current.serverNow} receivedAtLocal=${ttlClockRef.current.localAt}
+            active=${active} dirty=${dirty} busy=${!!busy} ttlSaving=${busy === 'ttl'}
+            onAdd=${onTtlAdd} onRenew=${onTtlRenew} onConvert=${onTtlConvert} onDelete=${onTtlDelete} />
+          <details class="manage-paper fr-keyword">
+            <summary class="manage-summary"><span>只看它关键词</span><span class="manage-meta">只读</span></summary>
+            <div class="fr-readonly">
+              <code class="fr-key">zkt_gjc</code>
+              <div class="fr-readonly-val">${data.keyword && data.keyword.zkt_gjc ? String(data.keyword.zkt_gjc) : '（未设置）'}</div>
+              <div class="fr-field-hint">来自 Config.keyword.zkt_gjc。需修改代码并重启，不能在这里编辑。</div>
+            </div>
+          </details>
+          ${data.source === 'default' && html`<details class="manage-paper fr-defaults">
+            <summary class="manage-summary">复制代码默认规则</summary>
+            <div class="fr-firstrun">
+              <div class="fr-firstrun-text">还没有覆盖文件。直接编辑并保存即可创建；也可把当前默认规则整份写入第一版。</div>
+              <${Button} variant="secondary" disabled=${!!busy || loading} onClick=${askCopyDefaults}>把当前规则复制到覆盖文件<//>
+            </div>
+          </details>`}
+          <details class="manage-paper fr-history">
+            <summary class="manage-summary">回滚 / 恢复默认</summary>
+            <div class="fr-restore">
+              <div class="fr-restore-row">
+                <span class="fr-label">回滚目标</span>
+                <${MiniSelect} value=${restoreTo} ariaLabel="回滚目标" disabled=${!!busy || loading}
+                  options=${[
+                    { value: 'default', label: '恢复代码默认（写入空覆盖文件）' },
+                    ...backups.map((r) => ({ value: String(r), label: `备份 r${r}` }))
+                  ]}
+                  onChange=${setRestoreTo} />
+                <${Button} variant="danger" disabled=${!!busy || loading} onClick=${() => setDialog({ kind: 'restore', to: restoreTo, baseRevision: revision })}>回滚<//>
+              </div>
+              <div class="fr-field-hint">${backups.length > 0
+                ? `可用备份：${backups.map((r) => `r${r}`).join('、')}（保存前备份上一版，最多保留 3 代）`
+                : (backupListKnown ? '没有可用备份（每次保存前会备份上一版，最多保留 3 代）' : '文件清单不可读，按最近 3 代候选列出；缺失的备份会在回滚时提示 404')}。回滚写入新 revision（历史不回退），同样下一轮生效。</div>
+            </div>
+          </details>
         </div>
-        <div class="fr-readonly-val">${data.keyword && data.keyword.zkt_gjc ? String(data.keyword.zkt_gjc) : '（未设置）'}</div>
-        <div class="fr-field-hint">值来自代码配置 Config.keyword.zkt_gjc；v1 只读，不接受写入。修改需改代码并重启。</div>
       </div>
-
-      ${preview && html`<${Reveal} cls="fr-preview" ariaLive="polite" y=${8}>
-        <div class="fr-preview-head">补推影响预览</div>
-        <div class="fr-preview-main">${reEvalText(preview)}</div>
-        ${preview.available === false
-          ? html`<div class="fr-preview-meta">${preview.code === 'bodies_unavailable'
-            ? `已瘦身 ${fmtNum(preview.noBody)} 条历史记录无正文（写盘时省略 content/content_html）· 缓存读取 ${preview.cacheStatus || '—'}`
-            : `缓存读取 ${preview.cacheStatus || '—'}（${preview.code || 'cache_unavailable'}）`}</div>`
-          : html`<div class="fr-preview-meta">已扫描 ${fmtNum(preview.scanned)} 条历史被过滤记录${preview.capped ? '（已达单次扫描预算，实际可能更多）' : ''}${preview.zktApplied === true ? ' · 已按 zkt_gjc 白名单排除不匹配标题' : ''} · 缓存读取 ${preview.cacheStatus || '—'}</div>`}
-        ${Array.isArray(preview.samples) && preview.samples.length > 0 && html`<ul class="fr-samples">
-          ${preview.samples.map((s, i) => html`<li key=${s && s.id !== null && s.id !== undefined ? String(s.id) : `sample-${i}`}>
-            <span class="fr-sample-title">${s && s.title ? s.title : '（无标题）'}</span>
-            ${s && s.id !== null && s.id !== undefined && html`<span class="fr-sample-id">${String(s.id)}</span>`}
-          </li>`)}
-        </ul>`}
-        <div class="fr-field-hint">预览只在内存试算，不落盘、不推进过滤 hash、不触发推送。</div>
-      <//>`}
-
-      <div class="fr-actions">
-        <${Button} variant="primary" disabled=${dirtyFields.length === 0 || !!busy || loading} onClick=${beginSave}>
-          ${busy === 'validate' ? '校验中…' : busy === 'preview' ? '预览补推中…' : '校验并保存'}<//>
-        <${Button} disabled=${!!busy || loading} onClick=${runPreview}>预览最近记录<//>
-        <${Button} disabled=${!!busy || loading} onClick=${askReload}>重新加载<//>
+      ${preview && html`<div class="manage-preview" ref=${previewRef} tabindex="-1" role="region" aria-label="补推影响预览">
+        <${Reveal} cls="fr-preview" ariaLive="polite" y=${8}>
+          <div class="fr-preview-head">补推影响预览</div>
+          <div class="fr-preview-main">${reEvalText(preview)}</div>
+          ${preview.available === false
+            ? html`<div class="fr-preview-meta">${preview.code === 'bodies_unavailable'
+              ? `已瘦身 ${fmtNum(preview.noBody)} 条历史记录无正文（写盘时省略 content/content_html）· 缓存读取 ${preview.cacheStatus || '—'}`
+              : `缓存读取 ${preview.cacheStatus || '—'}（${preview.code || 'cache_unavailable'}）`}</div>`
+            : html`<div class="fr-preview-meta">已扫描 ${fmtNum(preview.scanned)} 条历史被过滤记录${preview.capped ? '（已达单次扫描预算，实际可能更多）' : ''}${preview.zktApplied === true ? ' · 已按 zkt_gjc 白名单排除不匹配标题' : ''} · 缓存读取 ${preview.cacheStatus || '—'}</div>`}
+          ${Array.isArray(preview.samples) && preview.samples.length > 0 && html`<ul class="fr-samples">
+            ${preview.samples.map((s, i) => html`<li key=${s && s.id !== null && s.id !== undefined ? String(s.id) : `sample-${i}`}>
+              <span class="fr-sample-title">${s && s.title ? s.title : '（无标题）'}</span>
+              ${s && s.id !== null && s.id !== undefined && html`<span class="fr-sample-id">${String(s.id)}</span>`}
+            </li>`)}
+          </ul>`}
+          <div class="fr-field-hint">预览只在内存试算，不落盘、不推进过滤 hash、不触发推送。</div>
+        <//>
+      </div>`}
+      <div class="fr-actions" data-unsaved=${dirty ? 'yes' : 'no'}>
         <span class="fr-actions-note">${dirtyFields.length > 0
           ? `${dirtyFields.length} 个字段有未保存修改${draftWide.length > 0 ? `（含 ${draftWide.length} 个 .* 全命中）` : ''}`
           : '没有未保存修改'}</span>
-      </div>
-
-      <div class="fr-restore">
-        <div class="fr-restore-head">回滚 / 恢复默认</div>
-        <div class="fr-restore-row">
-          <span class="fr-label">回滚目标</span>
-          <${MiniSelect} value=${restoreTo} ariaLabel="回滚目标" disabled=${!!busy || loading}
-            options=${[
-              { value: 'default', label: '恢复代码默认（写入空覆盖文件）' },
-              ...backups.map((r) => ({ value: String(r), label: `备份 r${r}` }))
-            ]}
-            onChange=${setRestoreTo} />
-          <${Button} variant="danger" disabled=${!!busy || loading} onClick=${() => setDialog({ kind: 'restore', to: restoreTo, baseRevision: revision })}>回滚<//>
-        </div>
-        <div class="fr-field-hint">${backups.length > 0
-          ? `可用备份：${backups.map((r) => `r${r}`).join('、')}（保存前备份上一版，最多保留 3 代）`
-          : (backupListKnown ? '没有可用备份（每次保存前会备份上一版，最多保留 3 代）' : '文件清单不可读，按最近 3 代候选列出；缺失的备份会在回滚时提示 404')}。回滚写入新 revision（历史不回退），同样下一轮生效。</div>
+        <${Button} disabled=${!!busy || loading} onClick=${runPreview}>预览最近记录<//>
+        <${Button} variant="primary" disabled=${dirtyFields.length === 0 || !!busy || loading} onClick=${beginSave}>
+          ${busy === 'validate' ? '校验中…' : busy === 'preview' ? '预览补推中…' : '校验并保存'}<//>
       </div>
     </div>`}
     ${dialogNode()}
@@ -6102,6 +6577,7 @@ export {
   LOG_SCROLLER,
   LogsPanel,
   MessagesPanel,
+  RecentMessages,
   PULL_EVENT,
   PullRefreshStatus,
   RunHistoryPanel,

@@ -1820,7 +1820,7 @@ ok('renderPage: token 经 JSON 岛注入；无 token 时空 token；含资产与
   // v3.376：theme-color 跟主题底色一致，Android 系统栏/地址栏才不会在切页时漏白。
   assert.ok(withToken.includes('<meta name="theme-color" content="#0b0f17">'), 'theme-color 必须是默认主题底色')
   const lightPage = renderPage(state, TOKEN2, 'light')
-  assert.ok(lightPage.includes('<meta name="theme-color" content="#f3f5f9">'), 'theme-color 必须跟随主题')
+  assert.ok(lightPage.includes('<meta name="theme-color" content="#f4f7fb">'), 'theme-color 必须跟随主题')
   assert.ok(withToken.includes('Content-Security-Policy'), '带 CSP')
   // Sourcery vww：CSP 不能只断言 meta 名——被削弱的策略（如 default-src *）也含这个字符串。
   // 必须锁死关键指令本体。
@@ -6866,6 +6866,59 @@ async function reworkRegressionTests () {
     assert.match(fns.ttDeletePreviewText({ available: true, capped: true, reEvalCount: 1234 }), /可能放出 ≥1234 条历史被过滤记录/)
     assert.match(fns.ttDeletePreviewText({ available: true, capped: false, reEvalCount: 5 }), /可能放出 5 条历史被过滤记录/)
     assert.ok(!fns.ttDeletePreviewText({ available: true, capped: false, reEvalCount: 5 }).includes('命中'), '文案不得再用「命中」误导方向')
+  })
+
+  await aok('行为: 临时屏蔽词适用字段摘要显示中文，添加时按选项顺序提交字段名数组', async () => {
+    const { runInSandbox } = require('./test/_vm-sandbox')
+    const pages = loadModel(path.join(CONSOLE_ASSET_DIR, 'pages.js'))
+    const constants = new Set(['FILTER_GROUPS', 'TTL_FIELD_OPTIONS', 'TTL_DEFAULT_FIELDS', 'TTL_EXPIRY_PILLS'])
+    const code = pages.ast.body.filter(n => n.type === 'VariableDeclaration'
+      ? n.declarations.some(d => constants.has(d.id.name))
+      : n.type === 'FunctionDeclaration' && ['ttlExpiryLabel', 'FilterTtlSection'].includes(n.id.name)
+    ).map(n => pages.code.slice(n.start, n.end)).join('\n')
+    // 用实际 htm 模板生成虚拟节点；按 hook 调用顺序保存状态，让复选框的 onChange 驱动下一次渲染。
+    const state = new Map()
+    let cursor = 0
+    const section = runInSandbox(`${code}\n;FilterTtlSection`, {
+      ...await import('./scripts/console-assets/pure.mjs'),
+      fmtTime: require('./scripts/console-assets/format.js').fmtTime,
+      html: require('./scripts/console-assets/htm-preact.module.js').html,
+      Button: 'button',
+      useEffect () {},
+      useState (initial) {
+        const slot = cursor++
+        if (!state.has(slot)) state.set(slot, initial)
+        return [state.get(slot), next => state.set(slot, typeof next === 'function' ? next(state.get(slot)) : next)]
+      }
+    })
+    const nodes = node => {
+      if (Array.isArray(node)) return node.flatMap(nodes)
+      return node?.props ? [node, ...nodes(node.props.children)] : []
+    }
+    const render = onAdd => {
+      cursor = 0
+      return nodes(section({ entries: [], serverNow: Date.now(), onAdd }))
+    }
+    const toggle = key => {
+      const label = render().find(n => n.type === 'label' && n.key === key)
+      nodes(label).find(n => n.props.type === 'checkbox').props.onChange()
+    }
+    const check = (summary, fields) => {
+      const submitted = []
+      const view = render(input => { submitted.push(input.fields) })
+      assert.strictEqual(view.find(n => n.props.class === 'fr-chosen-fields').props.children, summary)
+      view.find(n => n.props.children === '添加并保存').props.onClick()
+      assert.deepStrictEqual(JSON.parse(JSON.stringify(submitted)), [fields])
+    }
+    render().find(n => n.props.id === 'fr-ttl-pattern').props.onInput({ target: { value: '测试词' } })
+    check('屏蔽标题、屏蔽内容', ['pingbibiaoti', 'pingbineirong'])
+    toggle('pingbibiaoti')
+    check('屏蔽内容', ['pingbineirong'])
+    toggle('pingbineirong')
+    check('尚未选择适用字段', [])
+    toggle('pingbineirong')
+    toggle('pingbilouzhu')
+    check('屏蔽楼主、屏蔽内容', ['pingbilouzhu', 'pingbineirong'])
   })
 
   await aok('控制台临时屏蔽词 UI 接线 AST: 11 字段默认/控件/批量续期/过期禁用/草稿剥 serverNow 省略 null/宽匹配与损坏复用确认/删除预览+baseRevision/删除计数/CSS 44px', () => {
@@ -12430,8 +12483,8 @@ async function main () {
     const app = markup.functionNodeOf(ui, 'App')
     assert.ok(app, 'ui.js 必须有 App')
     const isTabGuard = (test) => test && test.type === 'LogicalExpression' && test.operator === '&&' &&
-      matchesCompare(test.left, { left: 'tab', operator: '!==', value: 'overview' }) &&
-      matchesCompare(test.right, { left: 'tab', operator: '!==', value: 'logs' })
+      matchesCompare(test.left, { left: 'tab', operator: '!==', value: 'logs' }) &&
+      matchesCompare(test.right, { left: 'tab', operator: '!==', value: 'more' })
     const tabGuards = findAll(app, (n) => n.type === 'IfStatement' && isTabGuard(n.test))
     assert.strictEqual(tabGuards.length, 1, '按页判定只允许出现在「推进共享 tick」这一处')
     assert.deepStrictEqual(findAll(tabGuards[0], (n) => n.type === 'CallExpression' &&
@@ -12439,7 +12492,7 @@ async function main () {
     '不得再按页停掉轮询定时器（clearInterval 不得出现在 tab 判定里）')
     assert.strictEqual(findAll(tabGuards[0], (n) => n.type === 'CallExpression' &&
       memberPath(n.callee) === 'setPollTick').length, 1,
-    '非概览/日志页必须每拍推进共享 tick（setPollTick）')
+    '日志与目录外每拍推进共享 tick（含概览的最近推送）')
     // 单飞闸：上一拍还没回来时跳过，否则慢接口会互相作废响应。
     const pollReload = markup.functionNodeOf(pages, 'usePollReload')
     assert.ok(pollReload, 'pages.js 必须有 usePollReload（统一 tick 的单飞闸）')
@@ -12918,8 +12971,8 @@ async function main () {
     // 首屏必须有失败横幅；状态卡必须消费 stats 并显示成功率。
     const banner = markup.functionNodeOf(components, 'AlertBanner')
     assert.ok(banner, '首屏必须有失败横幅（AlertBanner）')
-    const statusCards = markup.functionNodeOf(components, 'StatusCards')
-    assert.ok(statusCards, '必须有状态卡组件（StatusCards）')
+    const statusCards = markup.functionNodeOf(components, 'StatusCardsHtml')
+    assert.ok(statusCards, '必须有状态卡组件（StatusCardsHtml）')
     assert.ok(findAll(statusCards, (n) => n.type === 'BinaryExpression' &&
       exprLabel(n) === 'state.stats.status === "ok"').length >= 1, '状态卡必须消费 stats（status === ok 分支）')
     assert.ok(stringValuesOf(statusCards).some((value) => value.includes('成功率')), '状态卡必须显示成功率')
@@ -13087,9 +13140,9 @@ async function main () {
     const container = overview.children.filter((child) => child.type === 'element')[0]
     assert.ok(container, '概览区块必须有一个包裹容器')
     const order = container.children.filter((child) => child.type === 'element').map((child) => child.name)
-    assert.deepStrictEqual(order, ['AlertBanner', 'StatusCards', 'TriggerBar', 'RunsPanel', 'TrendsPanel',
+    assert.deepStrictEqual(order, ['AlertBanner', 'TideHeroHtml', 'RecentMessages', 'TriggerBar', 'StatusCardsHtml', 'RunsPanel', 'TrendsPanel',
       'RunHistoryPanel', 'CacheHealthPanel'],
-    `概览必须按「异常 → 状态 → 操作 → 触发历史 → 趋势 → 逐轮历史 → 缓存健康」排列（实际 ${JSON.stringify(order)}）`)
+    `概览必须按「异常 → 灯塔状态 → 最近推送 → 操作 → 统计 → 触发历史 → 趋势 → 逐轮历史 → 缓存健康」排列（实际 ${JSON.stringify(order)}）`)
     // 触发历史须常驻概览（空态显示暂无记录），不得随任务结束消失。
     const runsPanel = container.children.filter((child) => child.type === 'element' && child.name === 'RunsPanel')
     assert.strictEqual(runsPanel.length, 1, '触发历史必须常驻概览（恰好一处）')
@@ -13124,16 +13177,16 @@ async function main () {
       '每张占位卡的明细行数必须固定（行数变了卡片就会变高/变矮）')
     assert.deepStrictEqual(cards.map((node) => linesOf(node).elements.every((el) => el.type === 'Literal')).filter((ok) => !ok),
       [], '占位明细必须是字面量（动态值会让首帧再变一次）')
-    // 占位分支必须是 StatusCards 的第一个语句：之前任何 return null 都会让首帧没有卡片。
-    const statusCards = markup.functionNodeOf(components, 'StatusCards')
-    assert.ok(statusCards, '必须有 StatusCards 组件')
+    // 占位分支必须是 StatusCardsHtml 的第一个语句：之前任何 return null 都会让首帧没有卡片。
+    const statusCards = markup.functionNodeOf(components, 'StatusCardsHtml')
+    assert.ok(statusCards, '必须有 StatusCardsHtml 组件')
     const first = statusCards.body.body[0]
     assert.ok(first && first.type === 'IfStatement' && exprLabel(first.test) === '!state',
-      'StatusCards 的第一个分支必须是 !state 占位分支（之前不得有 return null）')
+      'StatusCardsHtml 的第一个分支必须是 !state 占位分支（之前不得有 return null）')
     const placeholderReturn = first.consequent.body.find((stmt) => stmt.type === 'ReturnStatement')
     assert.ok(placeholderReturn, '占位分支必须返回占位网格')
     const gridEl = markup.allElements(markup.markupOf(placeholderReturn.argument, { expandTemplates: true }))[0]
-    assert.strictEqual(gridEl && gridEl.name, 'CardsGrid', 'StatusCards 的占位分支必须直接返回卡片网格')
+    assert.strictEqual(gridEl && gridEl.name, 'CardsGridHtml', 'StatusCardsHtml 的占位分支必须直接返回卡片网格')
     assert.strictEqual(exprLabel(markup.attrExpr(gridEl, 'busy')), '!err', '占位态必须把 !err 传给 busy（失败时不再转圈）')
     // 占位文案由 err 决定：失败时写「读取失败」，加载中写「正在读取…」。
     const hintDecl = findFirst(first.consequent, (n) => n.type === 'VariableDeclarator' && n.id.name === 'hint')
@@ -13160,14 +13213,14 @@ async function main () {
     }
     // App 必须把状态接口的失败传给状态卡。
     const statusEl = templateRootsOf(markup.functionNodeOf(ui, 'App')).flatMap((root) => markup.allElements(root))
-      .find((el) => el.name === 'StatusCards')
-    assert.ok(statusEl, 'App 必须渲染 StatusCards')
+      .find((el) => el.name === 'StatusCardsHtml')
+    assert.ok(statusEl, 'App 必须渲染 StatusCardsHtml')
     assert.strictEqual(exprLabel(markup.attrExpr(statusEl, 'err')), 'statusFailed', 'App 必须把状态接口的失败传给状态卡')
   })
 
   await aok('结构红线: 304 跳过轮必须显示「未修改跳过」（reused 透传后的两处渲染）', () => {
     const components = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
-    const statusCards = markup.functionNodeOf(components, 'StatusCards')
+    const statusCards = markup.functionNodeOf(components, 'StatusCardsHtml')
     const reusedBranches = findAll(statusCards, (n) => n.type === 'ConditionalExpression' &&
       exprLabel(n.test) === 'runReused')
     assert.ok(reusedBranches.some((node) => exprLabel(node.consequent) === '"未修改跳过"'),
@@ -13184,11 +13237,11 @@ async function main () {
   })
 
   await aok('结构红线: 部件 invalid/tooLarge 不得渲染成「暂无数据」（损坏 ≠ 缺失）', async () => {
-    // C7-033：readStatus 对 invalid/tooLarge 不给 value，StatusCards 的 rep/run 都变成 null，
+    // C7-033：readStatus 对 invalid/tooLarge 不给 value，StatusCardsHtml 的 rep/run 都变成 null，
     // 与 missing 走同一条 !rep / !run 分支 ⇒ 卡片写「暂无数据」、徽标写「—」；标题状态点也
     // 只读 value 里的 failed/interrupted ⇒ 还是绿的。损坏被伪装成缺失/健康。
     const components = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
-    const statusCards = markup.functionNodeOf(components, 'StatusCards')
+    const statusCards = markup.functionNodeOf(components, 'StatusCardsHtml')
     // 状态卡必须先判定部件是「损坏」还是「还没生成」（缺这一层 ⇒ 损坏落进「暂无数据」）。
     assert.deepStrictEqual(callSites(statusCards, 'partBroken').map((call) => exprLabel(call.arguments[0])).sort(),
       ['state.report', 'state.run'], '状态卡必须同时判定 run / report 是否损坏')
@@ -13708,13 +13761,13 @@ async function main () {
         .map((call) => call.arguments[0] && call.arguments[0].value)
       keptSections.push({ section, gates })
     })
-    for (const key of ['overview', 'messages', 'logs', 'config', 'filter', 'sys']) {
+    for (const key of ['overview', 'messages', 'search', 'logs', 'config', 'filter', 'sys', 'more']) {
       const hit = keptSections.filter((page) => page.gates.includes(key))
       assert.strictEqual(hit.length, 1, `${key} 页必须按 visited 保活渲染（缺门 ⇒ 首帧就挂载/随时可能卸载）`)
       assert.ok(sameShapeOf(markup.attrExpr(hit[0].section, 'hidden'), `tab !== '${key}'`),
         `${key} 页的 hidden 必须比较自己的 tab，不能拿别的页签顶替`)
     }
-    assert.ok(keptSections.length >= 6, '六个页签都必须有保活壳（section.page）')
+    assert.strictEqual(keptSections.length, 8, '七个业务栏目与更多入口都必须有保活壳（section.page）')
     // markVisited 必须先复制 Set，再同时替换 ref 与 state（不能原地改 state 持有的 Set）。
     const visitedState = findFirst(app, (n) => n.type === 'VariableDeclarator' && n.id.type === 'ArrayPattern' &&
       n.id.elements.map((el) => el && el.name).join(',') === 'visited,setVisited')
@@ -15798,7 +15851,12 @@ async function main () {
     assert.ok(mkLabels.every((label) => label === 'm.rowKey'),
       `data-mk 必须绑稳定行键 m.rowKey（下标会随翻页错位；实际 ${mkLabels.join(' / ')}）`)
     // G. 收尾清理 + 抖动时长：内联 transform/opacity 必须摘掉，摘类必须晚于 1.2s 动画。
-    assert.deepStrictEqual(callSites(motionModel, 'el.style.removeProperty')
+    for (const [hook, target] of [['useTabSwipe', 'el'], ['useSheetDrag', 'sheet']]) {
+      const drag = markup.functionNodeOf(motionModel, hook)
+      assert.deepStrictEqual(callSites(drag, `${target}.style.removeProperty`).map((call) => callArgLabels(call)[0]),
+        ['"transform"'], `${hook} 松手或取消后必须还原 transform`)
+    }
+    assert.deepStrictEqual(callSites(markup.functionNodeOf(motionModel, 'play'), 'el.style.removeProperty')
       .map((call) => callArgLabels(call)[0]).sort(), ['"opacity"', '"transform"'],
     '动画收尾必须摘掉内联 transform / opacity（否则盖住 hover 抬升与按压反馈）')
     const flashFn = markup.functionNodeOf(motionModel, 'flash')
@@ -15829,7 +15887,7 @@ async function main () {
     const enterOpts = new Map(enterCall.arguments[1].properties.map((prop) => [prop.key.name, prop.value]))
     assert.deepStrictEqual([enterOpts.get('transform').value, memberPath(enterOpts.get('duration'))],
       [false, 'MOTION.fast'], '切页入场不做位移（transform: false）且用 fast 档')
-    assert.ok(callSites(markup.functionNodeOf(componentsModel, 'CardsGrid'), 'useRevealWhen')
+    assert.ok(callSites(markup.functionNodeOf(componentsModel, 'CardsGridHtml'), 'useRevealWhen')
       .some((call) => sameShapeOf(call.arguments[1], '!busy && cards.length > 0')),
     '状态卡片必须在数据到齐后入场（useRevealWhen(ref, !busy && cards.length > 0, …)）')
     // J. 层叠与素材：motion 层注册在 utilities 之前，抖动关键帧与主题过渡都在。
@@ -16969,8 +17027,8 @@ async function main () {
     // ② 状态行只有一个来源：AutoRefreshText 统一输出「自动刷新 Ns · 数据截至 · 时间」。
     const app = markup.functionNodeOf(uiModel, 'App')
     const syncAtDecl = findFirst(app, (n) => n.type === 'VariableDeclarator' && n.id.type === 'Identifier' && n.id.name === 'syncAt')
-    assert.ok(syncAtDecl && sameShapeOf(syncAtDecl.init, "tab === 'overview' ? lastSync : panelSync"),
-      '时间来源必须在一处汇总（概览页用概览的，其它页用当前页的）')
+    assert.ok(syncAtDecl && sameShapeOf(syncAtDecl.init, "tab === 'overview' || tab === 'more' ? lastSync : panelSync"),
+      '时间来源必须在一处汇总（概览和更多显示全局时间，业务页显示自己的时间）')
     const appEls = elementsInFunction(uiModel, 'App')
     const statusEls = appEls.filter((el) => el.name === 'AutoRefreshText')
     assert.strictEqual(statusEls.length, 1, '状态行必须只有一个 AutoRefreshText（不再每页各写一套）')
@@ -17009,7 +17067,7 @@ async function main () {
     }
     // 运行态/暂停态文案：只有开头不同，后半句同一形态（同一组标签、同一个顺序）。
     const artTpls = markup.templatesIn(art)
-    const pausedTpl = artTpls.find((tpl) => String(tpl.quasi.quasis[0].value.raw).startsWith('已暂停 · '))
+    const pausedTpl = artTpls.find((tpl) => String(tpl.quasi.quasis[0].value.raw).startsWith('已暂停<span'))
     const runningTpl = artTpls.find((tpl) => tpl.quasi.expressions.length === 4 &&
       exprLabel(tpl.quasi.expressions[0]) === 'remain' && exprLabel(tpl.quasi.expressions[3]) === 'atSec')
     assert.ok(pausedTpl && runningTpl, '暂停态与运行态必须各有一段文案模板')
@@ -17023,10 +17081,10 @@ async function main () {
     // 不读源码排版）：分隔符「 · 」、尾随空格与标签文案一并入判，改一个字就红。
     const staticSegmentsOf = (tpl) => tpl.quasi.quasis.map((quasi) => quasi.value.cooked)
     assert.deepStrictEqual(staticSegmentsOf(pausedTpl),
-      ['已暂停 · <span class="sync-label">数据截至 ', ' </span>', '<span class="sync-sec">', '</span>'],
+      ['已暂停<span class="sync-stamp"><span class="sync-label"> · 数据截至 ', ' </span>', '<span class="sync-sec">', '</span></span>'],
       '暂停态整句文案必须逐字钉住（改一个字/删一个分隔符都是文案回归）')
     assert.deepStrictEqual(staticSegmentsOf(runningTpl),
-      ['', ' 秒后刷新 · <span class="sync-label">数据截至 ', ' </span>', '<span class="sync-sec">', '</span>'],
+      ['', ' 秒后刷新<span class="sync-stamp"><span class="sync-label"> · 数据截至 ', ' </span>', '<span class="sync-sec">', '</span></span>'],
       '运行态整句文案必须逐字钉住（「秒后刷新 · 」与「数据截至 」都在判据里，不只是插值顺序）')
     const shapeOf = (tpl) => markup.markupOf(tpl).children.filter((child) => child.type === 'element')
       .map((el) => el.name + '.' + markup.classNames(el).join('.'))
@@ -19670,7 +19728,7 @@ async function main () {
       '第一次点开仍要走 firstReveal 补拉（preloadedRef && active && !revealedRef 三段都要对）')
     const staleDecl = findFirst(logsFn, (n) => n.type === 'VariableDeclarator' && n.id.type === 'Identifier' && n.id.name === 'stale' &&
       n.init.type === 'LogicalExpression')
-    assert.ok(staleDecl && sameShapeOf(staleDecl.init, '!loading && (!data || Date.now() - dataAtRef.current > 5000)'),
+    assert.ok(staleDecl && sameShapeOf(staleDecl.init, '!loading && (!tailData || Date.now() - dataAtRef.current > 5000)'),
       '补拉判据必须是「没在飞 且（没数据 或 快照超过 5s）」——阈值改成 0 会让点击瞬间再发一发把预加载顶掉')
     const staleLoad = findAll(logsFn, (n) => n.type === 'IfStatement' && n.test.type === 'Identifier' && n.test.name === 'stale' &&
       n.consequent.type === 'ExpressionStatement' && callSites(n.consequent, 'load').length === 1)
@@ -19945,8 +20003,8 @@ async function main () {
     assert.strictEqual(pure.statsTailNote(null), '', '没有 stats 时不得报截断')
     // 接线：今日卡必须走这个判定（不能只给周卡加标注），hint 里必须带上 note。
     const componentsModel = loadModel(path.join(CONSOLE_ASSET_DIR, 'components.js'))
-    const cardsFn = markup.functionNodeOf(componentsModel, 'StatusCards')
-    assert.ok(cardsFn, 'components.js 必须有 StatusCards（今日卡的宿主）')
+    const cardsFn = markup.functionNodeOf(componentsModel, 'StatusCardsHtml')
+    assert.ok(cardsFn, 'components.js 必须有 StatusCardsHtml（今日卡的宿主）')
     const todayDecl = findFirst(cardsFn, (n) => n.type === 'VariableDeclarator' && n.id.type === 'Identifier' &&
       n.id.name === 'todayCard')
     assert.ok(todayDecl && todayDecl.init.type === 'CallExpression' && exprLabel(todayDecl.init.callee) === 'todayCardView',
@@ -20055,7 +20113,7 @@ async function main () {
     const light = renderPage(uiState(), 'tok-BBB', 'light', 'inst-2')
     assert.notStrictEqual(dark, light, '同一 state 换 theme/token/instance 后 HTML 必须不同（否则这些参数根本没接线）')
     assert.ok(dark.includes('data-theme="nord"') && dark.includes('content="#1a1f27"'), '主题必须同时进 <html data-theme> 与 theme-color')
-    assert.ok(light.includes('data-theme="light"') && light.includes('content="#f3f5f9"'), '浅色底色必须跟着换（否则安卓状态栏先闪白）')
+    assert.ok(light.includes('data-theme="light"') && light.includes('content="#f4f7fb"'), '浅色底色必须跟着换（否则安卓状态栏先闪白）')
     assert.strictEqual(bootIsland(dark).token, 'tok-AAA', 'boot token 必须是本请求验过的凭证')
     assert.strictEqual(bootIsland(dark).instance, 'inst-1', 'instanceId 必须进 boot（前端快照的命名空间）')
     assert.strictEqual(bootIsland(light).token, 'tok-BBB')
@@ -20506,7 +20564,7 @@ async function main () {
       ['min(var(--drawer-w, 520px), 100%)'], '抽屉宽度口径必须是 min(var(--drawer-w,520px),100%)（桌面 520）')
     assert.deepStrictEqual(cssDeclValuesOf(cssRules, '.drawer', 'width')
       .filter((value) => !/^min\(var\(--drawer-w, 520px\), 100%\)$/.test(value)).map((value) => value.replace(/\s+/g, ' ').trim()),
-    ['100%'], '手机断点的 .drawer 必须铺满整屏（width: 100%），否则小屏上留不出 520px 会溢出')
+    ['100%'], '手机断点的 .drawer 必须占满屏宽（width: 100%），否则小屏上留不出 520px 会溢出')
     // ② 语义扫描：README / SYSTEM_CONTRACT / app.css / 全部前端模块里，凡是「抽屉语境」下的
     //    「对照 / 参照 / 并看」一律只能是否定口径。不钉具体句子 ⇒ 换个措辞（「留出左侧列表做
     //    对照」「表单留在背后做对照」「要对照用抽屉」）同样会被抓到；语境取同句或前后三行，
@@ -20569,7 +20627,7 @@ async function main () {
     assert.ok(!negativeCorpus.includes('与列表并排做对照'), '注释与代码字符串都不得声称抽屉与列表并排对照（遮罩把列表压暗了）')
     assert.ok(!negativeCorpus.includes('列表留在背后做对照'), '注释与代码字符串都不得声称列表在背后「做对照」')
     assert.ok(commentCorpus.includes('但被遮罩压暗、不算并排对照'), '抽屉注释必须写明遮罩压暗、不是并排对照')
-    assert.ok(commentCorpus.includes('桌面从右侧占 520px，手机铺满整屏'), '抽屉注释必须写明桌面 520px / 手机铺满')
+    assert.ok(commentCorpus.includes('桌面从右侧占 520px，手机从底部滑出并占满屏宽'), '抽屉注释必须写明桌面 520px / 手机全宽底部弹层')
     // 版本号只作「这条规矩哪来的」溯源，不得当成变更日志的分行清单：抽屉这一段不许再堆 v3.xxx 行。
     const drawerSeg = commentBlock('pages.js', '推送记录：条目详情抽屉', 6)
     assert.strictEqual((drawerSeg.match(/v3\.\d+/g) || []).length, 1,
@@ -20698,6 +20756,218 @@ async function main () {
     assert.strictEqual(findAll(readSnapshotFn, (n) => n.type === 'UnaryExpression' && n.operator === 'typeof' &&
       memberPath(n.argument) === 'v.at').length, 0,
     '不得保留第二份浅校验（typeof v.at 这类本地判据必须删干净）')
+  })
+
+  await aok('行为: 相同记录刷新不因页面滚动而重播入场，列表内部变化仍有反馈', () => {
+    const moves = []
+    const { useFlipList } = evalPureFunctions(path.join(CONSOLE_ASSET_DIR, 'motion.js'), ['useFlipList'], {
+      flipRects: new WeakMap(),
+      motionOK: () => true,
+      useLayoutEffect: run => run(),
+      MOTION: { fast: 0.1 },
+      enter: el => moves.push(['add', el.key]),
+      slide: (el, dx, dy) => moves.push(['move', el.key, dx, dy])
+    })
+    let top = 260
+    const rect = y => ({ left: 16, top: top + y, width: 350, height: 74 })
+    const root = { getBoundingClientRect: () => rect(0) }
+    function draw (ids) {
+      root.children = ids.map((key, index) => ({
+        key,
+        getAttribute: name => name === 'data-mk' ? key : null,
+        getBoundingClientRect: () => rect(index * 74)
+      }))
+      useFlipList({ current: root }, [ids])
+    }
+    draw(['a', 'b'])
+    assert.deepStrictEqual(moves, [], '首次加载时不从透明重播整列')
+    top -= 700
+    draw(['a', 'b'])
+    assert.deepStrictEqual(moves, [], '页面滚动不是行的位移')
+    draw(['c', 'a', 'b'])
+    assert.deepStrictEqual(moves, [['add', 'c'], ['move', 'a', 0, -74], ['move', 'b', 0, -74]])
+  })
+
+  await aok('行为: 记录详情前进只恢复本面板的内存快照，刷新后不留空历史步', () => {
+    const listeners = new Set()
+    const history = {
+      length: 3,
+      backed: 0,
+      back () { this.backed++ },
+      replaceState (state) { this.state = state }
+    }
+    const window = {
+      history,
+      addEventListener: (type, f) => { if (type === 'popstate') listeners.add(f) },
+      removeEventListener: (type, f) => { if (type === 'popstate') listeners.delete(f) }
+    }
+    let cleanup
+    const { useDrawerHistory } = evalPureFunctions(path.join(CONSOLE_ASSET_DIR, 'components.js'), ['useDrawerHistory'], {
+      window,
+      dialogSeq: 0,
+      useRef: current => ({ current }),
+      useLayoutEffect: run => { cleanup = run() }
+    })
+    const restores = []
+    const remember = useDrawerHistory(true, 'messages', value => restores.push(value))
+    const snapshot = { title: '不写入浏览器历史的标题', content: '不落盘的正文' }
+    const key = remember(snapshot)
+    assert.strictEqual(typeof key, 'string')
+    assert.ok(!key.includes(snapshot.title) && !key.includes(snapshot.content))
+    for (const id of [null, 'overview:0', key]) {
+      history.state = { xbkSheet: id, other: 42 }
+      for (const f of listeners) f()
+    }
+    assert.deepStrictEqual(restores, [snapshot])
+    assert.strictEqual(history.backed, 0)
+    cleanup()
+    assert.strictEqual(listeners.size, 0)
+    useDrawerHistory(true, 'messages', value => restores.push(value))
+    assert.ok(!history.state.xbkSheet)
+    assert.strictEqual(history.state.other, 42)
+    assert.strictEqual(history.backed, 1)
+    assert.strictEqual(restores.length, 1)
+    cleanup()
+  })
+
+  // 取面板实际注册的回调，在无浏览器、无网络的上下文中控制响应顺序。
+  function panelAction (name, select, state, helpers = []) {
+    const model = loadModel(path.join(CONSOLE_ASSET_DIR, 'pages.js'))
+    const panel = markup.functionNodeOf(model, name)
+    const local = key => findFirst(panel, n => n.type === 'VariableDeclarator' && n.id.name === key)?.init
+    const code = node => model.code.slice(node.start, node.end)
+    const action = typeof select === 'string' ? local(select) : select(panel)
+    const defs = helpers.filter(key => local(key)).map(key => `const ${key} = ${code(local(key))};`)
+    const { runInSandbox } = require('./test/_vm-sandbox')
+    return runInSandbox(`${defs.join('\n')}\n(${code(action)})`, state)
+  }
+
+  await aok('行为: 关注词等本次查询返回才标记已读，同词旧页和重复响应不占用锚点', () => {
+    const posts = []
+    const req = { q: '咖啡', page: 1, n: 8, mark: true }
+    const state = {
+      req,
+      watch: [{ q: req.q }],
+      markedRef: { current: '' },
+      watchEpoch: { current: 0 },
+      apiPostLineWatch: async p => { posts.push(p.lastReadId); return {} },
+      logBgFailure: () => assert.fail,
+      setNewCounts: () => {}
+    }
+    const mark = panelAction('SearchPanel', panel => callSites(panel, 'useEffect')
+      .find(call => callSites(call.arguments[0], 'apiPostLineWatch').length).arguments[0], state)
+    const reply = (requestNo, page, id) => {
+      state.data = { status: 'ok', q: req.q, requestNo, page, items: [{ id, ts: 1 }] }
+      mark()
+    }
+    reply(7, 2, '旧页')
+    reply(7, 1, '上次查询')
+    reply(8, 2, '错页')
+    assert.deepStrictEqual(posts, [])
+    reply(8, 1, '新首条')
+    mark()
+    assert.deepStrictEqual(posts, ['新首条'])
+  })
+
+  await aok('行为: 监控设置连按只保存一次，失败后可重新编辑并重试', async () => {
+    const waiting = Promise.withResolvers()
+    const posts = []
+    const draft = { limit: 30, intervalMin: 12, enabled: true }
+    const state = {
+      cfgDraft: draft,
+      cfgDirty: { current: true },
+      cfgSavingRef: { current: false },
+      watchEpoch: { current: 0 },
+      setCfgSaving: v => { state.busy = v },
+      showCfgMsg: () => {},
+      setCfg: () => {},
+      setCfgDraft: v => { state.cfgDraft = typeof v === 'function' ? v(state.cfgDraft) : v },
+      apiPostLineWatch: payload => { posts.push(payload.intervalMin); return posts.length === 1 ? waiting.promise : Promise.resolve(payload) }
+    }
+    const save = panelAction('SearchPanel', 'saveCfg', state)
+    const edit = panelAction('SearchPanel', 'editCfg', state)
+    const first = save()
+    edit({ intervalMin: 37 })
+    await save()
+    assert.deepStrictEqual(posts, [12])
+    assert.strictEqual(state.cfgDraft.intervalMin, 12)
+    assert.strictEqual(state.busy, true)
+    waiting.reject(new Error('拒绝保存'))
+    await first
+    assert.strictEqual(state.busy, false)
+    edit({ intervalMin: 37 })
+    await save()
+    assert.deepStrictEqual(posts, [12, 37])
+    assert.strictEqual(state.busy, false)
+  })
+
+  await aok('行为: 周档下拉取所选文件和页，不串到实时尾部', async () => {
+    const reads = []
+    const state = {
+      paged: true,
+      arch: { file: 'weekly.log', page: 2 },
+      pageCacheRef: { current: new Map() },
+      inflightRef: { current: new Map() },
+      loadFiles: async () => {},
+      getPage: async (...args) => reads.push(args),
+      load: async () => reads.push('实时')
+    }
+    const pull = panelAction('LogsPanel', panel => callSites(panel, 'usePullRefresh')[0].arguments[1], state, ['refreshNow'])
+    await pull()
+    assert.deepStrictEqual(reads, [['weekly.log', 2, true]])
+    state.paged = false
+    await pull()
+    assert.deepStrictEqual(reads.at(-1), '实时')
+  })
+
+  await aok('行为: 备份先选慢文件再改选，确认内容和文件名都来自最后一次选择', async () => {
+    const slow = Promise.withResolvers()
+    const input = { closest: () => null }
+    let pending
+    const read = panelAction('BackupBlock', 'onFile', {
+      busy: '',
+      fileRef: { current: input },
+      fileSeqRef: { current: 0 },
+      BACKUP_FILE_MAX_BYTES: 4096,
+      setPending: p => { pending = p },
+      setLocked: () => {},
+      setNote: () => {},
+      setUnlockPassword: () => {},
+      setErr: msg => { if (msg) assert.fail(msg) },
+      isEncryptedBackup: () => false,
+      newBackupImportKey: () => 'example',
+      backupFileSummary: data => Object.keys(data)
+    }, ['isCurrentFile', 'resetFile'])
+    const source = flag => JSON.stringify({ kind: 'xbk-console-backup', schema: 1, data: { settings: { syncShowDate: flag } } })
+    input.files = [{ name: '旧.json', size: 100, text: () => slow.promise }]
+    const first = read({ target: input })
+    input.files = [{ name: '新.json', size: 100, text: async () => source(true) }]
+    await read({ target: input })
+    slow.resolve(source(false))
+    await first
+    assert.strictEqual(pending.bundle.data.settings.syncShowDate, true)
+    assert.strictEqual(pending.name, '新.json')
+  })
+
+  await aok('行为: 手机底栏与更多页共用七个业务入口，手势不越界、不抢纵向滚动', async () => {
+    const { tabFromHash, dockKeys, moreKeys, swipeDestination, dragCommitted } = await import('./scripts/console-assets/pure.mjs')
+    assert.strictEqual(tabFromHash('#/more'), 'more')
+    assert.deepStrictEqual(dockKeys, ['overview', 'messages', 'search', 'logs', 'more'])
+    assert.deepStrictEqual(moreKeys, ['config', 'filter', 'sys'])
+    assert.strictEqual(swipeDestination('overview', -1), 'messages')
+    assert.strictEqual(swipeDestination('messages', 1), 'overview')
+    assert.strictEqual(swipeDestination('logs', -1), 'more')
+    assert.strictEqual(swipeDestination('overview', 1), null)
+    assert.strictEqual(swipeDestination('more', -1), null)
+    assert.strictEqual(swipeDestination('filter', 1), 'more')
+    assert.strictEqual(swipeDestination('config', -1), null)
+    assert.strictEqual(swipeDestination('unknown', -1), null)
+    assert.strictEqual(dragCommitted(12, 0, 390, 15), false)
+    assert.strictEqual(dragCommitted(50, 0, 390, 700), false)
+    assert.strictEqual(dragCommitted(50, 5, 390, 65), true)
+    assert.strictEqual(dragCommitted(120, 9, 390, 700), true)
+    assert.strictEqual(dragCommitted(120, 180, 390, 100), false)
+    assert.strictEqual(dragCommitted(-130, 0, 600, 220), false)
   })
 
   await aok('行为: C7-031 页签清单单一真源（filter 进 TAB_KEYS，ui.js 不再有正则补丁）', async () => {
